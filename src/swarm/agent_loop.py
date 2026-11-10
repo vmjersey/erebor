@@ -1,0 +1,358 @@
+"""The agent harness: an MCP client process that works one task at a time.
+
+Loop: claim a queued task -> search prior context -> pick an agent type -> run the task
+(executing produced code inside a Podman container) -> submit the result -> repeat.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import queue
+import signal
+import socket
+import threading
+import time
+import uuid
+
+from .client import SwarmClient, _loads, UsageReporter, call_tool_sync
+from .config import AgentConfig, PodmanConfig
+from .llm import Budget, LLMClient
+from .logging import console, get_logger
+from .podman_runner import PodmanRunner
+from .prompts import AGENT_SYSTEM
+
+log = get_logger()
+
+
+class AgentHarness:
+    def __init__(self, cfg: AgentConfig, name: str = "agent", workdir: str | None = None) -> None:
+        self.cfg = cfg
+        self.name = name
+        self.workdir = str(workdir or os.getcwd()).rstrip(os.sep) or os.sep
+        self.agent_uid = self._load_or_create_identity()
+        self.budget = Budget()
+        self.usage = UsageReporter(cfg.daemon_endpoint)
+        self.budget.on_record = self.usage.push
+        self.llm = LLMClient(cfg.llm, self.budget)
+        self.podman = PodmanRunner(PodmanConfig())
+        self.url = cfg.daemon_endpoint
+        self._stop = False
+        self.agent_types_by_id = {t.id: t for t in cfg.agent_types}
+        self._current_tid: int | None = None
+        self._lease_thread: threading.Thread | None = None
+        self._agent_id: int | None = None
+
+    def _identity_path(self) -> str:
+        return os.path.join(self.workdir, ".swarm_agent_id")
+
+    def _persist_agent_id(self, agent_id: int | None) -> None:
+        """Record the daemon-assigned numeric id alongside the uid in the identity file."""
+        if agent_id is None:
+            return
+        try:
+            with open(self._identity_path(), "a", encoding="utf-8") as fh:
+                fh.write(f"\nagent_id={int(agent_id)}\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _load_or_create_identity(self) -> str:
+        """Return the agent's persistent unique id, anchored to its run directory.
+
+        Read/creates {workdir}/.swarm_agent_id so a restarted agent launched from the
+        same directory keeps the same id (and thus the same daemon agent row).
+        """
+        path = self._identity_path()
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as fh:
+                    existing = fh.read().strip()
+                if existing:
+                    return existing
+            os.makedirs(os.path.dirname(path), exist_ok=True) if os.path.dirname(path) else None
+            fresh = str(uuid.uuid4())
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(fresh)
+            return fresh
+        except Exception:  # noqa: BLE001 - never block startup on identity persistence
+            return str(uuid.uuid4())
+
+    def stop(self) -> None:
+        self._stop = True
+
+    def shutdown(self) -> None:
+        self._stop = True
+        self.usage.stop()
+
+    async def _act(self, c: SwarmClient, tid: int, stage: str, message: str = "", detail: str = "") -> None:
+        try:
+            await c.tool("report_activity", task_id=tid, stage=stage, message=message, detail=detail)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _save(self, c: SwarmClient, tid: int, name: str, content: str, kind: str = "text") -> None:
+        try:
+            await c.tool("save_artefact", task_id=tid, name=name, content=content, kind=kind)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _start_lease(self, tid: int, ttl: float) -> None:
+        """While this agent owns a task, renew the lease from a background thread so the task
+        is only reclaimable if the agent actually dies (lease lapses) rather than on a slow step."""
+        self._stop_lease()
+        self._current_tid = tid
+        interval = max(1.0, float(ttl) / 4.0)
+
+        def _loop() -> None:
+            while not self._stop and self._current_tid == tid:
+                try:
+                    call_tool_sync(self.url, "renew_lease", task_id=tid, agent_id=self.agent_uid)
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(interval)
+
+        self._lease_thread = threading.Thread(target=_loop, daemon=True)
+        self._lease_thread.start()
+
+    def _stop_lease(self) -> None:
+        self._current_tid = None
+        self._lease_thread = None
+
+    @staticmethod
+    def _resume_context(claimed: dict) -> str:
+        """Build a resume hint so the agent continues prior work instead of restarting.
+
+        Used for a task adopted from a crashed agent (recovered) or a follow-up task whose
+        parent's partial result was seeded via `resume_context`.
+        """
+        parts: list[str] = []
+        if claimed.get("recovered"):
+            prior_text = "".join(claimed.get("prior_transcript") or [])
+            prior_arts = ", ".join(claimed.get("prior_artefacts") or [])
+            if prior_text:
+                parts.append("Partial prior output:\n" + prior_text[-4000:])
+            if prior_arts:
+                parts.append("Existing artefacts: " + prior_arts)
+        resume = claimed.get("resume_context") or ""
+        if resume and resume.strip():
+            parts.append("Continue from the previous attempt's work:\n" + resume.strip()[-4000:])
+        if claimed.get("followup_of") and claimed.get("followup_depth"):
+            parts.append(f"NOTE: this is follow-up #{claimed.get('followup_depth')} of task #{claimed.get('followup_of')}.")
+        return "\n\n".join(parts)
+
+    async def _run_once(self, c: SwarmClient) -> bool:
+        claimed = _loads(await c.tool("claim_task", agent_id=self.agent_uid))
+        if not (claimed and claimed.get("claimed")):
+            return False
+        task = claimed["task"]
+        tid = task["id"]
+        workdir = claimed.get("workdir")
+        console(f"swarm-agent {self.name}: claimed #{tid} '{task['title']}' (workdir={workdir})")
+        log.info("agent %s claimed task %s (%s)", self.name, tid, task["title"])
+        await self._act(c, tid, "claim", f"{self.name} claimed task", task["title"])
+        ttl = float(claimed.get("lease_ttl", 240.0))
+        self._start_lease(tid, ttl)
+        resume = self._resume_context(claimed)
+        if claimed.get("recovered"):
+            console(f"swarm-agent {self.name}: recovered #{tid} from a prior agent; resuming prior work")
+
+        # 2. search prior context
+        context = []
+        if self.cfg.llm.api_key:
+            hits = _loads(await c.tool("search_context", query=task["description"], k=4)) or []
+            context = hits
+            await self._act(c, tid, "search", f"found {len(hits)} prior context hit(s)")
+
+        submitted = False
+        draft: str | None = None
+        try:
+            # 3+4. build the response from the LLM, then run produced code in-container
+            t0 = time.time()
+            result_text = await self._work(c, task, tid, context, resume)
+            elapsed = time.time() - t0
+            if not result_text.strip():
+                result_text = "(agent produced no result)"
+            draft = result_text
+            await self._save(c, tid, "result.md", result_text, "markdown")
+            await self._act(c, tid, "result", f"result ready ({len(result_text)} chars, {elapsed:.1f}s)", "")
+            if self._stop:
+                # Closing with finished work in hand: hand it off as an artefact, don't mark complete.
+                console(f"swarm-agent {self.name}: closing; releasing #{tid} with work for another agent")
+            else:
+                await c.tool("submit_result", task_id=tid, result=result_text)
+                submitted = True
+                console(f"swarm-agent {self.name}: completed #{tid} in {elapsed:.1f}s")
+                log.info("agent %s completed task %s", self.name, tid)
+        except Exception as exc:  # noqa: BLE001
+            console(f"swarm-agent {self.name}: FAILED #{tid}: {type(exc).__name__}: {exc}")
+            log.warning("agent %s failed task %s: %s", self.name, tid, exc)
+            await self._act(c, tid, "error", f"{type(exc).__name__}: {exc}")
+            await c.tool("mark_failed", task_id=tid, detail=str(exc)[:500])
+        finally:
+            self._stop_lease()
+            if not submitted:
+                # We are closing (or errored) with unfinished work: persist a partial result
+                # as an artefact and return the task to the queue so another agent can continue.
+                partial = draft if draft and draft.strip() else None
+                await c.tool("release_task", task_id=tid, actor=self.name, partial_result=partial)
+                await self._act(c, tid, "released", f"{self.name} released task for another agent")
+                console(f"swarm-agent {self.name}: released #{tid} (unfinished work saved, task requeued)")
+        return True
+
+    async def _work(self, c: SwarmClient, task: dict, tid: int, context: list, resume: str = "") -> str:
+        """Ask the LLM to perform the task. Produced code is executed in a podman container.
+        If no LLM api_key is configured, fall back to a deterministic local result so the
+        pipeline still runs end-to-end (real research requires an api_key)."""
+        if not self.cfg.llm.api_key:
+            await self._act(c, tid, "synthetic", "no api_key; placeholder result")
+            console(f"  -> no LLM api_key in {self.cfg.llm.base_url}; using placeholder result (set api_key for real research)")
+            return self._synthetic_result(task, context)
+        await self._act(
+            c, tid, "llm_start",
+            f"calling model {self.cfg.llm.model} (base={self.cfg.llm.base_url}, timeout={self.cfg.llm.timeout}s)",
+        )
+        messages = [
+            {"role": "system", "content": AGENT_SYSTEM},
+            {"role": "user", "content": f"TASK: {task['title']}\n\n{task['description']}\n\nPrior context:\n{json.dumps(context, indent=2)[:4000]}\n\n{resume}\n\nWrite the finished result for this task."},
+        ]
+        result: str | None = None
+        attempts = 0
+        iters = 0
+        while iters < self.cfg.max_loop_iterations:
+            attempts += 1
+            t0 = time.time()
+            if self.cfg.stream_transcript:
+                result = await self._llm_stream(c, tid, messages)
+            else:
+                result = self.llm.chat(messages)
+            fin = getattr(self.llm, "last_finish_reason", "") or ""
+            await self._act(c, tid, "llm_done", f"got {len(result)} chars in {time.time()-t0:.1f}s (finish={fin})")
+            if not (result or "").strip():
+                # Empty/truncated output: retry rather than burning a loop iteration.
+                await self._act(c, tid, "retry", f"empty model output (finish={fin}); retrying")
+                if attempts >= self.cfg.max_loop_iterations * 3:
+                    break
+                continue
+            iters += 1
+            if "write code" in task.get("description", "").lower():
+                code = self._extract_code(result)
+                if code:
+                    await self._save(c, tid, "main.py", code, "code")
+                    run = self.podman.run_script(code, task.get("required_agent_type"))
+                    await self._save(c, tid, "exec_stdout.txt", run.stdout or "(no stdout)", "log")
+                    await self._save(c, tid, "exec_stderr.txt", run.stderr or "(no stderr)", "log")
+                    await self._act(c, tid, "exec", f"code exit={run.exit_code}", "")
+                    messages.append({"role": "assistant", "content": result})
+                    messages.append(
+                        {"role": "user", "content": f"Code exit={run.exit_code}\nstdout:\n{run.stdout[:3000]}\nstderr:\n{run.stderr[:2000]}\nIntegrate results and give the final written result."}
+                    )
+            done = self.llm.chat(
+                messages + [{"role": "user", "content": "Is the task complete? Reply YES or NO."}]
+            ).strip().upper()
+            if done.startswith("YES"):
+                break
+        result = result or ""
+        final = self.llm.chat(messages + [{"role": "user", "content": "Final written result now (no preamble)."}])
+        return final or result
+
+    async def _llm_stream(self, c: SwarmClient, tid: int, messages: list) -> str:
+        """Stream the LLM response and push transcript deltas to the daemon near-live."""
+        q: queue.Queue = queue.Queue()
+        holder: dict = {}
+        done = threading.Event()
+
+        def _run() -> None:
+            try:
+                holder["result"] = self.llm.chat_stream(messages, on_delta=lambda d: q.put(d))
+            except BaseException as exc:  # noqa: BLE001
+                holder["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=_run, daemon=True).start()
+
+        async def _drain() -> None:
+            buf: list[str] = []
+            while not q.empty():
+                try:
+                    buf.append(q.get_nowait())
+                except queue.Empty:
+                    break
+            if buf:
+                chunk = "".join(buf)
+                for i in range(0, len(chunk), 4000):
+                    await c.tool("report_transcript", task_id=tid, delta=chunk[i : i + 4000])
+
+        while not done.is_set() or not q.empty():
+            await _drain()
+            await asyncio.sleep(0.3)
+        await _drain()
+        if "error" in holder:
+            raise holder["error"]
+        return holder.get("result", "")
+
+    @staticmethod
+    def _synthetic_result(task: dict, context: list) -> str:
+        """Deterministic pseudo-result so the pipeline completes without an LLM key."""
+        q = task.get("description") or task.get("title") or ""
+        lines = [f"# {task.get('title')}", "", f"Question: {q}", ""]
+        if context:
+            lines.append("Relevant prior context:")
+            for hit in context[:3]:
+                lines.append(f"- {str(hit.get('text'))[:200]}")
+            lines.append("")
+        lines.append(
+            "Findings: This task was processed by the swarm harness; no LLM api_key was configured, "
+            "so this is a placeholder result. Configure an api_key in agent.toml to obtain a real research result."
+        )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _extract_code(text: str) -> str | None:
+        import re
+
+        m = re.search(r"```(?:python)?\s*\n(.*?)\n```", text, re.DOTALL)
+        return m.group(1) if m else None
+
+    def _install_signal_handlers(self) -> None:
+        import signal
+
+        def _handler(_signum, _frame):  # noqa: ANN001
+            self._stop = True
+            console(f"swarm-agent {self.name}: shutdown requested; finishing current task cleanly")
+
+        try:
+            signal.signal(signal.SIGTERM, _handler)
+            signal.signal(signal.SIGINT, _handler)
+        except ValueError:
+            pass  # not the main thread
+
+    async def run_forever(self) -> None:
+        self._install_signal_handlers()
+        async with SwarmClient(self.url).connect() as c:
+            reg = _loads(await c.tool(
+                "register_agent",
+                agent_type="generic",
+                name=self.name,
+                workdir=self.workdir,
+                hostname=socket.gethostname(),
+                agent_uid=self.agent_uid,
+                pid=os.getpid(),
+            ))
+            if reg and reg.get("agent"):
+                self._agent_id = reg["agent"].get("id")
+                self._persist_agent_id(self._agent_id)
+            console(
+                f"swarm-agent {self.name}: connected to daemon at {self.url} "
+                f"[uid={self.agent_uid[:8]} id={self._agent_id} workdir={self.workdir}]"
+            )
+            log.info("agent %s connected to daemon at %s", self.name, self.url)
+            while not self._stop:
+                handled = await self._run_once(c)
+                if not handled:
+                    await asyncio.sleep(1.0)
+                else:
+                    await asyncio.sleep(0.1)
+            self._stop_lease()
+            self.usage.stop()
+            console(f"swarm-agent {self.name}: stopped")

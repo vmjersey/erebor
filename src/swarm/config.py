@@ -1,0 +1,216 @@
+"""Configuration models and TOML loaders for swarm.toml (daemon) and agent.toml."""
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+SWARM_STATES = {
+    "proposed",
+    "queued",
+    "running",
+    "completed",
+    "verified",
+    "incomplete",
+    "failed",
+    "removed",
+}
+
+
+@dataclass
+class LLMConfig:
+    api_key: str = ""
+    base_url: str = "https://api.openai.com/v1"
+    model: str = "gpt-4o-mini"
+    timeout: float = 60.0  # per-request timeout (seconds); end of hang on unresponsive endpoints
+    max_retries: int = 1
+    max_output_tokens: int = 8192  # max output tokens per completion; a generous cap so providers don't truncate mid-sentence
+
+
+@dataclass
+class EmbeddingsConfig:
+    api_key: str = ""
+    base_url: str = "https://api.openai.com/v1"
+    model_name: str = "text-embedding-3-small"
+
+
+@dataclass
+class PodmanConfig:
+    images: dict[str, str] = field(default_factory=dict)  # agent_type -> image
+    run_flags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class BudgetConfig:
+    max_tokens: int = 0  # 0 = unlimited
+    max_money: float = 0.0  # 0 = unlimited
+
+
+@dataclass
+class LoggingConfig:
+    file: str | None = None
+    level: str = "INFO"
+    audit_path: str = "audit.jsonl"
+
+
+@dataclass
+class ServerEndpoint:
+    host: str = "127.0.0.1"
+    port: int = 8000
+
+
+@dataclass
+class SwarmConfig:
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
+    vector_db_path: str = "vector_store"
+    sqlite_path: str = "swarm.db"
+    artefacts_path: str = "artefacts"
+    podman: PodmanConfig = field(default_factory=PodmanConfig)
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
+    pricing: dict[str, tuple[float, float]] = field(default_factory=dict)  # model -> (in,out) per 1M tokens
+    orchestrator_agent_max: int = 3
+    lease_ttl_seconds: float = 240.0
+    max_followup_depth: int = 5
+    max_decomposition_tasks: int = 1000  # ceiling for the number of sub-tasks to grow toward; 0 = unlimited
+    max_decomposition_per_call: int = 15  # how many sub-tasks a single decompose/expand call returns
+    max_decomposition_depth: int = 10  # max depth of the sub-task dependency tree
+    logging: LoggingConfig = field(default_factory=LoggingConfig)
+    dashboard: ServerEndpoint = field(default_factory=ServerEndpoint)
+    mcp: ServerEndpoint = field(default_factory=ServerEndpoint)
+
+
+@dataclass
+class AgentType:
+    id: str
+    name: str
+    description: str
+    system_prompt: str
+    tools: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AgentConfig:
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    agent_types: list[AgentType] = field(default_factory=list)
+    max_loop_iterations: int = 5
+    stream_transcript: bool = True
+    tools: dict[str, Any] = field(default_factory=dict)  # extra tool settings
+    daemon_endpoint: str = "http://127.0.0.1:8000"
+    workdir: str = ""  # optional explicit run directory (defaults to the process cwd)
+
+
+@dataclass
+class Problem:
+    question: str = ""
+
+
+def _server(raw: dict[str, Any] | None, default: ServerEndpoint) -> ServerEndpoint:
+    if not raw:
+        return default
+    return ServerEndpoint(host=raw.get("host", default.host), port=raw.get("port", default.port))
+
+
+def _base(path: str | Path) -> Path:
+    return Path(path).resolve().parent
+
+
+def load_swarm_config(path: str | Path) -> SwarmConfig:
+    base = _base(path)
+    data = tomllib.loads(Path(path).read_text())
+    cfg = SwarmConfig()
+
+    def rel(p: str) -> str:
+        pth = Path(p)
+        return str(pth if pth.is_absolute() else (base / pth))
+
+    cfg.vector_db_path = rel(data.get("vector_db", {}).get("path", cfg.vector_db_path))
+    cfg.sqlite_path = rel(data.get("sqlite_path", cfg.sqlite_path))
+    cfg.artefacts_path = rel(data.get("artefacts_path", cfg.artefacts_path))
+
+    if "llm" in data:
+        l = parse_llm(data["llm"])
+        cfg.llm = l
+    if "embeddings" in data:
+        e = data["embeddings"]
+        cfg.embeddings = EmbeddingsConfig(
+            api_key=e.get("api_key", ""), base_url=e.get("base_url", ""), model_name=e.get("model_name", "")
+        )
+
+    if "podman" in data:
+        p = data["podman"]
+        cfg.podman = PodmanConfig(images=p.get("images", {}), run_flags=list(p.get("run_flags", [])))
+
+    if "budget" in data:
+        b = data["budget"]
+        cfg.budget = BudgetConfig(max_tokens=int(b.get("max_tokens", 0)), max_money=float(b.get("max_money", 0.0)))
+
+    if "pricing" in data:
+        for model, costs in data["pricing"].items():
+            if isinstance(costs, dict):
+                cfg.pricing[model] = (float(costs.get("input", 0.0)), float(costs.get("output", 0.0)))
+
+    cfg.orchestrator_agent_max = int(data.get("orchestrator_agent_max", cfg.orchestrator_agent_max))
+    cfg.lease_ttl_seconds = float(data.get("lease_ttl_seconds", cfg.lease_ttl_seconds))
+    cfg.max_followup_depth = int(data.get("max_followup_depth", cfg.max_followup_depth))
+    cfg.max_decomposition_tasks = int(data.get("max_decomposition_tasks", cfg.max_decomposition_tasks))
+    cfg.max_decomposition_per_call = int(data.get("max_decomposition_per_call", cfg.max_decomposition_per_call))
+    cfg.max_decomposition_depth = int(data.get("max_decomposition_depth", cfg.max_decomposition_depth))
+
+    if "logging" in data:
+        lg = data["logging"]
+        cfg.logging = LoggingConfig(
+            file=rel(lg.get("file")) if lg.get("file") else None,
+            level=lg.get("level", "INFO"),
+            audit_path=rel(lg.get("audit_path", "audit.jsonl")),
+        )
+
+    if "dashboard" in data:
+        cfg.dashboard = _server(data["dashboard"], cfg.dashboard)
+    if "mcp" in data:
+        cfg.mcp = _server(data["mcp"], cfg.mcp)
+
+    return cfg
+
+
+def parse_llm(raw: dict[str, Any]) -> LLMConfig:
+    return LLMConfig(
+        api_key=raw.get("api_key", ""),
+        base_url=raw.get("base_url", ""),
+        model=raw.get("model", ""),
+        timeout=float(raw.get("timeout", 60.0)),
+        max_retries=int(raw.get("max_retries", 1)),
+        max_output_tokens=int(raw.get("max_output_tokens", 0)),
+    )
+
+
+def load_problem(path: str | Path) -> Problem:
+    data = tomllib.loads(Path(path).read_text())
+    return Problem(question=data.get("question", ""))
+
+
+def load_agent_config(path: str | Path) -> AgentConfig:
+    data = tomllib.loads(Path(path).read_text())
+    cfg = AgentConfig()
+
+    if "llm" in data:
+        cfg.llm = parse_llm(data["llm"])
+
+    for raw in data.get("agent_types", []):
+        cfg.agent_types.append(
+            AgentType(
+                id=raw["id"],
+                name=raw.get("name", raw["id"]),
+                description=raw.get("description", ""),
+                system_prompt=raw.get("system_prompt", ""),
+                tools=list(raw.get("tools", [])),
+            )
+        )
+
+    cfg.max_loop_iterations = int(data.get("max_loop_iterations", cfg.max_loop_iterations))
+    cfg.stream_transcript = bool(data.get("stream_transcript", cfg.stream_transcript))
+    cfg.tools = data.get("tools", {}) or {}
+    cfg.daemon_endpoint = data.get("daemon_endpoint", cfg.daemon_endpoint)
+    cfg.workdir = data.get("workdir", cfg.workdir)
+    return cfg

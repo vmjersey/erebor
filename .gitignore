@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.db
+*.db-wal
+*.db-shm
+vector_store/
+*.log
+audit.jsonl
+swarm.db
+*.egg-info

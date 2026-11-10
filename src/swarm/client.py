@@ -1,0 +1,137 @@
+"""Thin async + sync client wrapper over the daemon's Streamable HTTP MCP endpoint.
+
+Agents and the orchestrator use this to call queue tools and read resources. Sync methods
+wrap the async session via asyncio.run for convenience in CLI task loops.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import queue
+import threading
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+
+def _content_text(result: Any) -> Any:
+    try:
+        for c in result.content or []:
+            if getattr(c, "type", "") == "text":
+                return c.text
+    except Exception:
+        pass
+    try:
+        if result and getattr(result, "structuredContent", None):
+            return result.structuredContent
+    except Exception:
+        pass
+    return None
+
+
+class SwarmClient:
+    """Async MCP client; use `async with SwarmClient(url) as c:`."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.session: ClientSession | None = None
+
+    @asynccontextmanager
+    async def connect(self) -> AsyncIterator["SwarmClient"]:
+        async with streamable_http_client(self.url) as streams:
+            async with ClientSession(streams[0], streams[1]) as session:
+                await session.initialize()
+                self.session = session
+                try:
+                    yield self
+                finally:
+                    self.session = None
+
+    async def tool(self, tool_name: str, **kwargs: Any) -> Any:
+        assert self.session is not None, "client not connected"
+        res = await self.session.call_tool(tool_name, kwargs or None)
+        return _content_text(res)
+
+    async def read_tool(self, tool_name: str, **kwargs: Any) -> Any:
+        return await self.tool(tool_name, **kwargs)
+
+    async def resource(self, uri: str) -> Any:
+        assert self.session is not None, "client not connected"
+        res = await self.session.read_resource(uri)
+        contents = getattr(res, "contents", None) or []
+        try:
+            return contents[0].text
+        except (IndexError, AttributeError):
+            return None
+
+
+def call_tool_sync(url: str, tool_name: str, **kwargs: Any) -> Any:
+    async def _run() -> Any:
+        async with SwarmClient(url).connect() as c:
+            return await c.tool(tool_name, **kwargs)
+
+    return asyncio.run(_run())
+
+
+def read_resource_sync(url: str, uri: str) -> Any:
+    async def _run() -> Any:
+        async with SwarmClient(url).connect() as c:
+            return await c.resource(uri)
+
+    return asyncio.run(_run())
+
+
+class UsageReporter:
+    """Best-effort background pusher that persists token/cost deltas to the daemon.
+
+    put() from any context (including inside a running asyncio event loop) enqueues a delta;
+    a dedicated daemon thread (with its own event loop) drains the queue and calls the
+    daemon's report_usage tool, so every LLM call lands in SQLite almost immediately without
+    ever calling asyncio.run() on the hot path.
+    """
+
+    def __init__(self, url: str) -> None:
+        self._url = url
+        self._q: "queue.Queue[tuple[int, int, float]]" = queue.Queue()
+        self._stop_flag = False
+        self._thread = threading.Thread(target=self._run, name="usage-reporter", daemon=True)
+        self._thread.start()
+
+    def push(self, inp: int, out: int, cost: float) -> None:
+        try:
+            self._q.put_nowait((int(inp), int(out), float(cost)))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _run(self) -> None:
+        while True:
+            if self._stop_flag and self._q.empty():
+                return
+            try:
+                inp, out, cost = self._q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            self._send(inp, out, cost)
+
+    def _send(self, inp: int, out: int, cost: float) -> None:
+        try:
+            call_tool_sync(self._url, "report_usage", input_tokens=inp, output_tokens=out, cost=cost)
+        except Exception:  # noqa: BLE001
+            # One shot only: don't spin on a persistently-unreachable daemon.
+            pass
+
+    def stop(self) -> None:
+        """Stop the reporter, draining any queued deltas first."""
+        self._stop_flag = True
+        self._thread.join(timeout=5.0)
+
+
+def _loads(text: str | None) -> Any:
+    if text is None:
+        return None
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return text

@@ -1,0 +1,322 @@
+from __future__ import annotations
+
+import asyncio
+import socket
+import threading
+import time
+
+import pytest
+
+from swarm.client import SwarmClient, UsageReporter, _loads
+from swarm.llm import Budget
+from swarm.logging import AuditLog
+from swarm.mcp_server import SwarmServer
+from swarm.store.db import TaskStore
+from swarm.store.vectors import VectorStore
+
+
+class FakeEmbed:
+    def embed_query(self, text: str) -> list[float]:
+        return [float(len(text))]
+
+
+def _free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+@pytest.fixture()
+def swarm_env(tmp_path):
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    store = TaskStore(tmp_path / "t.db", audit=audit)
+    vectors = VectorStore(tmp_path / "vs", embedder=FakeEmbed())
+    budget = Budget()
+
+    def _persist(inp, out, cost):
+        store.bump_counter("tokens_in", inp)
+        store.bump_counter("tokens_out", out)
+        store.bump_counter("cost", cost)
+
+    budget.on_record = _persist
+    server = SwarmServer(store, vectors, budget, artefacts_path=str(tmp_path / "art"))
+    port = _free_port()
+
+    def _serve():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(
+            server.server.run_streamable_http_async(
+                host="127.0.0.1", port=port, streamable_http_path="/mcp", stateless_http=True
+            )
+        )
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+    for _ in range(50):
+        try:
+            asyncio.run(connect_and_ping(port))
+            break
+        except Exception:
+            time.sleep(0.1)
+    yield {"port": port, "store": store}
+
+
+async def connect_and_ping(port: int):
+    async with SwarmClient(f"http://127.0.0.1:{port}/mcp").connect():
+        pass
+
+
+async def _full_flow(port: int):
+    url = f"http://127.0.0.1:{port}/mcp"
+    async with SwarmClient(url).connect() as c:
+        # propose
+        proposed = _loads(await c.tool("propose_task", title="T1", description="Research causal ML methods.", required_agent_type="research", priority=5))
+        tid = proposed["task"]["id"]
+
+        # orchestrator approves
+        await c.tool("approve_task", task_id=tid)
+
+        # agent claims
+        claimed = _loads(await c.tool("claim_task"))
+        assert claimed["claimed"] is True
+        assert claimed["task"]["id"] == tid
+        assert claimed["task"]["state"] == "running"
+
+        # submit
+        await c.tool("submit_result", task_id=tid, result="A genuine completed research result with enough detail.")
+
+        # verify
+        await c.tool("verify_task", task_id=tid)
+
+        # report usage + resources
+        await c.tool("report_usage", input_tokens=10, output_tokens=5, cost=0.001)
+
+        tasks_text = await c.resource("swarm://tasks")
+        tasks = _loads(tasks_text)
+        assert tasks[0]["state"] == "verified"
+
+        usage = _loads(await c.resource("swarm://usage"))
+        return usage
+
+
+def test_full_mcp_flow(swarm_env):
+    port = swarm_env["port"]
+    usage = asyncio.run(_full_flow(port))
+    assert usage["tokens_in"] == 10
+    assert usage["tokens_out"] == 5
+    # the submit embedded the completed task into the vector store
+    assert swarm_env["store"].get_tasks(["verified"])[0].state == "verified"
+
+
+async def _drilldown_flow(port: int, tmp_path):
+    url = f"http://127.0.0.1:{port}/mcp"
+    async with SwarmClient(url).connect() as c:
+        prop = _loads(await c.tool("propose_task", title="T", description="A research task description."))
+        tid = prop["task"]["id"]
+        await c.tool("approve_task", task_id=tid)
+        await c.tool("report_activity", task_id=tid, stage="claim", message="claimed")
+        await c.tool("report_transcript", task_id=tid, delta="the raw")
+        await c.tool("report_transcript", task_id=tid, delta=" transcript")
+        await c.tool("save_artefact", task_id=tid, name="result.md", content="# done", kind="markdown")
+        detail = _loads(await c.tool("get_task_detail", task_id=tid))
+        return tid, detail
+
+
+def test_drilldown_tools(swarm_env, tmp_path):
+    port = swarm_env["port"]
+    tid, detail = asyncio.run(_drilldown_flow(port, tmp_path))
+    assert tid is not None
+    assert len(detail["activity"]) == 1
+    assert detail["activity"][0]["stage"] == "claim"
+    assert detail["transcript"] != []
+    assert "".join(d["delta"] for d in detail["transcript"]) == "the raw transcript"
+    assert len(detail["artefacts"]) == 1
+    assert detail["artefacts"][0]["name"] == "result.md"
+
+
+def test_claim_adopts_expired_lease(swarm_env, tmp_path):
+    port = swarm_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = swarm_env["store"]
+    t = store.add_task("T", "desc", None, 0, "queued", "o")
+    # first agent claims it, then its lease is manually lapsed (simulated crash)
+    store.claim_next("dead-agent", ttl_seconds=5)
+    store._conn.execute("UPDATE tasks SET lease_until=? WHERE id=?", ("2000-01-01T00:00:00+00:00", t.id))
+    store._conn.commit()
+
+    async def _drive():
+        async with SwarmClient(url).connect() as c:
+            claimed = _loads(await c.tool("claim_task", agent_id="alive-agent"))
+            return claimed
+
+    claimed = asyncio.run(_drive())
+    assert claimed["claimed"] is True
+    assert claimed["recovered"] is True
+    assert claimed["task"]["id"] == t.id
+    assert store.get_task(t.id).lease_owner == "alive-agent"
+
+
+def test_release_saves_partial_result(swarm_env, tmp_path):
+    port = swarm_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = swarm_env["store"]
+    t = store.add_task("T", "desc", None, 0, "queued", "o")
+    g, _ = store.claim_next("agent-1", ttl_seconds=5)
+
+    async def _drive():
+        async with SwarmClient(url).connect() as c:
+            await c.tool("release_task", task_id=t.id, actor="agent-1", partial_result="my draft work")
+
+    asyncio.run(_drive())
+    rt = store.get_task(t.id)
+    assert rt.state == "queued" and rt.lease_owner is None
+    arts = store.get_artefacts(t.id)
+    assert any(a["name"] == "partial_result.md" for a in arts)
+    # file written on disk
+    p = tmp_path / "art" / f"task-{t.id}" / "partial_result.md"
+    assert p.is_file() and "my draft work" in p.read_text()
+
+
+def test_renew_lease_roundtrip(swarm_env, tmp_path):
+    port = swarm_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = swarm_env["store"]
+    store.add_task("T", "desc", None, 0, "queued", "o")
+    g, _ = store.claim_next("agent-1", ttl_seconds=5)
+
+    async def _drive():
+        async with SwarmClient(url).connect() as c:
+            ok1 = _loads(await c.tool("renew_lease", task_id=g.id, agent_id="agent-1"))
+            ok2 = _loads(await c.tool("renew_lease", task_id=g.id, agent_id="intruder"))
+            return ok1, ok2
+
+    ok1, ok2 = asyncio.run(_drive())
+    assert ok1["ok"] is True
+    assert ok2["ok"] is False
+
+
+def test_agent_graceful_close_releases_task(swarm_env, tmp_path):
+    from swarm.agent_loop import AgentHarness
+    from swarm.config import AgentConfig
+
+    port = swarm_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = swarm_env["store"]
+    t = store.add_task("T", "desc", None, 0, "queued", "o")
+
+    cfg = AgentConfig(daemon_endpoint=url)
+    cfg.llm.api_key = ""
+    h = AgentHarness(cfg, name="a1")
+
+    async def fake_work(c, task, tid, context, resume=""):
+        return "draft work produced while closing"
+
+    h._work = fake_work
+    h._stop = True  # simulate close request mid-task
+
+    async def _drive():
+        async with SwarmClient(url).connect() as c:
+            return await h._run_once(c)
+
+    asyncio.run(_drive())
+    rt = store.get_task(t.id)
+    assert rt.state == "queued"  # released, not completed
+    assert rt.lease_owner is None
+    arts = store.get_artefacts(t.id)
+    assert any(a["name"] == "partial_result.md" for a in arts)
+
+
+def test_agent_resume_context_builds_hint():
+    from swarm.agent_loop import AgentHarness
+    from swarm.config import AgentConfig
+
+    h = AgentHarness(AgentConfig(), name="x")
+    claimed = {"recovered": True, "prior_transcript": ["old ", "output"], "prior_artefacts": ["partial_result.md"]}
+    hint = h._resume_context(claimed)
+    assert "old output" in hint
+    assert "partial_result.md" in hint
+    # not recovered -> empty
+    assert h._resume_context({"recovered": False}) == ""
+    # a follow-up task seeds its parent's partial result even without "recovered"
+    hint = h._resume_context({"recovered": False, "resume_context": "parent work abc", "followup_of": 5, "followup_depth": 2})
+    assert "parent work abc" in hint
+    assert "follow-up #2 of task #5" in hint
+
+def test_requeue_running_tasks_mcp(swarm_env):
+    store = swarm_env["store"]
+    t = store.add_task("T", "desc", None, 0, "queued", "o")
+    g, _ = store.claim_next("agent-1", ttl_seconds=5)
+    assert store.get_task(t.id).state == "running"
+    url = f"http://127.0.0.1:{swarm_env['port']}/mcp"
+
+    async def _drive():
+        async with SwarmClient(url).connect() as c:
+            out = _loads(await c.tool("requeue_running_tasks"))
+
+    asyncio.run(_drive())
+    assert store.get_task(t.id).state == "queued"
+    assert store.get_task(t.id).lease_owner is None
+
+
+def test_report_usage_persists_across_restart(swarm_env):
+    store = swarm_env["store"]
+    url = f"http://127.0.0.1:{swarm_env['port']}/mcp"
+
+    async def _drive():
+        async with SwarmClient(url).connect() as c:
+            await c.tool("report_usage", input_tokens=7, output_tokens=3, cost=0.004)
+
+    asyncio.run(_drive())
+    saved = store.get_counters()
+    assert saved["tokens_in"] == 7
+    assert saved["tokens_out"] == 3
+    assert abs(saved["cost"] - 0.004) < 1e-9
+    # simulate a daemon restart: fresh Budget seeded from the persisted store counters
+    b2 = Budget()
+    b2.tokens_in = int(saved.get("tokens_in", 0))
+    b2.tokens_out = int(saved.get("tokens_out", 0))
+    b2.cost = float(saved.get("cost", 0.0)) or 0.0
+    assert b2.tokens_in == 7 and b2.tokens_out == 3
+    assert abs(b2.cost - 0.004) < 1e-9
+
+
+def test_orchestrator_pushes_usage_per_record():
+    from swarm.config import SwarmConfig
+    from swarm.orchestrator import Orchestrator
+
+    cfg = SwarmConfig()
+    cfg.llm.api_key = "x"
+    o = Orchestrator(cfg)
+    assert o.budget.on_record is not None  # wired by default
+    calls = []
+    o.budget.on_record = lambda inp, out, cost: calls.append((inp, out, cost))
+
+    # every record() pushes its own deltas (one call per LLM call), not batched
+    o.budget.record(10, 4, None, "m")
+    o.budget.record(2, 1, 0.5, "m")
+    assert len(calls) == 2
+    inp, out, cost = calls[0]
+    assert inp == 10 and out == 4
+    assert abs(cost - 3.9e-06) < 1e-12  # estimated from default pricing (unknown model)
+    assert calls[1] == (2, 1, 0.5)
+    assert isinstance(o.usage, UsageReporter)
+    o.stop()
+
+
+def test_usage_reporter_persists_to_store(swarm_env):
+    store = swarm_env["store"]
+    url = f"http://127.0.0.1:{swarm_env['port']}/mcp"
+    r = UsageReporter(url)
+    r.push(11, 6, 0.01)
+    r.stop()
+    # background thread sends shortly; poll briefly for persistence
+    for _ in range(100):
+        c = store.get_counters()
+        if int(c.get("tokens_in", 0)) == 11 and int(c.get("tokens_out", 0)) == 6:
+            break
+        time.sleep(0.02)
+    assert int(store.get_counters()["tokens_in"]) == 11
+    assert int(store.get_counters()["tokens_out"]) == 6

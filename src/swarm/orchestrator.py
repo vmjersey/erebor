@@ -1,0 +1,483 @@
+"""Orchestrator: an MCP client process that continuously vets, verifies, and creates work.
+
+It only manages the queue. It reacts to `proposed` and `completed` tasks, checks for
+duplication via the vector store, handles failures, decides when the run is finished, and
+publishes the final report. Agents are launched independently via `swarm agent`.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import uuid
+
+from .client import SwarmClient, _loads, UsageReporter
+from .config import AgentType, SwarmConfig
+from .llm import Budget, LLMClient
+from .logging import console, get_logger
+from .prompts import (
+    APPROVE_SYSTEM,
+    DECIDE_COMPLETE_SYSTEM,
+    DECOMPOSE_SYSTEM,
+    EXPAND_SYSTEM,
+    REPORT_INTRO_SYSTEM,
+    VERIFY_SYSTEM,
+)
+
+log = get_logger()
+
+
+class Orchestrator:
+    def __init__(
+        self,
+        cfg: SwarmConfig,
+        agent_types: list[AgentType] | None = None,
+        poll_interval: float = 1.0,
+    ) -> None:
+        self.cfg = cfg
+        self.agent_types = agent_types or []
+        self.url = f"http://{cfg.mcp.host}:{cfg.mcp.port}/mcp"
+        self.poll = poll_interval
+        self.budget = Budget(caps=cfg.budget, pricing=cfg.pricing)
+        self.usage = UsageReporter(self.url)
+        self.budget.on_record = self.usage.push
+        self.llm = LLMClient(cfg.llm, self.budget) if cfg.llm.api_key else None
+        self._stop = False
+        self._seen_completed: set[int] = set()
+        self._seen_proposed: set[int] = set()
+        self._decomposed_question = ""
+        self.question = ""
+        self._warned_no_agents = False
+        self._completion_asked = False
+        self.workdir = str(os.getcwd()).rstrip(os.sep) or os.sep
+        self.agent_uid = self._load_or_create_identity()
+
+    def _identity_path(self) -> str:
+        return os.path.join(self.workdir, ".swarm_orchestrator_id")
+
+    def _load_or_create_identity(self) -> str:
+        """Persist a UUID in the run directory so the orchestrator keeps the same agent id
+        (and daemon row) across restarts."""
+        path = self._identity_path()
+        try:
+            if os.path.exists(path):
+                existing = open(path, encoding="utf-8").read().strip()
+                if existing:
+                    return existing
+            fresh = str(uuid.uuid4())
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(fresh)
+            return fresh
+        except Exception:  # noqa: BLE001
+            return str(uuid.uuid4())
+
+    def stop(self) -> None:
+        self._stop = True
+        self.usage.stop()
+
+    # ------------------------------------------------ judging helpers
+    async def _act(self, c: SwarmClient, task_id: int, stage: str, message: str, detail: str = "") -> None:
+        """Record an orchestrator action on the task's live activity timeline."""
+        try:
+            await c.tool("report_activity", task_id=task_id, stage=stage, message=message, detail=detail)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _approve(self, task: dict) -> bool:
+        """Vet a proposed task; returns True to queue it, False to reject."""
+        if not task.get("description") or len(str(task["description"]).strip()) < 10:
+            return False
+        if self.llm:
+            answer = self.llm.chat(
+                [
+                    {"role": "system", "content": APPROVE_SYSTEM},
+                    {"role": "user", "content": f"Does this sub-task fit a coherent research plan?\n{task['description']}"},
+                ]
+            )
+            return answer.strip().upper().startswith("APPROVE")
+        return True
+
+    @staticmethod
+    def _parse_verdict(answer: str) -> tuple[str, str]:
+        """Parse a judge reply like 'INCOMPLETE: reason' into a (verdict, reason) pair.
+
+        The verdict token is the first word (case-insensitive); everything after the
+        colon is the human-readable reason (used to explain why to the next agent).
+        """
+        text = (answer or "").strip()
+        if not text:
+            return ("", "")
+        verdict = text.split(":", 1)[0].strip().upper()
+        reason = text.split(":", 1)[1].strip() if ":" in text else ""
+        if verdict.startswith("INCOMPLETE"):
+            return ("newtask", reason or "result incomplete; a follow-up task is needed")
+        if verdict.startswith("INCORRECT"):
+            return ("requeue", reason or "result incorrect; requeue with clarified description")
+        if verdict.startswith("VERIFIED"):
+            return ("verified", reason or "ok")
+        return ("", text)
+
+    @staticmethod
+    def _result_snippet(result: str, limit: int = 16000) -> str:
+        """Return `result` for the judge, keeping both the head and the tail so a long
+        answer's closing/main block (which is exactly what's most often on the line) is
+        never cut off. Blindly taking the first N chars hides the end of long results and
+        caused complete answers to be misjudged as incomplete/truncated."""
+        result = result or ""
+        if len(result) <= limit:
+            return result
+        tail = max(limit // 4, 1)
+        return result[: limit - tail] + "\n......[truncated; see tail below]......\n" + result[-tail:]
+
+    def _verify(self, task: dict) -> tuple[str, str]:
+        """Judge a completed task. Returns (verdict, message) where verdict in verified|requeue|newtask."""
+        result = task.get("result") or ""
+        if len(result.strip()) < 20:
+            return ("requeue", "result is empty/too short; requeue")
+        if not self.llm:
+            return ("verified", "ok")
+        shown = self._result_snippet(result)
+        answer = self.llm.chat(
+            [
+                {"role": "system", "content": VERIFY_SYSTEM},
+                {"role": "user", "content": f"DESCRIPTION:\n{task['description']}\n\nRESULT:\n{shown}"},
+            ]
+        )
+        verdict, reason = self._parse_verdict(answer)
+        if not verdict:
+            # unparseable judge output: fall back to a conservative requeue
+            return ("requeue", (answer or "unparseable judge output")[:120])
+        return (verdict, reason)
+
+    async def _tick(self, c: SwarmClient) -> None:
+        tasks = _loads(await c.resource("swarm://tasks")) or []
+        run = _loads(await c.resource("swarm://run")) or {}
+        self.question = run.get("question", self.question)
+
+        counts = {}
+        for t in tasks:
+            counts[t["state"]] = counts.get(t["state"], 0) + 1
+        console(
+            f"tick: run={run.get('status')!r} tasks={ {k: counts[k] for k in sorted(counts)} or 0 }"
+            f" q={self.question or '(none)'}"
+        )
+
+        # End conditions
+        if run.get("status") in ("answered", "ended", "budget_exhausted"):
+            console(f"run is {run.get('status')!r}; orchestrator winding down (set api_key in agent.toml for real research)")
+            log.info("run is %s; orchestrator winding down", run.get("status"))
+            self._stop = True
+            return
+        exhausted = self.budget.exhausted()
+        if exhausted:
+            await c.tool("end_swarm", reason=exhausted)
+            return
+
+        # 0. Create work: decompose the question into sub-tasks when idle
+        await self._create_work(c, run)
+
+        # 1. Vet proposed
+        for t in tasks:
+            if t["state"] == "proposed" and t["id"] not in self._seen_proposed:
+                try:
+                    approve = self._approve(t)
+                except Exception as exc:  # noqa: BLE001
+                    console(f"vet #{t['id']}: error {type(exc).__name__}: {exc} (retrying next tick)")
+                    continue
+                self._seen_proposed.add(t["id"])  # only mark handled after success
+                if approve:
+                    await c.tool("approve_task", task_id=t["id"])
+                    await self._act(c, t["id"], "vet", "approved by orchestrator", t["title"])
+                    console(f"vet: approved #{t['id']} '{t['title']}'")
+                    log.info("approved task %s", t["id"])
+                else:
+                    await c.tool("reject_task", task_id=t["id"])
+                    await self._act(c, t["id"], "vet", "rejected by orchestrator", t["title"])
+                    console(f"vet: rejected #{t['id']} '{t['title']}'")
+                    log.info("rejected task %s", t["id"])
+
+        # 2. Verify completed
+        for t in tasks:
+            if t["state"] == "completed" and t["id"] not in self._seen_completed:
+                try:
+                    verdict, note = self._verify(t)
+                except Exception as exc:  # noqa: BLE001
+                    console(f"verify #{t['id']}: error {type(exc).__name__}: {exc} (retrying next tick)")
+                    log.warning("verify error on task %s: %s (will retry)", t["id"], exc)
+                    continue
+                console(f"verify #{t['id']}: {verdict} ({note})")
+                self._seen_completed.add(t["id"])  # only mark handled after a successful judgement
+                if verdict == "verified":
+                    await c.tool("verify_task", task_id=t["id"])
+                    await c.tool("add_verdict", task_id=t["id"], decision="verified", note=note)
+                    await self._act(c, t["id"], "verify", "verified by orchestrator", note)
+                    log.info("verified task %s (%s)", t["id"], note)
+                elif verdict == "requeue":
+                    await c.tool("requeue_task", task_id=t["id"], clear_result=True, new_description=self._clarified(t, note))
+                    self._seen_completed.discard(t["id"])  # it will be re-verified when completed again
+                    await c.tool("add_verdict", task_id=t["id"], decision="requeued", note=note)
+                    await self._act(c, t["id"], "verify", "requeued by orchestrator", note)
+                    log.warning("requeued task %s (%s)", t["id"], note)
+                else:  # newtask
+                    depth = int(t.get("followup_depth", 0) or 0)
+                    max_depth = int(self.cfg.max_followup_depth or 0)
+                    if t.get("final_retry"):
+                        # Already had its final retry; stop the follow-up chain here.
+                        await c.tool("mark_incomplete", task_id=t["id"])
+                        await c.tool("add_verdict", task_id=t["id"], decision="incomplete", note=f"gave up after final retry (max follow-up depth {max_depth} reached): {note}")
+                        await self._act(c, t["id"], "verify", f"stopped after final retry (max follow-up depth {max_depth})", note)
+                        log.warning("stopped task %s after final retry (depth %s)", t["id"], depth)
+                    elif depth < max_depth:
+                        prior = (t.get("result") or "").strip()
+                        new_desc = (
+                            f"REMAINING WORK on task #{t['id']} ('{t['title']}'). The original was judged incomplete.\n"
+                            f"Reason: {note}\n"
+                            f"\nPrior partial result from the last agent:\n{prior[-4000:] or '(none)'}\n"
+                            f"\nOriginal description:\n{t['description']}"
+                        )
+                        await c.tool(
+                            "create_task", title=f"[incomplete] {t['title']}", description=new_desc,
+                            priority=t["priority"], followup_of=t["id"],
+                        )
+                        await c.tool("mark_incomplete", task_id=t["id"])
+                        await c.tool("add_verdict", task_id=t["id"], decision="incomplete", note=note)
+                        await self._act(c, t["id"], "verify", "marked incomplete and created follow-up task (orchestrator)", note)
+                        log.warning("marked task %s incomplete and created follow-up (depth %s of %s)", t["id"], depth, max_depth)
+                    else:
+                        # At max depth, not yet final-retried: one last requeue of the same task.
+                        await c.tool("mark_final_retry", task_id=t["id"], new_description=self._clarified(t, note))
+                        self._seen_completed.discard(t["id"])  # it will be re-verified on its final retry
+                        await c.tool("add_verdict", task_id=t["id"], decision="incomplete", note=f"final retry (max follow-up depth {max_depth} reached): {note}")
+                        await self._act(c, t["id"], "verify", "final retry at max follow-up depth", note)
+                        log.warning("final retry given to task %s at max depth %s (%s)", t["id"], max_depth, note)
+
+        # 3. Failure handling
+        for t in tasks:
+            if t["state"] == "failed":
+                await c.tool("requeue_task", task_id=t["id"], clear_result=True)
+                await c.tool("add_verdict", task_id=t["id"], decision="failed", note="task failed; requeued by orchestrator")
+                await self._act(c, t["id"], "verify", "requeued failed task by orchestrator")
+                console(f"failure handled: requeued #{t['id']}")
+                log.warning("requeued failed task %s", t["id"])
+
+        # 4. Completion / final report
+        states = {t["state"] for t in tasks}
+        terminal = bool(states) and states.issubset({"verified", "removed", "incomplete"})
+        if not terminal:
+            self._completion_asked = False  # new active work appeared; a later terminal phase re-consults
+        if terminal and run.get("status") == "running":
+            # Ask the completion judge once per terminal phase, then finalize regardless.
+            if not self._completion_asked:
+                self._completion_asked = True
+                done = self._decide_complete()
+                console(f"all active tasks are done ({sorted(states)}); completion decision: {'done' if done else 'more work needed'}")
+                log.info("completion decision for run: %s", "done" if done else "more-work-needed; will finalize next tick")
+            else:
+                done = True  # already asked once; auto-publish
+            if done:
+                report = self._build_report(tasks)
+                await c.tool("publish_report", markdown=report)
+                for t in tasks:
+                    if t["state"].endswith("verified") or t["state"] == "verified":
+                        await self._act(c, t["id"], "report", "contributed to final report (orchestrator)")
+                console("final report published")
+                log.info("published final report")
+
+        # 5. Show agents that can work the queue (agents launch independently via `swarm agent`)
+        agents = _loads(await c.resource("swarm://agents")) or []
+        runnable = [t["id"] for t in tasks if t["state"] in ("queued", "running")]
+        if runnable and not agents:
+            if not self._warned_no_agents:
+                self._warned_no_agents = True
+                console(
+                    f"queue has unclaimed work (#{runnable}) but no agents are registered — "
+                    f"start one with `swarm agent --config agent.toml`"
+                )
+        elif agents:
+            self._warned_no_agents = False
+
+    # ------------------------------------------------ create work
+    _ALLOWED_AGENT_TYPES = {"research", "code", "planner", "reviewer", "synthesis", "extraction", "editor"}
+
+    @staticmethod
+    def _map_agent_type(tok: str) -> str:
+        tok = (tok or "").strip().lower()
+        return tok if tok in Orchestrator._ALLOWED_AGENT_TYPES else "research"
+
+    async def _create_work(self, c: SwarmClient, run: dict) -> None:
+        """Create the initial decomposition (once), then iteratively expand the tree toward
+        max_decomposition_tasks. Orchestrator sub-tasks are queued directly (auto-approved)."""
+        if run.get("status") != "running" or not self.question:
+            return
+        tasks = _loads(await c.resource("swarm://tasks")) or []
+        if self._decomposed_question != self.question:
+            active = [t for t in tasks if t["state"] in ("proposed", "queued", "running", "failed", "completed", "incomplete")]
+            if active:
+                console(f"create-work: skipped (already {len(active)} active task(s))")
+                return  # don't decompose on top of existing work
+            items = self._decompose_question(self.question)
+            await self._create_batch(c, items, parent=None)
+            self._decomposed_question = self.question
+            console(f"create-work: decomposed question into sub-tasks: {self.question}")
+            log.info("decomposed question into sub-tasks: %s", self.question)
+        await self._expand_work(c)
+
+    async def _expand_work(self, c: SwarmClient) -> None:
+        """Expand one under-developed node per call, growing the DAG toward max_decomposition_tasks."""
+        ceiling = int(self.cfg.max_decomposition_tasks or 0)
+        tasks = _loads(await c.resource("swarm://tasks")) or []
+        if ceiling and len(tasks) >= ceiling:
+            return
+        per_call = max(1, int(self.cfg.max_decomposition_per_call or 15))
+        if ceiling:
+            per_call = min(per_call, ceiling - len(tasks))
+        if per_call <= 0:
+            return
+        expandable = [
+            t for t in tasks
+            if not t.get("children_generated")
+            and (t.get("followup_depth") or 0) < int(self.cfg.max_decomposition_depth or 10)
+        ]
+        if not expandable:
+            return
+        target = expandable[0]
+        items = self._expand_topic(target, per_call)
+        if not items:
+            await c.tool("set_children_generated", task_id=target["id"])
+            return
+        await self._create_batch(c, items, parent=target["id"])
+        await c.tool("set_children_generated", task_id=target["id"])
+        console(f"create-work: expanded #{target['id']} '{target['title'][:40]}' into {len(items)} sub-task(s)")
+
+    def _expand_topic(self, topic: dict, per_call: int) -> list[tuple[str, str, str, set[int]]]:
+        if not self.llm:
+            return []
+        answer = self.llm.chat(
+            [
+                {"role": "system", "content": EXPAND_SYSTEM},
+                {"role": "user", "content": (
+                    f"Research question: {self.question}\n"
+                    f"Topic to expand: {topic['title']}\n"
+                    f"Existing description: {topic['description']}\n"
+                    f"Produce up to {per_call} dependent sub-tasks in the required format."
+                )},
+            ]
+        )
+        return self._parse_decomposition(answer)[:per_call]
+
+    async def _create_batch(self, c: SwarmClient, items: list, parent: int | None) -> None:
+        """Create a batch of tasks (directly queued) and wire depends_on (intra-batch #k refs + parent)."""
+        created: list[int | None] = []
+        for title, desc, agent_type, refs in items:
+            res = await c.tool("create_task", title=title, description=desc, required_agent_type=agent_type, priority=50)
+            info = _loads(res) or {}
+            created.append((info.get("task") or {}).get("id"))
+        for i, (_, __, ___, refs) in enumerate(items):
+            tid = created[i]
+            if tid is None:
+                continue
+            parents = {created[k - 1] for k in refs if 1 <= k <= len(created) and k - 1 != i}
+            parents.discard(None)
+            if parent is not None:
+                parents.add(parent)
+            if parents:
+                await c.tool("add_dependencies", task_id=tid, parent_ids=sorted(parents))
+
+    def _decompose_question(self, question: str) -> list[tuple[str, str, str, set[int]]]:
+        """Return a list of (title, description, agent_type, depends_on_refs) sub-tasks."""
+        if self.llm:
+            answer = self.llm.chat(
+                [
+                    {"role": "system", "content": DECOMPOSE_SYSTEM},
+                    {"role": "user", "content": f"Research question: {question}"},
+                ]
+            )
+            parsed = self._parse_decomposition(answer)[: self.cfg.max_decomposition_per_call]
+            if parsed:
+                return parsed
+        # heuristic fallback (no intra-batch dependencies)
+        return [
+            (f"Define the scope: {question}", "Restate the research question and define what an answer must cover.", "planner", set()),
+            (f"Research background: {question}", "Gather background context and prior work relevant to the question.", "research", set()),
+            (f"Gather evidence: {question}", "Search for concrete facts, methods, and data that bear on the question.", "research", set()),
+            (f"Synthesize an answer: {question}", "Combine the gathered findings into a coherent answer to the question.", "synthesis", set()),
+        ]
+
+    @staticmethod
+    def _parse_decomposition(answer: str) -> list[tuple[str, str, str, set[int]]]:
+        import re
+
+        out: list[tuple[str, str, str, set[int]]] = []
+        for raw in (answer or "").splitlines():
+            line = raw.strip().lstrip("-•*0123456789.)")
+            if not line:
+                continue
+            refs: set[int] = set()
+            m = re.search(r"depends_on\s*:\s*#?[0-9][0-9#,\s]*", line, re.IGNORECASE)
+            if m:
+                refs = {int(x) for x in re.findall(r"#?(\d+)", m.group(0))}
+                line = line[: m.start()].rstrip()
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) < 3:
+                continue
+            title = parts[1]
+            desc = " | ".join(parts[2:]) or title
+            atype = Orchestrator._map_agent_type(parts[0])
+            out.append((title[:120], desc[:500], atype, refs))
+        return out
+
+    def _clarified(self, task: dict, note: str) -> str:
+        return f"{task['description']}\n[orchestrator note: {note}]"
+
+    def _decide_complete(self) -> bool:
+        if not self.llm:
+            return True
+        answer = self.llm.chat(
+            [{"role": "system", "content": DECIDE_COMPLETE_SYSTEM},
+             {"role": "user", "content": f"Question: {self.question}\nIs the body of verified findings enough to answer? Reply YES or NO."}]
+        ).strip().upper()
+        return answer.startswith("YES")
+
+    def _build_report(self, tasks: list) -> str:
+        verified = [t for t in tasks if t["state"] == "verified"]
+        lines = ["# Research Report", "", self._report_intro()]
+        for t in sorted(verified, key=lambda x: x["priority"], reverse=True):
+            lines.append(f"\n## {t['title']}\n\n{t['description']}\n\n{t.get('result') or ''}")
+        return "\n".join(lines)
+
+    def _report_intro(self) -> str:
+        if self.llm:
+            return self.llm.chat(
+                [{"role": "system", "content": REPORT_INTRO_SYSTEM},
+                 {"role": "user", "content": f"Question: {self.question}. Summarize the findings."}]
+            )
+        return self.question or ""
+
+    async def run_forever(self) -> None:
+        console(f"swarm-orchestrator connecting to daemon at {self.url}")
+        console("if this hangs here, the daemon isn't reachable or your endpoints don't match.")
+        async with SwarmClient(self.url).connect() as c:
+            await c.tool(
+                "register_agent",
+                agent_type="orchestrator",
+                name="orchestrator",
+                workdir=self.workdir,
+                hostname=socket.gethostname(),
+                agent_uid=self.agent_uid,
+                pid=os.getpid(),
+            )
+            console(f"connected to daemon at {self.url} [uid={self.agent_uid[:8]} workdir={self.workdir}]")
+            log.info("orchestrator connected to daemon at %s", self.url)
+            recovery = _loads(await c.tool("requeue_running_tasks")) or {}
+            pushed = recovery.get("count", 0)
+            if pushed:
+                console(f"fresh start: pushed {pushed} running task(s) back to queued")
+                log.info("fresh start: pushed %s running task(s) back to queued", pushed)
+            while not self._stop:
+                try:
+                    await self._tick(c)
+                except Exception as exc:  # noqa: BLE001
+                    console(f"tick error: {type(exc).__name__}: {exc}")
+                    log.warning("orchestrator tick error: %s", exc)
+                await asyncio.sleep(self.poll)

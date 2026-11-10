@@ -1,0 +1,67 @@
+# ============================================================================
+# Swarm daemon configuration (swarm.toml)
+# NOTE: keep root-level scalar keys ABOVE any [section] headers.
+# ============================================================================
+
+# SQLite path for tasks/queue state
+sqlite_path = "swarm.db"
+
+# Embedded ChromaDB vector store directory
+vector_db = { path = "vector_store" }
+
+# Root directory where per-task artefacts are written (artefacts/task-<id>/)
+artefacts_path = "artefacts"
+
+# (retained for compatibility; the orchestrator does not spawn agents — run `swarm agent` manually)
+orchestrator_agent_max = 3
+
+# Max follow-up tasks the orchestrator will spawn for one original task before giving up.
+max_followup_depth = 5
+
+# Decomposition: grow the research question into a dependency tree toward this ceiling,
+# adding up to ~per_call sub-tasks each expand step (until the depth cap).
+max_decomposition_tasks = 1000
+max_decomposition_per_call = 15
+max_decomposition_depth = 10
+
+[llm]
+api_key = ""            # set your API key (env or here)
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+timeout = 60            # per-request timeout (seconds); prevents hangs on unresponsive endpoints
+max_retries = 1
+
+[embeddings]
+api_key = ""            # defaults to [llm] if empty is not enough here
+base_url = "https://api.openai.com/v1"
+model_name = "text-embedding-3-small"
+
+[podman]
+run_flags = []
+
+[podman.images]
+default = "python:3.12-slim"
+research = "python:3.12-slim"
+code = "python:3.12-slim"
+
+[budget]
+max_tokens = 0          # 0 = unlimited
+max_money = 0.0         # 0 = unlimited
+
+# Per-model pricing (USD per 1M tokens), used when the API doesn't return cost.
+[pricing."gpt-4o-mini"]
+input = 0.15
+output = 0.60
+
+[logging]
+file = "swarm.log"
+level = "INFO"
+audit_path = "audit.jsonl"
+
+[dashboard]
+host = "127.0.0.1"
+port = 8080
+
+[mcp]
+host = "127.0.0.1"
+port = 8000

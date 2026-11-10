@@ -1,0 +1,370 @@
+from __future__ import annotations
+
+import pytest
+
+from swarm.logging import AuditLog
+from swarm.store.db import TaskStore
+
+
+def test_task_lifecycle(tmp_path):
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    store = TaskStore(tmp_path / "t.db", audit=audit)
+    t = store.add_task("Title", "A research sub-task description.", "research", 5, "proposed", "ctl")
+    assert t.state == "proposed"
+    assert t.id is not None
+
+    # invalid transition
+    with pytest.raises(ValueError):
+        store.transition(t.id, "running")
+
+    # approve -> queued -> running -> completed -> verified
+    store.transition(t.id, "queued", "orchestrator")
+    store.transition(t.id, "running", "agent")
+    store.set_result(t.id, "A detailed, verified research result text.")
+    store.transition(t.id, "completed", "agent")
+    store.transition(t.id, "verified", "orchestrator")
+    assert store.get_task(t.id).state == "verified"
+
+    # audit log written
+    assert audit.path.exists()
+    lines = audit.path.read_text().strip().splitlines()
+    assert len(lines) >= 4
+
+
+def test_requeue_only_for_completed_or_failed(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "proposed", "o")
+    store.transition(t.id, "queued", "o")
+    store.transition(t.id, "running", "a")
+    # completed -> queued is allowed (orchestrator-only path per spec)
+    store.set_result(t.id, "some result")
+    store.transition(t.id, "completed", "a")
+    store.transition(t.id, "queued", "orchestrator")
+    assert store.get_task(t.id).state == "queued"
+
+
+def test_reset_stuck_running(tmp_path):
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    store = TaskStore(tmp_path / "t.db", audit=audit)
+    # a running task owned by a dead agent (lapsed lease)
+    t1 = store.add_task("T1", "desc", None, 0, "queued", "o")
+    g1, _ = store.claim_next("dead-agent", ttl_seconds=5)
+    # a queued task that must be left alone
+    t2 = store.add_task("T2", "desc", None, 0, "queued", "o")
+
+    ids = store.reset_stuck_running()
+    assert set(ids) == {t1.id}
+    assert store.get_task(t1.id).state == "queued"
+    assert store.get_task(t1.id).lease_owner is None
+    assert store.get_task(t1.id).lease_until is None
+    assert store.get_task(t2.id).state == "queued"  # untouched
+
+    lines = audit.path.read_text().strip().splitlines()
+    assert any("fresh-start reset" in line for line in lines)
+
+    # idle -> returns empty
+    assert store.reset_stuck_running() == []
+
+
+def test_priority_ordering(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    store.add_task("low", "d", None, 1, "queued", "o")
+    store.add_task("high", "d", None, 50, "queued", "o")
+    store.add_task("mid", "d", None, 10, "queued", "o")
+    queued = store.get_tasks(["queued"])
+    assert [t.title for t in queued] == ["high", "mid", "low"]
+
+
+def test_flights(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    a = store.add_task("a", "d", None, 0, "queued", "o")
+    b = store.add_task("b", "d", None, 0, "queued", "o")
+    f = store.create_flight("f1", priority=1, task_ids=[a.id, b.id])
+    assert f.id is not None
+    assert store.task_ids_in_flight(f.id) == [a.id, b.id]
+
+
+def test_counter(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    store.bump_counter("tokens", 10)
+    store.bump_counter("tokens", 5)
+    assert store.get_counter("tokens") == 15
+
+
+def test_activity_timeline(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "queued", "o")
+    a1 = store.add_activity(t.id, "claim", "claimed task")
+    a2 = store.add_activity(t.id, "llm_start", "calling model")
+    got = store.get_activity(t.id)
+    assert len(got) == 2
+    assert got[0]["stage"] == "claim"
+    # after_id pagination
+    assert len(store.get_activity(t.id, after_id=a1["id"])) == 1
+
+
+def test_transcript(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "queued", "o")
+    store.append_transcript(t.id, "hello ")
+    store.append_transcript(t.id, "world")
+    assert store.full_transcript(t.id) == "hello world"
+    rows = store.get_transcript(t.id)
+    assert len(rows) == 2
+
+
+def test_save_artefact(tmp_path):
+    store = TaskStore(tmp_path / "t.db", audit=AuditLog(tmp_path / "audit.jsonl"))
+    t = store.add_task("T", "desc", None, 0, "queued", "o")
+    a = store.save_artefact(t.id, "result.md", "# result", "markdown", base_dir=str(tmp_path / "art"))
+    assert a["name"] == "result.md"
+    assert a["size"] == len("# result")
+    # file written under base/task-<id>/
+    f = tmp_path / "art" / f"task-{t.id}" / "result.md"
+    assert f.is_file()
+    assert f.read_text() == "# result"
+    arts = store.get_artefacts(t.id)
+    assert len(arts) == 1
+    assert store.get_artefact(arts[0]["id"])["name"] == "result.md"
+
+
+def test_get_completed_unverified(tmp_path):
+    from datetime import datetime, timezone, timedelta
+
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "completed", "agent")
+    store.set_result(t.id, "a sufficiently long result")
+    # backdate the completion timestamp so it looks stale
+    old = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    store._conn.execute("UPDATE tasks SET updated_at=? WHERE id=?", (old, t.id))
+    store._conn.commit()
+
+    # a fresh completed task should NOT be flagged
+    tf = store.add_task("Fresh", "desc", None, 0, "completed", "agent")
+    store.set_result(tf.id, "a sufficiently long result too")
+
+    stale = store.get_completed_unverified(older_than_seconds=60)
+    ids = {x.id for x in stale}
+    assert t.id in ids
+    assert tf.id not in ids
+
+
+def test_claim_sets_lease_and_renew(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "queued", "o")
+    g, prior = store.claim_next("a1", ttl_seconds=5)
+    assert g.id == t.id and g.state == "running" and g.lease_owner == "a1"
+    assert prior == "queued"
+    assert g.lease_until is not None
+    # renew keeps the lease; wrong owner is rejected
+    assert store.renew_lease(g.id, "a1", 10) is True
+    assert store.renew_lease(g.id, "a2", 10) is False
+    assert store.find_expired_running() == []
+
+
+def test_expired_lease_is_adopted(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "queued", "o")
+    store.claim_next("a1", ttl_seconds=5)
+    # simulate a1 crashing: lapse its lease with an aware past timestamp
+    store._conn.execute("UPDATE tasks SET lease_until=? WHERE id=?", ("2000-01-01T00:00:00+00:00", t.id))
+    store._conn.commit()
+    g, prior = store.claim_next("a2", ttl_seconds=10)
+    assert prior == "running"  # adopted a stuck running task
+    assert g.id == t.id and g.lease_owner == "a2"
+
+
+def test_release_task_requeues_and_clears_lease(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "queued", "o")
+    g, _ = store.claim_next("a1", ttl_seconds=5)
+    store.release_task(g.id, actor="a1")
+    rt = store.get_task(g.id)
+    assert rt.state == "queued"
+    assert rt.lease_owner is None and rt.lease_until is None
+
+
+def test_lease_columns_migrated_on_existing_db(tmp_path):
+    # simulate a pre-lease database (old schema without the new columns)
+    import sqlite3
+
+    old = tmp_path / "legacy.db"
+    conn = sqlite3.connect(old)
+    conn.execute(
+        "CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, description TEXT, "
+        "result TEXT, required_agent_type TEXT, priority INTEGER DEFAULT 0, state TEXT DEFAULT 'proposed', "
+        "flight_id INTEGER, created_by TEXT, created_at TEXT, updated_at TEXT)"
+    )
+    conn.commit()
+    conn.close()
+
+    store = TaskStore(old)  # _migrate() should add the lease columns
+    cols = {r[1] for r in store._conn.execute("PRAGMA table_info(tasks)")}
+    assert "lease_until" in cols and "lease_owner" in cols
+
+
+def test_task_detail(tmp_path):
+    store = TaskStore(tmp_path / "t.db", audit=AuditLog(tmp_path / "audit.jsonl"))
+    t = store.add_task("T", "desc", None, 0, "queued", "o")
+    store.add_activity(t.id, "claim", "x")
+    store.append_transcript(t.id, "tok")
+    store.save_artefact(t.id, "a.txt", "abc", "text", base_dir=str(tmp_path / "art"))
+    d = store.task_detail(t.id)
+    assert d is not None
+    assert d["task"]["id"] == t.id
+    assert len(d["activity"]) == 1
+    assert len(d["transcript"]) == 1
+    assert len(d["artefacts"]) == 1
+    assert store.task_detail(99999) is None
+
+def test_counters_persist_across_opens(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    store.bump_counter("tokens_in", 100)
+    store.bump_counter("tokens_in", 50)
+    store.bump_counter("tokens_out", 20)
+    del store
+    store2 = TaskStore(tmp_path / "t.db")
+    assert store2.get_counter("tokens_in") == 150
+    assert store2.get_counters()["tokens_out"] == 20
+
+
+def test_completed_to_incomplete_transition(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "completed", "agent")
+    store.set_result(t.id, "some result")
+    t2 = store.transition(t.id, "incomplete", "orchestrator")
+    assert t2.state == "incomplete"
+    assert store.get_task(t.id).state == "incomplete"
+
+
+def test_agent_status_and_type_derived_from_leases(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    store.register_agent("agent", "generic", workdir="/w/a", uid="u1")
+    reg = store.register_agent("agent", "generic", workdir="/w/b", uid="u2")
+
+    t = store.add_task("T", "a real description here", "code", 0, "queued", "o")
+    store.claim_next(reg.uid, ttl_seconds=60)
+
+    agents = {a.uid: a for a in store.get_agents()}
+    assert agents["u2"].status == "working"
+    assert agents["u2"].current_type == "code"
+    assert agents["u1"].status == "idle"
+
+    # finish the task -> same agent goes idle (derived; survives an idle agent)
+    store.set_result(t.id, "a sufficiently long result text.")
+    store.transition(t.id, "completed", "agent")
+    after = {a.uid: a for a in store.get_agents()}
+    assert after["u2"].status == "idle"
+
+
+def test_verdict_history(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "completed", "agent")
+    store.add_verdict(t.id, "incomplete", "missing citations")
+    store.add_verdict(t.id, "verified", "ok")
+
+    verdicts = store.get_verdicts(t.id)
+    assert [v["decision"] for v in verdicts] == ["incomplete", "verified"]
+    assert verdicts[0]["note"] == "missing citations"
+
+    # verdicts are part of the task detail
+    d = store.task_detail(t.id)
+    assert [v["decision"] for v in d["verdicts"]] == ["incomplete", "verified"]
+
+    # verdicts survive a reopen
+    del store
+    store2 = TaskStore(tmp_path / "t.db")
+    assert len(store2.get_verdicts(t.id)) == 2
+
+    # deleting a task removes its verdicts
+    nid = store2.add_task("X", "d", None, 0, "queued", "o")
+    store2.add_verdict(nid.id, "requeued", "rework")
+    store2.delete_task(nid.id)
+    assert store2.get_verdicts(nid.id) == []
+
+
+def test_followup_depth_and_resume_seeding(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    p = store.add_task("Orig", "parent description", None, 0, "completed", "agent")
+    store.set_result(p.id, "parent partial output that a follow-up should continue")
+
+    fu = store.add_task("[incomplete] Orig", "REMAINING WORK", None, 0, "queued", "orchestrator", followup_of=p.id)
+    assert fu.followup_of == p.id
+    assert fu.followup_depth == 1
+    # the follow-up is auto-seeded with the parent's partial result
+    assert "parent partial output" in fu.resume_context
+
+    fu2 = store.add_task("[incomplete] [incomplete] Orig", "REMAINING WORK", None, 0, "queued", "orchestrator", followup_of=fu.id)
+    assert fu2.followup_depth == 2
+
+
+def test_final_retry_requeues_and_flags(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "completed", "agent")
+    store.set_result(t.id, "partial result to resume")
+    retried = store.final_retry_task(t.id, new_description="clarified rework")
+    assert retried.state == "queued"
+    assert retried.final_retry == 1
+    assert "partial result to resume" in retried.resume_context
+    # result is cleared for the retry
+    assert store.get_task(t.id).result == ""
+
+
+def test_migrate_backfills_followup_depth_from_title(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("[incomplete] [incomplete] [incomplete] Foo", "desc", None, 0, "incomplete", "orchestrator")
+    assert t.followup_depth == 0  # created without a structured link
+    del store
+    store2 = TaskStore(tmp_path / "t.db")  # reopen triggers migration backfill
+    assert store2.get_task(t.id).followup_depth == 3
+
+
+def test_dag_dependencies_gate_claiming(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    parent = store.add_task("Parent", "desc", None, 0, "queued", "o")
+    child = store.add_task("Child", "desc", None, 0, "queued", "o")
+    store.add_dependencies(child.id, [parent.id])
+
+    # child isn't ready until its parent is terminal
+    assert store.get_dependencies(child.id) == [parent.id]
+    assert not store.dependencies_satisfied(child.id)
+    ready = {t.id for t in store.ready_queued()}
+    assert parent.id in ready and child.id not in ready
+
+    # parent completes + verified -> child becomes ready
+    parent2, _ = store.claim_next("a1", ttl_seconds=10)
+    store.set_result(parent2.id, "a sufficiently long result here for verification.")
+    store.transition(parent2.id, "completed", "agent")
+    store.transition(parent2.id, "verified", "orchestrator")
+    assert store.dependencies_satisfied(child.id)
+    assert child.id in {t.id for t in store.ready_queued()}
+
+
+def test_dependency_self_ref_ignored(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "queued", "o")
+    store.add_dependencies(t.id, [t.id])  # a task cannot depend on itself
+    assert store.dependencies_satisfied(t.id)
+
+
+def test_agent_identity_reused_across_restart(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+
+    # fresh agent in a run directory
+    wd = str(tmp_path / "work/alice")
+    a1 = store.register_agent("agent", "generic", workdir=wd, uid="uid-111", hostname="h")
+    a2 = store.register_agent("agent", "generic", workdir=wd, uid="uid-111", hostname="h")
+
+    # restarting from the same directory (same uid) reuses the numeric id
+    assert a2.id == a1.id
+    assert a2.workdir == wd
+    assert len(store.get_agents()) == 1
+
+    # a second workdir gets a distinct id
+    a3 = store.register_agent("agent", "generic", workdir=str(tmp_path / "work/bob"), uid="uid-222", hostname="h")
+    assert a3.id != a1.id
+    assert len(store.get_agents()) == 2
+
+    # legacy agent (no uid) re-keyed by non-empty workdir also reuses its id
+    a4 = store.register_agent("agent", "generic", workdir=wd, hostname="h")
+    assert a4.id == a1.id

@@ -1,0 +1,67 @@
+# ============================================================================
+# Swarm agent configuration (agent.toml)
+# NOTE: keep root-level scalar keys ABOVE any [section] headers.
+# ============================================================================
+
+max_loop_iterations = 5
+stream_transcript = true
+daemon_endpoint = "http://127.0.0.1:8000/mcp"
+
+[llm]
+api_key = ""            # set your API key
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+timeout = 60            # per-request timeout (seconds); prevents hangs on unresponsive endpoints
+max_retries = 1
+# max_output_tokens = 8192   # cap output tokens per completion (default 8192; too low truncates mid-sentence)
+
+# Agent-type definitions. Tools available: web_search, read, write, execute,
+# search_context (search_context is universal and always available).
+[[agent_types]]
+id = "research"
+name = "Research"
+description = "Web research: gathers and summarizes information from the web."
+system_prompt = "You are a research agent that finds and summarizes accurate information."
+tools = ["web_search", "read", "write"]
+
+[[agent_types]]
+id = "code"
+name = "Code"
+description = "Writes and executes code inside a sandboxed container."
+system_prompt = "You are a code agent that writes correct, verifiable programs."
+tools = ["read", "write", "execute"]
+
+[[agent_types]]
+id = "planner"
+name = "Planner"
+description = "Decomposes the research question into coherent sub-tasks."
+system_prompt = "You are a planning agent that decomposes complex questions into clear sub-tasks."
+tools = ["read", "write"]
+
+[[agent_types]]
+id = "reviewer"
+name = "Reviewer/QA"
+description = "Critically reviews results for accuracy and completeness."
+system_prompt = "You are a reviewer that critically checks results for accuracy and thoroughness."
+tools = ["read", "write"]
+
+[[agent_types]]
+id = "synthesis"
+name = "Synthesis"
+description = "Combines findings into a coherent final output."
+system_prompt = "You are a synthesis agent that merges findings into a coherent report."
+tools = ["read", "write"]
+
+[[agent_types]]
+id = "extraction"
+name = "Data/Extraction"
+description = "Pulls structured facts and citations out of raw research."
+system_prompt = "You are an extraction agent that pulls structured facts and citations."
+tools = ["read", "write"]
+
+[[agent_types]]
+id = "editor"
+name = "Editor/Indexer"
+description = "Curates and cleans results before they are embedded."
+system_prompt = "You are an editor that curates and cleans results."
+tools = ["read", "write"]

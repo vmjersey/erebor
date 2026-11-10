@@ -1,0 +1,860 @@
+"""SQLite-backed store: tasks, flights, agents, run/counter state, and the task state machine."""
+from __future__ import annotations
+
+import sqlite3
+import threading
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable, Iterable
+
+from ..config import SWARM_STATES
+from ..logging import AuditLog
+
+VALID_TRANSITIONS = {
+    "proposed": {"queued", "removed"},
+    "queued": {"running", "removed"},
+    "running": {"completed", "failed", "removed"},
+    "completed": {"verified", "queued", "incomplete", "removed"},
+    "failed": {"queued", "removed"},
+    "incomplete": {"removed"},
+    "verified": {"removed"},
+    "removed": set(),
+}
+
+
+# A task's depends_on parents are "terminal" when they reach any of these states; a task
+# whose parents are all terminal (or that has no parents) is ready to be claimed.
+TERMINAL_STATES = ("verified", "removed", "incomplete")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _guess_mime(name: str, kind: str) -> str:
+    if kind == "image":
+        return "image/png"
+    if name.endswith(".md"):
+        return "text/markdown"
+    if name.endswith(".py"):
+        return "text/x-python"
+    if name.endswith(".json"):
+        return "application/json"
+    if name.endswith(".csv"):
+        return "text/csv"
+    return "text/plain"
+
+
+def _task_as_dict(t: Task) -> dict:
+    return {
+        "id": t.id,
+        "title": t.title,
+        "description": t.description,
+        "result": t.result,
+        "required_agent_type": t.required_agent_type,
+        "priority": t.priority,
+        "state": t.state,
+        "flight_id": t.flight_id,
+        "created_by": t.created_by,
+        "created_at": t.created_at,
+        "updated_at": t.updated_at,
+        "followup_of": t.followup_of,
+        "followup_depth": t.followup_depth,
+        "final_retry": t.final_retry,
+        "resume_context": t.resume_context,
+        "children_generated": t.children_generated,
+    }
+
+
+@dataclass
+class Task:
+    id: int
+    title: str
+    description: str
+    result: str | None = None
+    required_agent_type: str | None = None
+    priority: int = 0
+    state: str = "proposed"
+    flight_id: int | None = None
+    created_by: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+    lease_until: str | None = None
+    lease_owner: str | None = None
+    followup_of: int | None = None
+    followup_depth: int = 0
+    final_retry: int = 0
+    resume_context: str = ""
+    children_generated: int = 0
+
+
+@dataclass
+class Flight:
+    id: int
+    name: str
+    priority: int = 0
+    created_at: str = ""
+
+
+@dataclass
+class Agent:
+    id: int
+    name: str
+    agent_type: str
+    status: str = "idle"   # derived: "working" while holding a live running task, else "idle"
+    pid: int | None = None
+    created_at: str = ""
+    uid: str = ""          # persistent unique id, anchored to the agent's run directory
+    workdir: str = ""      # directory the agent runs from (its identity key)
+    hostname: str = ""
+    current_type: str = ""  # agent-type of the task the agent is currently working
+
+
+@dataclass
+class RunState:
+    question: str = ""
+    status: str = "idle"  # idle | running | answered | ended | budget_exhausted
+    final_report: str | None = None
+    started_at: str | None = None
+
+
+class TaskStore:
+    """Thread-safe SQLite store with a WAL connection and enforced state transitions."""
+
+    def __init__(self, path: str | Path, audit: AuditLog | None = None, actor: str = "system") -> None:
+        path = str(path)
+        Path(path).parent.mkdir(parents=True, exist_ok=True) if str(Path(path).parent) else None
+        self._lock = threading.RLock()
+        self.audit = audit or AuditLog("audit.jsonl")
+        self.actor = actor
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._create_schema()
+
+    def _create_schema(self) -> None:
+        with self._lock:
+            c = self._conn
+            c.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    result TEXT,
+                    required_agent_type TEXT,
+                    priority INTEGER DEFAULT 0,
+                    state TEXT NOT NULL DEFAULT 'proposed',
+                    flight_id INTEGER,
+                    created_by TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    lease_until TEXT,
+                    lease_owner TEXT,
+                    followup_of INTEGER,
+                    followup_depth INTEGER DEFAULT 0,
+                    final_retry INTEGER DEFAULT 0,
+                    resume_context TEXT,
+                    children_generated INTEGER DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS flights (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT,
+                    priority INTEGER DEFAULT 0,
+                    created_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS agents (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT,
+                    agent_type TEXT,
+                    status TEXT DEFAULT 'idle',
+                    pid INTEGER,
+                    uid TEXT,
+                    workdir TEXT,
+                    hostname TEXT,
+                    created_at TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_uid ON agents(uid);
+                CREATE TABLE IF NOT EXISTS run_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+                CREATE TABLE IF NOT EXISTS counters (
+                    key TEXT PRIMARY KEY,
+                    value REAL
+                );
+                CREATE TABLE IF NOT EXISTS embeddings (
+                    task_id INTEGER PRIMARY KEY,
+                    chroma_id TEXT
+                );
+                CREATE TABLE IF NOT EXISTS task_activity (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id INTEGER NOT NULL,
+                    ts TEXT,
+                    stage TEXT,
+                    message TEXT,
+                    detail TEXT
+                );
+                CREATE TABLE IF NOT EXISTS task_transcript (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id INTEGER NOT NULL,
+                    seq INTEGER,
+                    ts TEXT,
+                    delta TEXT
+                );
+                CREATE TABLE IF NOT EXISTS artefacts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id INTEGER NOT NULL,
+                    name TEXT,
+                    relpath TEXT,
+                    size INTEGER DEFAULT 0,
+                    mime TEXT,
+                    kind TEXT,
+                    created_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS task_verdicts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id INTEGER NOT NULL,
+                    ts TEXT,
+                    decision TEXT,
+                    note TEXT
+                );
+                CREATE TABLE IF NOT EXISTS task_dependencies (
+                    task_id INTEGER NOT NULL,
+                    depends_on INTEGER NOT NULL,
+                    PRIMARY KEY (task_id, depends_on)
+                );
+                CREATE INDEX IF NOT EXISTS idx_task_deps_child ON task_dependencies(depends_on);
+                """
+            )
+            self._conn.commit()
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after first release to pre-existing databases."""
+        with self._lock:
+            tcols = {r[1] for r in self._conn.execute("PRAGMA table_info(tasks)")}
+            if "lease_until" not in tcols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN lease_until TEXT")
+            if "lease_owner" not in tcols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN lease_owner TEXT")
+            if "followup_of" not in tcols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN followup_of INTEGER")
+            if "followup_depth" not in tcols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN followup_depth INTEGER DEFAULT 0")
+            if "final_retry" not in tcols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN final_retry INTEGER DEFAULT 0")
+            if "resume_context" not in tcols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN resume_context TEXT")
+            if "children_generated" not in tcols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN children_generated INTEGER DEFAULT 0")
+            # Backfill follow-up depth for tasks created before this column existed, using the
+            # number of "[incomplete] " title prefixes (so legacy chains count toward the cap).
+            self._conn.execute(
+                "UPDATE tasks SET followup_depth = "
+                "((LENGTH(title) - LENGTH(REPLACE(title, '[incomplete] ', ''))) / LENGTH('[incomplete] ')) "
+                "WHERE followup_depth == 0 AND title LIKE '[incomplete] %'"
+            )
+            acols = {r[1] for r in self._conn.execute("PRAGMA table_info(agents)")}
+            if "uid" not in acols:
+                self._conn.execute("ALTER TABLE agents ADD COLUMN uid TEXT")
+            if "workdir" not in acols:
+                self._conn.execute("ALTER TABLE agents ADD COLUMN workdir TEXT")
+            if "hostname" not in acols:
+                self._conn.execute("ALTER TABLE agents ADD COLUMN hostname TEXT")
+            if "workdir" not in acols or "uid" not in acols:
+                self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_uid ON agents(uid)")
+            self._conn.commit()
+
+    def get_completed_unverified(self, older_than_seconds: float = 60.0) -> list[Task]:
+        """Tasks still in `completed` that were last updated more than `older_than_seconds` ago
+        (i.e. likely awaiting/blocked on the orchestrator's verification)."""
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc)
+        out: list[Task] = []
+        for r in self._conn.execute("SELECT * FROM tasks WHERE state='completed'"):
+            task = self._row_to_task(r)
+            try:
+                updated = datetime.fromisoformat(task.updated_at)
+                if (now - updated).total_seconds() > older_than_seconds:
+                    out.append(task)
+            except (TypeError, ValueError):
+                out.append(task)  # unparseable timestamps are treated as stale
+        return out
+
+    # ---- generic counters / run state ----
+    def set_run(self, state: RunState) -> None:
+        with self._lock, self._conn:
+            data = {
+                "question": state.question,
+                "status": state.status,
+                "final_report": state.final_report or "",
+                "started_at": state.started_at or "",
+            }
+            for k, v in data.items():
+                self._conn.execute(
+                    "INSERT INTO run_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (k, v),
+                )
+            self._conn.commit()
+
+    def get_run(self) -> RunState:
+        with self._lock:
+            rows = {r["key"]: r["value"] for r in self._conn.execute("SELECT key,value FROM run_state")}
+        return RunState(
+            question=rows.get("question", ""),
+            status=rows.get("status", "idle"),
+            final_report=rows.get("final_report") or None,
+            started_at=rows.get("started_at") or None,
+        )
+
+    def bump_counter(self, key: str, delta: float) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO counters(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=counters.value+excluded.value",
+                (key, delta),
+            )
+            self._conn.commit()
+
+    def get_counter(self, key: str) -> float:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM counters WHERE key=?", (key,)).fetchone()
+            return float(row["value"]) if row else 0.0
+
+    def get_counters(self) -> dict[str, float]:
+        with self._lock:
+            return {r["key"]: float(r["value"]) for r in self._conn.execute("SELECT key,value FROM counters")}
+
+    # ---- flights ----
+    def create_flight(self, name: str, priority: int = 0, task_ids: Iterable[int] = ()) -> Flight:
+        created = _now()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO flights(name,priority,created_at) VALUES(?,?,?)", (name, priority, created)
+            )
+            fid = cur.lastrowid or 0
+            for tid in task_ids:
+                self._conn.execute("UPDATE tasks SET flight_id=? WHERE id=?", (fid, tid))
+            self._conn.commit()
+        return Flight(id=fid, name=name, priority=priority, created_at=created)
+
+    def get_flights(self) -> list[Flight]:
+        with self._lock:
+            return [
+                Flight(id=r["id"], name=r["name"], priority=r["priority"], created_at=r["created_at"])
+                for r in self._conn.execute("SELECT * FROM flights ORDER BY priority DESC, id")
+            ]
+
+    def task_ids_in_flight(self, flight_id: int) -> list[int]:
+        with self._lock:
+            return [r["id"] for r in self._conn.execute("SELECT id FROM tasks WHERE flight_id=?", (flight_id,))]
+
+    # ---- tasks ----
+    def add_task(
+        self,
+        title: str,
+        description: str,
+        required_agent_type: str | None = None,
+        priority: int = 0,
+        state: str = "proposed",
+        created_by: str = "",
+        followup_of: int | None = None,
+        resume_context: str | None = None,
+    ) -> Task:
+        assert state in SWARM_STATES, f"invalid state {state}"
+        created = _now()
+        followup_depth = 0
+        if followup_of is not None:
+            parent = self.get_task(followup_of)
+            followup_depth = (parent.followup_depth if parent else 0) + 1
+            if resume_context is None and parent:
+                resume_context = (parent.result or "")[-4000:]
+        resume_context = resume_context or ""
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO tasks(title,description,required_agent_type,priority,state,created_by,created_at,updated_at,"
+                "followup_of,followup_depth,final_retry,resume_context) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,0,?)",
+                (title, description, required_agent_type, priority, state, created_by, created, created,
+                 followup_of, followup_depth, resume_context),
+            )
+            tid = cur.lastrowid or 0
+            self._conn.commit()
+        if state == "proposed":
+            self.audit.record(created_by or self.actor, tid, None, state, detail=title)
+        return self.get_task(tid) or Task(id=tid, title=title, description=description)
+
+    def get_task(self, task_id: int) -> Task | None:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        return self._row_to_task(r) if r else None
+
+    def get_tasks(self, states: Iterable[str] | None = None, actor_ok: bool = True) -> list[Task]:
+        q = "SELECT * FROM tasks"
+        params: list = []
+        if states:
+            marks = ",".join("?" * len(list(states)))
+            q += f" WHERE state IN ({marks})"
+            params += list(states)
+        q += " ORDER BY priority DESC, id"
+        with self._lock:
+            rows = self._conn.execute(q, params).fetchall()
+        return [self._row_to_task(r) for r in rows]
+
+    def transition(self, task_id: int, to_state: str, actor: str | None = None, detail: str = "") -> Task | None:
+        actor = actor or self.actor
+        with self._lock:
+            task = self.get_task(task_id)
+            if not task:
+                return None
+            if to_state not in VALID_TRANSITIONS.get(task.state, set()):
+                raise ValueError(f"invalid transition {task.state} -> {to_state}")
+            self._conn.execute(
+                "UPDATE tasks SET state=?, updated_at=?, lease_until=?, lease_owner=? WHERE id=?",
+                (to_state, _now(), None if to_state != "running" else task.lease_until,
+                 None if to_state != "running" else task.lease_owner, task_id),
+            )
+            self._conn.commit()
+        self.audit.record(actor, task_id, task.state, to_state, detail=detail)
+        return self.get_task(task_id)
+
+    # ---- leases (crash recovery / handoff) ----
+    @staticmethod
+    def _lease_expiry(ttl_seconds: float) -> str:
+        return (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat()
+
+    @staticmethod
+    def lease_expired(lease_until: str | None) -> bool:
+        if not lease_until:
+            return False
+        try:
+            return datetime.now(timezone.utc) > datetime.fromisoformat(lease_until)
+        except (TypeError, ValueError):
+            return False
+
+    def get_dependencies(self, task_id: int) -> list[int]:
+        """Return the ids of tasks this task depends on (its parents)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT depends_on FROM task_dependencies WHERE task_id=?", (task_id,)
+            ).fetchall()
+        return [r["depends_on"] for r in rows]
+
+    def add_dependencies(self, task_id: int, parent_ids: Iterable[int]) -> None:
+        with self._lock, self._conn:
+            for p in parent_ids:
+                if p == task_id:
+                    continue
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO task_dependencies(task_id, depends_on) VALUES(?,?)", (task_id, int(p))
+                )
+            self._conn.commit()
+
+    def dependencies_satisfied(self, task_id: int) -> bool:
+        """True if the task has no depends_on parents, or all of them are terminal."""
+        deps = self.get_dependencies(task_id)
+        if not deps:
+            return True
+        marks = ",".join("?" * len(deps))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT state FROM tasks WHERE id IN ({marks})", deps
+            ).fetchall()
+        states = {r["state"] for r in rows}
+        return bool(states) and states.issubset(set(TERMINAL_STATES))
+
+    def mark_children_generated(self, task_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE tasks SET children_generated=1 WHERE id=?", (task_id,))
+            self._conn.commit()
+
+    def ready_queued(self) -> list[Task]:
+        """Queued tasks whose depends_on parents are all terminal (claimable)."""
+        return [t for t in self.get_tasks(["queued"]) if self.dependencies_satisfied(t.id)]
+
+    def claim_next(self, agent_id: str, ttl_seconds: float = 240.0) -> tuple[Task, str] | None:
+        """Claim the highest-priority task an agent can work:
+        a dependency-ready `queued` task, or a `running` task whose lease has lapsed
+        (crash recovery/adoption). Returns (task, prior_state)."""
+        queued = self.ready_queued()
+        expired = [t for t in self.get_tasks(["running"]) if self.lease_expired(t.lease_until)]
+        candidates = queued + expired
+        if not candidates:
+            return None
+        candidates.sort(key=lambda t: (-t.priority, t.id))
+        t = candidates[0]
+        prior = t.state
+        now = _now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE tasks SET state='running', lease_until=?, lease_owner=?, updated_at=? WHERE id=?",
+                (self._lease_expiry(ttl_seconds), agent_id, now, t.id),
+            )
+            self._conn.commit()
+        self.audit.record(agent_id, t.id, prior, "running", detail="claimed")
+        return self.get_task(t.id), prior
+
+    def renew_lease(self, task_id: int, agent_id: str, ttl_seconds: float) -> bool:
+        t = self.get_task(task_id)
+        if not t or t.state != "running" or (t.lease_owner is not None and t.lease_owner != agent_id):
+            return False
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE tasks SET lease_until=? WHERE id=?", (self._lease_expiry(ttl_seconds), task_id))
+            self._conn.commit()
+        return True
+
+    def release_task(self, task_id: int, actor: str = "agent") -> Task | None:
+        """Return a `running` task to `queued` and clear its lease (agent closed/crashed with unsubmitted work)."""
+        t = self.get_task(task_id)
+        if not t or t.state != "running":
+            return t
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE tasks SET state='queued', lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
+                (_now(), task_id),
+            )
+            self._conn.commit()
+        self.audit.record(actor, task_id, "running", "queued", detail="released")
+        return self.get_task(task_id)
+
+    def find_expired_running(self) -> list[Task]:
+        return [t for t in self.get_tasks(["running"]) if self.lease_expired(t.lease_until)]
+
+    def reset_stuck_running(self) -> list[int]:
+        """Push every currently-running task back to queued (fresh orchestrator start).
+
+        Clears any lease so a surviving agent can't keep blocking the task. Runs directly on
+        the DB (running -> queued is not a valid machine transition) the same way release_task does.
+        """
+        ids = [t.id for t in self.get_tasks(["running"])]
+        if not ids:
+            return []
+        now = _now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE tasks SET state='queued', lease_until=NULL, lease_owner=NULL, updated_at=?"
+                " WHERE state='running'",
+                (now,),
+            )
+            self._conn.commit()
+        for tid in ids:
+            self.audit.record("orchestrator", tid, "running", "queued", detail="fresh-start reset")
+        return ids
+
+    def set_result(self, task_id: int, result: str) -> Task | None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE tasks SET result=?, updated_at=? WHERE id=?", (result, _now(), task_id)
+            )
+            self._conn.commit()
+        return self.get_task(task_id)
+
+    def set_description(self, task_id: int, description: str) -> Task | None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE tasks SET description=?, updated_at=? WHERE id=?", (description, _now(), task_id)
+            )
+            self._conn.commit()
+        return self.get_task(task_id)
+
+    def set_priority(self, task_id: int, priority: int) -> Task | None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE tasks SET priority=?, updated_at=? WHERE id=?", (priority, _now(), task_id)
+            )
+            self._conn.commit()
+        return self.get_task(task_id)
+
+    def final_retry_task(self, task_id: int, new_description: str = "") -> Task | None:
+        """Give a completed task one last requeue: clear its result, seed its own partial
+        output as resume context, mark it as final-retried, and send it back to queued.
+        Only valid from `completed`."""
+        t = self.get_task(task_id)
+        if not t or t.state != "completed":
+            return t
+        resume = (t.result or "")[-4000:]
+        with self._lock, self._conn:
+            if new_description:
+                self._conn.execute(
+                    "UPDATE tasks SET result='', final_retry=1, resume_context=?, description=?, state='queued', "
+                    "lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
+                    (resume, new_description, _now(), task_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE tasks SET result='', final_retry=1, resume_context=?, state='queued', "
+                    "lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
+                    (resume, _now(), task_id),
+                )
+            self._conn.commit()
+        self.audit.record("orchestrator", task_id, "completed", "queued", detail="final retry")
+        return self.get_task(task_id)
+
+    def delete_task(self, task_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM embeddings WHERE task_id=?", (task_id,))
+            self._conn.execute("DELETE FROM task_activity WHERE task_id=?", (task_id,))
+            self._conn.execute("DELETE FROM task_transcript WHERE task_id=?", (task_id,))
+            self._conn.execute("DELETE FROM artefacts WHERE task_id=?", (task_id,))
+            self._conn.execute("DELETE FROM task_verdicts WHERE task_id=?", (task_id,))
+            self._conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+            self._conn.commit()
+
+    # ---- embeddings metainfo ----
+    def register_embedding(self, task_id: int, chroma_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO embeddings(task_id,chroma_id) VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET chroma_id=excluded.chroma_id",
+                (task_id, chroma_id),
+            )
+            self._conn.commit()
+
+    def chroma_id_for_task(self, task_id: int) -> str | None:
+        with self._lock:
+            r = self._conn.execute("SELECT chroma_id FROM embeddings WHERE task_id=?", (task_id,)).fetchone()
+            return r["chroma_id"] if r else None
+
+    def forget_embedding(self, task_id: int) -> str | None:
+        with self._lock, self._conn:
+            r = self._conn.execute("SELECT chroma_id FROM embeddings WHERE task_id=?", (task_id,)).fetchone()
+            if not r:
+                return None
+            self._conn.execute("DELETE FROM embeddings WHERE task_id=?", (task_id,))
+            self._conn.commit()
+        return r["chroma_id"]
+
+    # ---- per-task activity (drill-down timeline) ----
+    def add_activity(self, task_id: int, stage: str, message: str = "", detail: str = "") -> dict:
+        row = {"id": 0, "ts": _now(), "stage": stage, "message": message, "detail": detail}
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO task_activity(task_id,ts,stage,message,detail) VALUES(?,?,?,?,?)",
+                (task_id, row["ts"], stage, message, detail),
+            )
+            row["id"] = cur.lastrowid or 0
+            self._conn.commit()
+        return row
+
+    def get_activity(self, task_id: int, after_id: int = 0) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM task_activity WHERE task_id=? AND id>? ORDER BY id", (task_id, after_id)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- raw LLM transcript (drill-down) ----
+    def append_transcript(self, task_id: int, delta: str, seq: int | None = None) -> None:
+        if not delta:
+            return
+        with self._lock, self._conn:
+            if seq is None:
+                row = self._conn.execute(
+                    "SELECT COALESCE(MAX(seq),0)+1 AS n FROM task_transcript WHERE task_id=?", (task_id,)
+                ).fetchone()
+                seq = row["n"]
+            self._conn.execute(
+                "INSERT INTO task_transcript(task_id,seq,ts,delta) VALUES(?,?,?,?)",
+                (task_id, seq, _now(), delta),
+            )
+            self._conn.commit()
+
+    def get_transcript(self, task_id: int, after_id: int = 0) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM task_transcript WHERE task_id=? AND id>? ORDER BY id", (task_id, after_id)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def full_transcript(self, task_id: int) -> str:
+        rows = self.get_transcript(task_id)
+        return "".join(r["delta"] for r in rows)
+
+    # ---- artefacts ----
+    def save_artefact(self, task_id: int, name: str, content: str, kind: str, base_dir: str = ".", mime: str = "") -> dict:
+        """Write `content` to {base_dir}/task-{task_id}/{name} and register an artefact row."""
+        import os
+
+        name = os.path.basename(name) or f"artefact-{name}"
+        relpath = os.path.join(f"task-{task_id}", name)
+        full = os.path.join(base_dir, relpath)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        data = content if isinstance(content, str) else str(content)
+        with open(full, "w", encoding="utf-8") as fh:
+            fh.write(data)
+        size = os.path.getsize(full)
+        if not mime:
+            mime = _guess_mime(name, kind)
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO artefacts(task_id,name,relpath,size,mime,kind,created_at) VALUES(?,?,?,?,?,?,?)",
+                (task_id, name, relpath, size, mime, kind, _now()),
+            )
+            aid = cur.lastrowid or 0
+            self._conn.commit()
+        return {"id": aid, "task_id": task_id, "name": name, "relpath": relpath, "size": size, "mime": mime, "kind": kind}
+
+    def get_artefacts(self, task_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM artefacts WHERE task_id=? ORDER BY id", (task_id,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_artefact(self, artefact_id: int) -> dict | None:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM artefacts WHERE id=?", (artefact_id,)).fetchone()
+        return dict(r) if r else None
+
+    def add_verdict(self, task_id: int, decision: str, note: str = "") -> dict:
+        """Append a review decision to a task's verdict history."""
+        row = {"id": 0, "ts": _now(), "decision": decision, "note": note}
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO task_verdicts(task_id,ts,decision,note) VALUES(?,?,?,?)",
+                (task_id, row["ts"], decision, note),
+            )
+            row["id"] = cur.lastrowid or 0
+            self._conn.commit()
+        return row
+
+    def get_verdicts(self, task_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM task_verdicts WHERE task_id=? ORDER BY id", (task_id,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def task_detail(self, task_id: int) -> dict | None:
+        task = self.get_task(task_id)
+        if not task:
+            return None
+        return {
+            "task": _task_as_dict(task),
+            "activity": self.get_activity(task_id),
+            "verdicts": self.get_verdicts(task_id),
+            "transcript": self.get_transcript(task_id),
+            "artefacts": self.get_artefacts(task_id),
+        }
+
+    # ---- agents ----
+    def register_agent(
+        self,
+        name: str,
+        agent_type: str,
+        pid: int | None = None,
+        workdir: str = "",
+        hostname: str = "",
+        uid: str = "",
+    ) -> Agent:
+        """Insert a new agent or update an existing one, reusing its numeric id.
+
+        Identity is matched by `uid` if given, otherwise by a non-empty `workdir`.
+        This makes an agent restarted from the same run directory keep the same id.
+        """
+        with self._lock:
+            existing = None
+            if uid:
+                r = self._conn.execute("SELECT * FROM agents WHERE uid=?", (uid,)).fetchone()
+                if r:
+                    existing = r
+            if existing is None and workdir:
+                r = self._conn.execute("SELECT * FROM agents WHERE workdir=?", (workdir,)).fetchone()
+                if r:
+                    existing = r
+            if existing is not None:
+                rowid = existing["id"]
+                self._conn.execute(
+                    "UPDATE agents SET name=?, agent_type=?, status=?, pid=?, uid=?, workdir=?, hostname=? WHERE id=?",
+                    (name, agent_type, "idle", pid, uid or existing["uid"], workdir or existing["workdir"],
+                     hostname or existing["hostname"], rowid),
+                )
+                self._conn.commit()
+                return self._agent_from_row(self._conn.execute("SELECT * FROM agents WHERE id=?", (rowid,)).fetchone())
+            cur = self._conn.execute(
+                "INSERT INTO agents(name,agent_type,status,pid,uid,workdir,hostname,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (name, agent_type, "idle", pid, uid or None, workdir or None, hostname or None, _now()),
+            )
+            aid = cur.lastrowid or 0
+            self._conn.commit()
+        return self.get_agent(aid) or Agent(id=aid, name=name, agent_type=agent_type)
+
+    def set_agent_status(self, agent_id: int, status: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE agents SET status=? WHERE id=?", (status, agent_id))
+            self._conn.commit()
+
+    @staticmethod
+    def _agent_from_row(r: sqlite3.Row) -> Agent:
+        return Agent(
+            id=r["id"], name=r["name"], agent_type=r["agent_type"], status=r["status"],
+            pid=r["pid"], created_at=r["created_at"], uid=r["uid"] or "",
+            workdir=r["workdir"] or "", hostname=r["hostname"] or "",
+        )
+
+    def _live_work_map(self) -> dict[str, dict]:
+        """owner-key -> running-task info, for agents actually holding a live lease."""
+        live: dict[str, dict] = {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT lease_owner, required_agent_type, lease_until FROM tasks WHERE state='running'"
+            ).fetchall()
+        for r in rows:
+            owner = r["lease_owner"]
+            if owner and not self.lease_expired(r["lease_until"]):
+                live.setdefault(owner, dict(r))
+        return live
+
+    def get_agents(self) -> list[Agent]:
+        live = self._live_work_map()
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM agents ORDER BY id").fetchall()
+        agents = [self._agent_from_row(r) for r in rows]
+        for a in agents:
+            cur = live.get(a.uid) or live.get(a.name)
+            if cur:
+                a.status = "working"
+                a.current_type = cur.get("required_agent_type") or a.agent_type
+        return agents
+
+    def get_agent(self, agent_id: int) -> Agent | None:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
+        if not r:
+            return None
+        a = self._agent_from_row(r)
+        cur = (self._live_work_map() or {}).get(a.uid) or None
+        if cur:
+            a.status = "working"
+            a.current_type = cur.get("required_agent_type") or a.agent_type
+        return a
+
+    @staticmethod
+    def _row_to_task(r: sqlite3.Row) -> Task:
+        return Task(
+            id=r["id"],
+            title=r["title"],
+            description=r["description"],
+            result=r["result"],
+            required_agent_type=r["required_agent_type"],
+            priority=r["priority"],
+            state=r["state"],
+            flight_id=r["flight_id"],
+            created_by=r["created_by"],
+            created_at=r["created_at"],
+            updated_at=r["updated_at"],
+            lease_until=r["lease_until"],
+            lease_owner=r["lease_owner"],
+            followup_of=r["followup_of"],
+            followup_depth=r["followup_depth"] or 0,
+            final_retry=r["final_retry"] or 0,
+            resume_context=r["resume_context"] or "",
+            children_generated=r["children_generated"] or 0,
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()

@@ -1,0 +1,439 @@
+from __future__ import annotations
+
+import asyncio
+import socket
+import threading
+import time
+
+import pytest
+
+from swarm.client import SwarmClient, _loads
+from swarm.config import SwarmConfig
+from swarm.llm import Budget
+from swarm.logging import AuditLog
+from swarm.mcp_server import SwarmServer
+from swarm.orchestrator import Orchestrator
+from swarm.store.db import TaskStore
+from swarm.store.vectors import VectorStore
+
+
+class FakeEmbed:
+    def embed_query(self, text: str) -> list[float]:
+        return [float(len(text))]
+
+
+def _free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+@pytest.fixture()
+def server_env(tmp_path):
+    store = TaskStore(tmp_path / "t.db", audit=AuditLog(tmp_path / "audit.jsonl"))
+    vectors = VectorStore(tmp_path / "vs", embedder=FakeEmbed())
+    server = SwarmServer(store, vectors, Budget())
+    port = _free_port()
+
+    def _serve():
+        loop = asyncio.new_event_loop()
+        loop.run_until_complete(
+            server.server.run_streamable_http_async(host="127.0.0.1", port=port, streamable_http_path="/mcp", stateless_http=True)
+        )
+
+    threading.Thread(target=_serve, daemon=True).start()
+    for _ in range(50):
+        try:
+
+            async def _ping():
+                async with SwarmClient(f"http://127.0.0.1:{port}/mcp").connect():
+                    pass
+
+            asyncio.run(_ping())
+            break
+        except Exception:
+            time.sleep(0.1)
+    yield {"port": port, "store": store}
+
+
+def test_orchestrator_decomposes_question(server_env, tmp_path):
+    from datetime import datetime, timezone
+
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+
+    def _arm():
+        rs = store.get_run()
+        rs.status = "running"
+        rs.question = "Is GNN the right tool for tabular data?"
+        rs.started_at = datetime.now(timezone.utc).isoformat()
+        store.set_run(rs)
+
+    async def _driver():
+        _arm()
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)  # _create_work should decompose
+        async with SwarmClient(url).connect() as c:
+            return _loads(await c.resource("swarm://tasks")) or []
+
+    tasks = asyncio.run(_driver())
+    assert len(tasks) >= 3, f"expected decomposition, got {tasks}"
+    assert {t["state"] for t in tasks} == {"queued"}  # orchestrator tasks are auto-approved
+
+
+def test_decompose_fallback_no_llm():
+    orch = Orchestrator(SwarmConfig())
+    sub = orch._decompose_question("Is GNN the right tool for tabular data?")
+    assert len(sub) >= 3
+    assert all(len(s) == 4 for s in sub)  # (title, description, agent_type, depends_on_refs)
+    assert any("scope" in s[0].lower() for s in sub)
+
+
+def test_parse_decomposition():
+    orch = Orchestrator(SwarmConfig())
+    text = (
+        "- research | Survey GNN methods | Find GNN approaches for tabular data. | depends_on: #2\n"
+        "- synthesis | Draw conclusion | Synthesize an answer.\n"
+        "- reviewer | Verify results | Check correctness | depends_on: #1,#2\n"
+        "- exotic | Odd type | A task with an unknown type label\n"
+        "junk line\n"
+    )
+    parsed = orch._parse_decomposition(text)
+    assert len(parsed) == 4
+    title, desc, atype, refs = parsed[0]
+    assert title == "Survey GNN methods"
+    assert atype == "research"
+    assert refs == {2}
+    assert any(p[2] == "synthesis" for p in parsed)
+    assert any(p[2] == "reviewer" for p in parsed)
+    # unknown/odd TYPE is mapped to "research" rather than dropped
+    assert any(p[0] == "Odd type" and p[2] == "research" for p in parsed)
+
+
+def _make_decomposer():
+    from swarm.prompts import DECOMPOSE_SYSTEM, EXPAND_SYSTEM
+
+    class _FakeDecomposer:
+        def chat(self, messages):
+            system = messages[0]["content"]
+            if system == DECOMPOSE_SYSTEM:
+                return (
+                    "research | Root A | do thing a | depends_on: #0\n"
+                    "research | Root B | do thing b | depends_on: #0\n"
+                    "research | Root C | do thing c | depends_on: #0\n"
+                )
+            if system == EXPAND_SYSTEM:
+                return (
+                    "code | Child 1 | build x | depends_on: #2\n"
+                    "extraction | Child 2 | pull y | depends_on: #1\n"
+                )
+            return "APPROVE"
+
+    return _FakeDecomposer()
+
+
+def test_expansion_builds_dependency_tree_and_respects_ceiling(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    _arm_running(store)
+
+    cfg = SwarmConfig()
+    cfg.max_decomposition_tasks = 9
+    cfg.max_decomposition_per_call = 3
+    cfg.max_decomposition_depth = 10
+
+    async def _driver():
+        orch = Orchestrator(cfg, poll_interval=0.02)
+        orch.url = url
+        orch.llm = _make_decomposer()
+        async with SwarmClient(url).connect() as c:
+            for _ in range(6):
+                await orch._tick(c)
+
+    asyncio.run(_driver())
+    all_tasks = store.get_tasks()
+    # grew beyond the 3 roots but never past the ceiling
+    assert len(all_tasks) > 3
+    assert len(all_tasks) <= 9
+    # the DAG wired real dependencies (children depend on their batch siblings + parent)
+    assert any(store.get_dependencies(t.id) for t in all_tasks)
+
+
+def _make_decision(calls, result):
+    def _decide() -> bool:
+        calls["n"] += 1
+        return result
+    return _decide
+
+
+def _make_completed(store, title="done"):
+    t = store.add_task(title, "A completed research result with enough detail.", None, 0, "completed", "agent")
+    store.set_result(t.id, "A real, sufficiently detailed result body for the task.")
+    return t
+
+
+def test_incomplete_verify_creates_marked_followup(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t = _make_completed(store, title="Original incomplete task")
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        orch._verify = lambda task: ("newtask", "missing the evidence section and a conclusion")
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+
+    asyncio.run(_driver())
+    queued = [x for x in store.get_tasks(["queued"])]
+    assert len(queued) == 1
+    follow = queued[0]
+    assert follow.title.startswith("[incomplete]")
+    assert "Original incomplete task" in follow.title
+    assert "REMAINING WORK" in follow.description
+    # the actual reason is posted to the follow-up description so the next agent can continue
+    assert "missing the evidence section and a conclusion" in follow.description
+    # the prior agent's partial result is embedded too
+    assert "sufficiently detailed result body" in follow.description
+    # the original task is marked incomplete in the queue, not left completed
+    orig = store.get_task(t.id)
+    assert orig.state == "incomplete"
+    # the incompleteness reason is recorded in the original task's verdict history
+    verdicts = store.get_verdicts(t.id)
+    assert any(v["decision"] == "incomplete" and "missing the evidence" in v["note"] for v in verdicts)
+
+
+def test_followup_chain_capped_with_final_retry(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    orig = _make_completed(store, title="Original task")
+
+    cfg = SwarmConfig()
+    cfg.max_followup_depth = 2
+
+    async def _driver():
+        orch = Orchestrator(cfg, poll_interval=0.05)
+        orch.url = url
+        orch._verify = lambda task: ("newtask", "still missing X")
+        def _make_running(fu):
+            store.claim_next("tester", ttl_seconds=30)
+            store.set_result(fu.id, f"partial attempt")
+            store.transition(fu.id, "completed", "agent")
+
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)  # orig -> follow-up A (depth 1), orig incomplete
+            for _ in range(6):  # complete + re-verify each follow-up until the chain stops
+                queued = store.get_tasks(["queued"])
+                if not queued:
+                    break
+                _make_running(queued[0])
+                await orch._tick(c)
+
+    asyncio.run(_driver())
+    all_tasks = store.get_tasks()
+    # exactly original + A + B = 3 tasks; the chain does NOT grow without bound
+    assert len(all_tasks) == 3, f"expected chain to stop at 3, got {len(all_tasks)}"
+    a = next(t for t in all_tasks if t.followup_of == orig.id)
+    b = next(t for t in all_tasks if t.followup_of == a.id)
+    assert a.state == "incomplete"
+    assert b.state == "incomplete"
+    assert b.final_retry == 1  # it got the one final retry, then stopped
+    # the follow-up was seeded with the parent's partial result
+    assert "A real, sufficiently detailed result body" in a.resume_context
+
+
+def _arm_running(store, question="Q?"):
+    from datetime import datetime, timezone
+
+    rs = store.get_run()
+    rs.status = "running"
+    rs.question = question
+    rs.started_at = datetime.now(timezone.utc).isoformat()
+    store.set_run(rs)
+
+
+def test_all_verified_publishes_once(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t = store.add_task("T", "a desc", None, 0, "verified", "agent")
+    store.set_result(t.id, "A real result body that is long enough to be a report.")
+    _arm_running(store)
+
+    calls = {"n": 0}
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        orch._decide_complete = _make_decision(calls, True)
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+            rs1 = store.get_run()
+            await orch._tick(c)
+            rs2 = store.get_run()
+        return rs1, rs2
+
+    rs1, rs2 = asyncio.run(_driver())
+    assert calls["n"] == 1  # the completion judge is asked exactly once
+    assert rs1.status == "answered"
+    assert rs1.final_report
+    assert rs2.status == "answered"
+
+
+def test_all_verified_no_judge_then_auto_publishes(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t = store.add_task("T", "a desc", None, 0, "verified", "agent")
+    store.set_result(t.id, "A real result body that is long enough to be a report.")
+    _arm_running(store)
+
+    calls = {"n": 0}
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        orch.question = "Q?"
+        orch._decomposed_question = "Q?"  # steady-state run: decomposition already happened
+        orch._decide_complete = _make_decision(calls, False)  # judge says "more work needed"
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+            rs1 = store.get_run()
+            await orch._tick(c)
+            rs2 = store.get_run()
+        return rs1, rs2
+
+    rs1, rs2 = asyncio.run(_driver())
+    assert calls["n"] == 1  # only asked once, never on repeat ticks
+    assert rs1.status == "running" and rs1.final_report is None  # not published on judge=NO
+    assert rs2.status == "answered" and rs2.final_report  # auto-published next tick regardless
+
+
+def test_finalize_report_tool(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t1 = store.add_task("Alpha", "desc1", None, 0, "verified", "agent")
+    store.set_result(t1.id, "resultA body")
+    t2 = store.add_task("Beta", "desc2", None, 0, "verified", "agent")
+    store.set_result(t2.id, "resultB body")
+    _arm_running(store)
+
+    async def _driver():
+        async with SwarmClient(url).connect() as c:
+            return _loads(await c.tool("finalize_report"))
+
+    out = asyncio.run(_driver())
+    assert out["ok"] is True
+    assert out["status"] == "answered"
+    assert out["tasks_verified"] == 2
+    rr = store.get_run()
+    assert rr.status == "answered" and rr.final_report
+    assert "Alpha" in rr.final_report and "resultB body" in rr.final_report
+
+
+def test_verify_records_reason_history(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t = _make_completed(store)
+
+    class _FakeLLM:
+        def chat(self, messages):
+            return "INCOMPLETE: missing citations to back the claim"
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        orch.llm = _FakeLLM()
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+
+    asyncio.run(_driver())
+    verdicts = store.get_verdicts(t.id)
+    assert verdicts and verdicts[0]["decision"] == "incomplete"
+    assert verdicts[0]["note"] == "missing citations to back the claim"
+
+
+def test_result_snippet_keeps_head_and_tail():
+    orch = Orchestrator(SwarmConfig())
+    short = "short result"
+    assert orch._result_snippet(short) == short
+    # a long result keeps both its head and its closing tail (never just the head)
+    big = "A" * 100 + "B" * 20000 + "END-OF-RESULT"
+    shown = orch._result_snippet(big, limit=500)
+    assert shown.startswith("AAA")
+    assert shown.endswith("END-OF-RESULT")
+    assert "[truncated" in shown
+
+
+def test_parse_verdict_extracts_reason():
+    orch = Orchestrator(SwarmConfig())
+    assert orch._parse_verdict("INCOMPLETE: missing citations") == ("newtask", "missing citations")
+    assert orch._parse_verdict("INCOMPLETE: missing citations and a conclusion")[0] == "newtask"
+    assert orch._parse_verdict("INCORRECT: wrong numbers") == ("requeue", "wrong numbers")
+    assert orch._parse_verdict("VERIFIED: looks good") == ("verified", "looks good")
+    # a bare verdict with no colon falls back to a generic reason
+    assert orch._parse_verdict("VERIFIED") == ("verified", "ok")
+
+
+def test_verify_records_orchestrator_activity(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    t = _make_completed(server_env["store"])
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+        async with SwarmClient(url).connect() as c:
+            tasks = _loads(await c.resource("swarm://tasks")) or []
+            detail = _loads(await c.tool("get_task_detail", task_id=t.id))
+            return tasks, detail
+
+    tasks, detail = asyncio.run(_driver())
+    byid = {x["id"]: x for x in tasks}
+    assert byid[t.id]["state"] == "verified"
+    verify_entries = [a for a in detail["activity"] if a["stage"] == "verify"]
+    assert any("verified by orchestrator" in a["message"] for a in verify_entries)
+
+
+def test_verify_retries_on_transient_error(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t = _make_completed(store)
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        calls = {"n": 0}
+
+        def flaky_verify(task):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("transient LLM failure")
+            return ("verified", "ok")
+
+        orch._verify = flaky_verify
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)  # first: raises -> not marked seen, stays completed
+        first_state = store.get_task(t.id).state
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)  # second: succeeds -> verified
+        second_state = store.get_task(t.id).state
+        return first_state, second_state, calls["n"]
+
+    first, second, calls = asyncio.run(_driver())
+    assert first == "completed"
+    assert second == "verified"
+    assert calls == 2

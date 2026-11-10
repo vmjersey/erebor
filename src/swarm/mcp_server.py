@@ -1,0 +1,353 @@
+"""MCP server exposing the swarm queue and store over Streamable HTTP.
+
+The daemon builds an MCPServer backed by the shared SQLite store, Chroma vector store,
+and Budget, then mounts its streamable-http app alongside the dashboard on one process.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+
+from .config import AgentType
+from .llm import Budget
+from .store.db import Agent, Flight, Task, TaskStore
+from .store.vectors import VectorStore
+
+
+def _task_dict(t: Task, store: TaskStore | None = None) -> dict[str, Any]:
+    d: dict[str, Any] = {
+        "id": t.id,
+        "title": t.title,
+        "description": t.description,
+        "result": t.result,
+        "required_agent_type": t.required_agent_type,
+        "priority": t.priority,
+        "state": t.state,
+        "flight_id": t.flight_id,
+        "created_by": t.created_by,
+        "created_at": t.created_at,
+        "updated_at": t.updated_at,
+        "followup_of": t.followup_of,
+        "followup_depth": t.followup_depth,
+        "final_retry": t.final_retry,
+        "resume_context": t.resume_context,
+        "children_generated": t.children_generated,
+    }
+    if store is not None:
+        d["dependencies"] = store.get_dependencies(t.id)
+        d["ready"] = store.dependencies_satisfied(t.id)
+    return d
+
+
+def _flight_dict(f: Flight) -> dict[str, Any]:
+    return {"id": f.id, "name": f.name, "priority": f.priority, "created_at": f.created_at}
+
+
+def _agent_dict(a: Agent) -> dict[str, Any]:
+    return {
+        "id": a.id,
+        "name": a.name,
+        "agent_type": a.agent_type,
+        "status": a.status,
+        "pid": a.pid,
+        "uid": a.uid,
+        "workdir": a.workdir,
+        "hostname": a.hostname,
+        "current_type": a.current_type or a.agent_type,
+        "created_at": a.created_at,
+    }
+
+
+class SwarmServer:
+    def __init__(
+        self,
+        store: TaskStore,
+        vectors: VectorStore,
+        budget: Budget,
+        agent_types: list[AgentType] | None = None,
+        artefacts_path: str = "artefacts",
+        lease_ttl_seconds: float = 240.0,
+    ) -> None:
+        self.store = store
+        self.vectors = vectors
+        self.budget = budget
+        self.agent_types = agent_types or []
+        self.artefacts_path = artefacts_path
+        self.lease_ttl_seconds = lease_ttl_seconds
+        self.server = MCPServer("swarm", instructions="Swarm Automated Research Platform MCP interface.")
+        self._register_tools()
+        self._register_resources()
+
+    # ---------------------------------------------------------- helpers
+    def _task_json(self, states: list[str] | None = None, limit: int = 500) -> str:
+        tasks = self.store.get_tasks(states)
+        if limit:
+            tasks = tasks[:limit]
+        return json.dumps([_task_dict(t, self.store) for t in tasks])
+
+    # ---------------------------------------------------------- tools
+    def _register_tools(self) -> None:
+        s = self.server
+
+        @s.tool(name="claim_task", description="Claim the highest-priority task: a queued task, or a running task whose agent's lease lapsed (crash recovery).")
+        def claim_task(agent_id: str | None = None) -> str:
+            import os
+
+            agent_id = agent_id or "agent"
+            got = self.store.claim_next(agent_id, self.lease_ttl_seconds)
+            if not got:
+                return json.dumps({"claimed": False})
+            task, prior_state = got
+            recovered = prior_state == "running"
+            workdir = os.path.join(self.artefacts_path, f"task-{task.id}")
+            os.makedirs(workdir, exist_ok=True)
+            detail = self.store.task_detail(task.id)
+            return json.dumps(
+                {
+                    "claimed": True,
+                    "recovered": recovered,
+                    "workdir": workdir,
+                    "lease_ttl": self.lease_ttl_seconds,
+                    "task": _task_dict(task),
+                    "prior_activity": detail["activity"] if detail else [],
+                    "prior_transcript": [t["delta"] for t in (detail["transcript"] if detail else [])],
+                    "prior_artefacts": [a["name"] for a in (detail["artefacts"] if detail else [])],
+                    "resume_context": task.resume_context or "",
+                }
+            )
+
+        @s.tool(name="submit_result", description="Submit an agent's result for a running task; marks it completed.")
+        def submit_result(task_id: int, result: str) -> str:
+            t = self.store.set_result(task_id, result)
+            if not t:
+                return json.dumps({"ok": False, "error": "no such task"})
+            self.store.transition(task_id, "completed", actor="agent")
+            if self.vectors is not None:
+                cid = f"task-{task_id}"
+                self.vectors.upsert(cid, f"{t.description}\n===RESULT===\n{result}", {"task_id": task_id})
+                self.store.register_embedding(task_id, cid)
+            return json.dumps({"ok": True, "task_id": task_id})
+
+        @s.tool(name="renew_lease", description="Renew an agent's lease on a task it is still working on.")
+        def renew_lease(task_id: int, agent_id: str) -> str:
+            ok = self.store.renew_lease(task_id, agent_id, self.lease_ttl_seconds)
+            return json.dumps({"ok": ok})
+
+        @s.tool(name="release_task", description="Return a running task to the queue, clear its lease, and preserve unfinished work as a partial_result.md artefact (agent closed/crashed with unsubmitted work).")
+        def release_task(task_id: int, actor: str = "agent", partial_result: str | None = None) -> str:
+            detail = self.store.task_detail(task_id)
+            content = partial_result if partial_result is not None else ""
+            if not content:
+                content = "".join(t["delta"] for t in (detail["transcript"] if detail else [])).strip()
+            if content:
+                self.store.save_artefact(task_id, "partial_result.md", content, "markdown", base_dir=self.artefacts_path)
+            self.store.release_task(task_id, actor=actor)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="mark_failed", description="Mark a running task as failed.")
+        def mark_failed(task_id: int, detail: str = "") -> str:
+            self.store.transition(task_id, "failed", actor="agent", detail=detail)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="add_verdict", description="Record why a task was reviewed (verified, requeued, incomplete, or failed) on its verdict history.")
+        def add_verdict(task_id: int, decision: str, note: str = "") -> str:
+            row = self.store.add_verdict(task_id, decision, note)
+            return json.dumps({"ok": True, "verdict_id": row["id"]})
+
+        @s.tool(name="report_activity", description="Append a stage/progress line to a task's activity timeline.")
+        def report_activity(task_id: int, stage: str, message: str = "", detail: str = "") -> str:
+            row = self.store.add_activity(task_id, stage, message, detail)
+            return json.dumps({"ok": True, "id": row["id"]})
+
+        @s.tool(name="report_transcript", description="Append a raw LLM transcript segment for a task.")
+        def report_transcript(task_id: int, delta: str) -> str:
+            self.store.append_transcript(task_id, delta)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="save_artefact", description="Persist a text artefact the agent produced for a task (writes to the task workdir).")
+        def save_artefact(task_id: int, name: str, content: str, kind: str = "text") -> str:
+            a = self.store.save_artefact(task_id, name, content, kind, base_dir=self.artefacts_path)
+            return json.dumps({"ok": True, "artefact": a})
+
+        @s.tool(name="report_usage", description="Report token/cost usage to the global budget from outside the daemon.")
+        def report_usage(input_tokens: int, output_tokens: int, cost: float | None = None, model: str = "") -> str:
+            self.budget.record(input_tokens, output_tokens, cost, model)
+            return json.dumps({"total_tokens": self.budget.total_tokens, "cost": self.budget.cost})
+
+        @s.tool(name="search_context", description="Semantic search over previously completed task context.")
+        def search_context(query: str, k: int = 5) -> str:
+            if self.vectors is None:
+                return json.dumps([])
+            return json.dumps(self.vectors.search(query, k))
+
+        @s.tool(name="propose_task", description="Place a new task into the queue as 'proposed' for approval.")
+        def propose_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, created_by: str = "") -> str:
+            t = self.store.add_task(
+                title, description, required_agent_type or None, priority, "proposed", created_by or "dashboard"
+            )
+            return json.dumps({"ok": True, "task": _task_dict(t)})
+
+        @s.tool(name="set_priority", description="Change a task's priority.")
+        def set_priority(task_id: int, priority: int) -> str:
+            self.store.set_priority(task_id, priority)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="edit_task_description", description="Edit a task's description.")
+        def edit_task_description(task_id: int, description: str) -> str:
+            self.store.set_description(task_id, description)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="start_run", description="Set the research question and start the run.")
+        def start_run(question: str) -> str:
+            from datetime import datetime, timezone
+
+            rs = self.store.get_run()
+            rs.question = question
+            rs.status = "running"
+            rs.started_at = rs.started_at or datetime.now(timezone.utc).isoformat()
+            self.store.set_run(rs)
+            return json.dumps({"ok": True, "status": rs.status})
+
+        @s.tool(name="end_swarm", description="End the swarm run.")
+        def end_swarm(reason: str = "ended") -> str:
+            rs = self.store.get_run()
+            rs.status = "ended"
+            self.store.set_run(rs)
+            return json.dumps({"ok": True})
+
+        # ---- orchestrator internals ----
+        @s.tool(name="approve_task", description="Orchestrator: approve a proposed task into queued.")
+        def approve_task(task_id: int) -> str:
+            self.store.transition(task_id, "queued", actor="orchestrator")
+            return json.dumps({"ok": True})
+
+        @s.tool(name="reject_task", description="Orchestrator: remove a proposed task entirely.")
+        def reject_task(task_id: int) -> str:
+            self.store.delete_task(task_id)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="verify_task", description="Orchestrator: confirm a completed task is verified.")
+        def verify_task(task_id: int) -> str:
+            self.store.transition(task_id, "verified", actor="orchestrator")
+            return json.dumps({"ok": True})
+
+        @s.tool(name="mark_incomplete", description="Orchestrator: mark a completed task as incomplete (a follow-up task now carries the remaining work).")
+        def mark_incomplete(task_id: int) -> str:
+            t = self.store.transition(task_id, "incomplete", actor="orchestrator", detail="judged incomplete")
+            return json.dumps({"ok": True, "state": t.state if t else None})
+
+        @s.tool(name="requeue_task", description="Orchestrator: requeue a completed/failed task (optionally clearing its result).")
+        def requeue_task(task_id: int, clear_result: bool = True, new_description: str = "") -> str:
+            if new_description:
+                self.store.set_description(task_id, new_description)
+            if clear_result:
+                self.store.set_result(task_id, "")
+            cid = self.store.forget_embedding(task_id)
+            if cid and self.vectors is not None:
+                self.vectors.delete(cid)
+            self.store.transition(task_id, "queued", actor="orchestrator", detail="requeued")
+            return json.dumps({"ok": True})
+
+        @s.tool(name="requeue_running_tasks", description="Orchestrator: on startup, push every currently-running task back to queued (crash/orphan recovery).")
+        def requeue_running_tasks() -> str:
+            ids = self.store.reset_stuck_running()
+            return json.dumps({"ok": True, "count": len(ids)})
+
+        @s.tool(name="create_flight", description="Orchestrator: group tasks into a parallel flight.")
+        def create_flight(name: str, task_ids: list[int], priority: int = 0) -> str:
+            f = self.store.create_flight(name, priority, task_ids)
+            return json.dumps({"ok": True, "flight_id": f.id})
+
+        @s.tool(name="mark_final_retry", description="Orchestrator: give a completed task one last requeue, seeded with its own partial output, so it has a final retry before the follow-up chain stops.")
+        def mark_final_retry(task_id: int, new_description: str = "") -> str:
+            cid = self.store.forget_embedding(task_id)
+            if cid and self.vectors is not None:
+                self.vectors.delete(cid)
+            t = self.store.final_retry_task(task_id, new_description)
+            return json.dumps({"ok": True, "state": t.state if t else None})
+
+        @s.tool(name="create_task", description="Orchestrator: create a task directly in queued state.")
+        def create_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, followup_of: int | None = None) -> str:
+            t = self.store.add_task(title, description, required_agent_type or None, priority, "queued", "orchestrator", followup_of=followup_of)
+            return json.dumps({"ok": True, "task": _task_dict(t)})
+
+        @s.tool(name="add_dependencies", description="Orchestrator: record that a task depends on other tasks (its parents).")
+        def add_dependencies(task_id: int, parent_ids: list[int]) -> str:
+            self.store.add_dependencies(task_id, parent_ids)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="set_children_generated", description="Orchestrator: mark a task as already expanded into sub-tasks (idempotent).")
+        def set_children_generated(task_id: int) -> str:
+            self.store.mark_children_generated(task_id)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="publish_report", description="Orchestrator: publish the final report and mark run answered.")
+        def publish_report(markdown: str) -> str:
+            rs = self.store.get_run()
+            rs.final_report = markdown
+            rs.status = "answered"
+            self.store.set_run(rs)
+            return json.dumps({"ok": True, "status": rs.status})
+
+        @s.tool(name="finalize_report", description="Build the final report from all verified tasks and mark the run answered (no LLM; a manual override).")
+        def finalize_report() -> str:
+            rs = self.store.get_run()
+            tasks = self.store.get_tasks(["verified"])
+            lines = ["# Research Report", ""]
+            if rs.question:
+                lines.append(f"Question: {rs.question}")
+            for t in sorted(tasks, key=lambda x: -x.priority):
+                lines.append(f"\n## {t.title}\n\n{t.description}\n\n{t.result or ''}")
+            rs.final_report = "\n".join(lines).strip() or None
+            rs.status = "answered"
+            self.store.set_run(rs)
+            return json.dumps({"ok": True, "status": rs.status, "tasks_verified": len(tasks)})
+
+        @s.tool(name="register_agent", description="Register an agent harness with the daemon. Agent identity is anchored by workdir/agent_uid, so reconnecting from the same run directory reuses the same agent id.")
+        def register_agent(name: str, agent_type: str, workdir: str = "", hostname: str = "", agent_uid: str = "", pid: int | None = None) -> str:
+            a = self.store.register_agent(name, agent_type, pid=pid, workdir=workdir, hostname=hostname, uid=agent_uid)
+            return json.dumps({"ok": True, "agent": _agent_dict(a)})
+
+        @s.tool(name="get_task_detail", description="Full detail for a task: state, result, activity timeline, transcript, artefacts.")
+        def get_task_detail(task_id: int) -> str:
+            detail = self.store.task_detail(task_id)
+            if not detail:
+                return json.dumps({"error": "no such task", "id": task_id})
+            return json.dumps(detail)
+
+    # ---------------------------------------------------------- resources
+    def _register_resources(self) -> None:
+        s = self.server
+
+        @s.resource("swarm://tasks", name="tasks", description="All tasks in the queue.", mime_type="application/json")
+        def tasks() -> str:
+            return self._task_json()
+
+        @s.resource("swarm://flights", name="flights", description="All flights.", mime_type="application/json")
+        def flights() -> str:
+            return json.dumps([_flight_dict(f) for f in self.store.get_flights()])
+
+        @s.resource("swarm://agents", name="agents", description="Registered agent harnesses.", mime_type="application/json")
+        def agents() -> str:
+            return json.dumps([_agent_dict(a) for a in self.store.get_agents()])
+
+        @s.resource("swarm://run", name="run", description="Run status, question, and report link.", mime_type="application/json")
+        def run() -> str:
+            rs = self.store.get_run()
+            return json.dumps(
+                {
+                    "status": rs.status,
+                    "question": rs.question,
+                    "started_at": rs.started_at,
+                    "report_link": "/report" if rs.final_report else None,
+                    "has_report": bool(rs.final_report),
+                }
+            )
+
+        @s.resource("swarm://usage", name="usage", description="Token and cost counters.")
+        def usage() -> str:
+            return json.dumps(
+                {"tokens_in": self.budget.tokens_in, "tokens_out": self.budget.tokens_out, "cost": self.budget.cost}
+            )
