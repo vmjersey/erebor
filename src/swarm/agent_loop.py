@@ -16,6 +16,7 @@ import time
 import uuid
 
 from .client import SwarmClient, _loads, UsageReporter, call_tool_sync
+from .agents import spec_for
 from .config import AgentConfig, PodmanConfig
 from .llm import Budget, LLMClient
 from .logging import console, get_logger
@@ -38,8 +39,10 @@ class AgentHarness:
         self.podman = PodmanRunner(PodmanConfig())
         self.url = cfg.daemon_endpoint
         self._stop = False
+        self._abort = False
         self.agent_types_by_id = {t.id: t for t in cfg.agent_types}
         self._current_tid: int | None = None
+        self._current_workdir: str | None = None
         self._lease_thread: threading.Thread | None = None
         self._agent_id: int | None = None
 
@@ -147,6 +150,7 @@ class AgentHarness:
         task = claimed["task"]
         tid = task["id"]
         workdir = claimed.get("workdir")
+        self._current_workdir = workdir
         console(f"swarm-agent {self.name}: claimed #{tid} '{task['title']}' (workdir={workdir})")
         log.info("agent %s claimed task %s (%s)", self.name, tid, task["title"])
         await self._act(c, tid, "claim", f"{self.name} claimed task", task["title"])
@@ -211,30 +215,81 @@ class AgentHarness:
             c, tid, "llm_start",
             f"calling model {self.cfg.llm.model} (base={self.cfg.llm.base_url}, timeout={self.cfg.llm.timeout}s)",
         )
-        messages = [
+        messages: list[dict] = [
             {"role": "system", "content": AGENT_SYSTEM},
             {"role": "user", "content": f"TASK: {task['title']}\n\n{task['description']}\n\nPrior context:\n{json.dumps(context, indent=2)[:4000]}\n\n{resume}\n\nWrite the finished result for this task."},
         ]
+        # Tool schemas available to this task's agent type (config + registry).
+        atype = self.agent_types_by_id.get(task.get("required_agent_type") or "")
+        tools = spec_for(atype, self.cfg.tools) if atype else []
+        use_tools = bool(tools)
+        if use_tools:
+            console(f"  -> tool-capable turn ({len(tools)} schema(s): {[s['function']['name'] for s in tools]})")
+
         result: str | None = None
         attempts = 0
         iters = 0
-        while iters < self.cfg.max_loop_iterations:
+        tool_turns = 0
+        max_tool_turns = max(3, self.cfg.max_loop_iterations * 3)  # cap runaway tool loops
+        while iters < self.cfg.max_loop_iterations and tool_turns < max_tool_turns:
+            if self._stop:
+                await self._act(c, tid, "stopped", "shutdown requested; stopping work early", "")
+                console(f"swarm-agent {self.name}: stopping work early (shutdown requested)")
+                break
             attempts += 1
             t0 = time.time()
-            if self.cfg.stream_transcript:
-                result = await self._llm_stream(c, tid, messages)
+            tool_calls: list = []
+            if use_tools:
+                # Native tool-calling turn (non-streaming so tool_calls are clean).
+                cr = self.llm.chat_tools(messages, tools)
+                result = cr.content or ""
+                tool_calls = cr.tool_calls or []
+                if not result.strip() and not tool_calls:
+                    await self._act(c, tid, "retry", "empty model output; retrying")
+                    if attempts >= self.cfg.max_loop_iterations * 3:
+                        break
+                    continue
+                finish = getattr(self.llm, "last_finish_reason", "") or ""
+                await self._act(c, tid, "llm_done", f"got {len(result)} chars in {time.time()-t0:.1f}s ({len(tool_calls)} tool call(s), finish={finish})")
             else:
-                result = self.llm.chat(messages)
-            fin = getattr(self.llm, "last_finish_reason", "") or ""
-            await self._act(c, tid, "llm_done", f"got {len(result)} chars in {time.time()-t0:.1f}s (finish={fin})")
-            if not (result or "").strip():
-                # Empty/truncated output: retry rather than burning a loop iteration.
-                await self._act(c, tid, "retry", f"empty model output (finish={fin}); retrying")
-                if attempts >= self.cfg.max_loop_iterations * 3:
-                    break
-                continue
+                if self.cfg.stream_transcript:
+                    result = await self._llm_stream(c, tid, messages)
+                else:
+                    result = self.llm.chat(messages)
+                fin = getattr(self.llm, "last_finish_reason", "") or ""
+                await self._act(c, tid, "llm_done", f"got {len(result)} chars in {time.time()-t0:.1f}s (finish={fin})")
+                if not (result or "").strip():
+                    # Empty/truncated output: retry rather than burning a loop iteration.
+                    await self._act(c, tid, "retry", f"empty model output (finish={fin}); retrying")
+                    if attempts >= self.cfg.max_loop_iterations * 3:
+                        break
+                    continue
+
+            if tool_calls:
+                tool_turns += 1
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": result,
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
+                            }
+                            for tc in tool_calls
+                        ],
+                    }
+                )
+                for tc in tool_calls:
+                    out = await self._run_llm_tool(c, tid, task, tc.name, tc.arguments)
+                    await self._act(c, tid, "tool", f"{tc.name} -> {len(out)} chars")
+                    console(f"  -> tool {tc.name}({json.dumps(tc.arguments)[:80]}) -> {len(out)} chars")
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": out})
+                continue  # another model turn with tool results folded in
+
             iters += 1
-            if "write code" in task.get("description", "").lower():
+            if not use_tools and "write code" in task.get("description", "").lower():
                 code = self._extract_code(result)
                 if code:
                     await self._save(c, tid, "main.py", code, "code")
@@ -252,8 +307,34 @@ class AgentHarness:
             if done.startswith("YES"):
                 break
         result = result or ""
+        if tool_turns >= max_tool_turns:
+            await self._act(c, tid, "tool", f"hit tool-call cap ({max_tool_turns}); finalizing with what we have", "")
+        if self._stop:
+            # Shutdown observed: return partial work now; _run_once releases the task.
+            return result or ""
         final = self.llm.chat(messages + [{"role": "user", "content": "Final written result now (no preamble)."}])
         return final or result
+
+    async def _run_llm_tool(self, c: SwarmClient, tid: int, task: dict, name: str, args: dict) -> str:
+        """Execute one LLM-requested tool call; returns a string for the model."""
+        if name == "search_context":
+            try:
+                hits = _loads(await c.tool("search_context", query=str(args.get("query", "")), k=int(args.get("k") or 4)))
+                return json.dumps(hits, default=str)[:12000]
+            except Exception as exc:  # noqa: BLE001
+                return f"ERROR (search_context): {type(exc).__name__}: {exc}"
+        from .tools import ToolConfig, ToolContext, run_tool
+
+        tc = self.cfg.tools.get(name) or ToolConfig(name=name)
+        ctx = ToolContext(
+            agent_type=task.get("required_agent_type"),
+            workdir=self._current_workdir or self.workdir,
+            runner=self.podman,
+        )
+        try:
+            return run_tool(tc, ctx, args)
+        except Exception as exc:  # noqa: BLE001
+            return f"ERROR ({name}): {type(exc).__name__}: {exc}"
 
     async def _llm_stream(self, c: SwarmClient, tid: int, messages: list) -> str:
         """Stream the LLM response and push transcript deltas to the daemon near-live."""
@@ -284,10 +365,16 @@ class AgentHarness:
                     await c.tool("report_transcript", task_id=tid, delta=chunk[i : i + 4000])
 
         while not done.is_set() or not q.empty():
+            if self._stop and self._current_tid == tid:
+                # Shutdown requested: abandon the stream worker (daemon thread) and
+                # return what we have; the current task gets released, not completed.
+                break
             await _drain()
             await asyncio.sleep(0.3)
         await _drain()
-        if "error" in holder:
+        # On stop we abandon the worker without re-raising its error: the partial
+        # output is what matters and the task will be released by the caller.
+        if "error" in holder and not (self._stop and self._current_tid == tid):
             raise holder["error"]
         return holder.get("result", "")
 
@@ -317,9 +404,16 @@ class AgentHarness:
     def _install_signal_handlers(self) -> None:
         import signal
 
-        def _handler(_signum, _frame):  # noqa: ANN001
+        def _handler(signum, _frame):  # noqa: ANN001
+            if self._stop:
+                # Second signal while already stopping: abort the current task now.
+                # Re-raise so KeyboardInterrupt/SIGTERM semantics propagate; the
+                # task is released (partial work saved) in _run_once's finally.
+                console(f"swarm-agent {self.name}: forced stop; aborting current task")
+                self._abort = True
+                raise KeyboardInterrupt
             self._stop = True
-            console(f"swarm-agent {self.name}: shutdown requested; finishing current task cleanly")
+            console(f"swarm-agent {self.name}: shutdown requested; finishing current task cleanly (press Ctrl-C again to abort)")
 
         try:
             signal.signal(signal.SIGTERM, _handler)

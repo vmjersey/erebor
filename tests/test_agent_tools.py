@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+import asyncio
+
+from swarm.agent_loop import AgentHarness
+from swarm.config import AgentConfig, LLMConfig, AgentType
+from swarm.llm import ChatResult, ChatToolCall
+
+
+class FakeClient:
+    async def tool(self, name, **kwargs):
+        return "{}"  # report_activity / save_artefact are fire-and-forget
+
+
+class FakeLLM:
+    def __init__(self) -> None:
+        self.last_finish_reason = "stop"
+        self.turns = 0
+        self.done_reply = "YES"
+
+    def chat_tools(self, messages, tools, temperature=0.2):
+        self.turns += 1
+        if self.turns == 1:
+            return ChatResult(
+                content="",
+                tool_calls=[
+                    ChatToolCall(id="call_1", name="read", arguments={"path": "notes.md"}),
+                ],
+            )
+        # second tool turn: agent reads again / finalizes content
+        return ChatResult(content="I combined the findings into a final answer.", tool_calls=[])
+
+    def chat(self, messages, tools=None, temperature=0.2):
+        tail = messages[-1]["content"]
+        if tail.startswith("Is the task complete?"):
+            return self.done_reply
+        # the final "written result" request
+        return "Final written result here."
+
+
+def _harness(tmp_path) -> tuple[AgentHarness, FakeLLM]:
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="sk-test", base_url="http://localhost:9999/v1"),
+        agent_types=[
+            AgentType(
+                id="research", name="Research", description="", system_prompt="",
+                tools=["read", "write"],
+            )
+        ],
+        daemon_endpoint="http://127.0.0.1:9998/mcp",
+        tools={},
+    )
+    h = AgentHarness(cfg, name="t", workdir=str(tmp_path))
+    llm = FakeLLM()
+    h.llm = llm
+    h._current_workdir = str(tmp_path)
+    return h, llm
+
+
+def test_agent_runs_tool_calls_loop_and_returns_final(tmp_path):
+    h, llm = _harness(tmp_path)
+    task = {"id": 99, "title": "T", "description": "gather evidence", "required_agent_type": "research"}
+
+    async def _drive():
+        out = await h._work(FakeClient(), task, 99, [], resume="")
+        return out
+
+    result = asyncio.run(_drive())
+    assert result == "Final written result here."
+    # After the tool loop, the file the model wrote via execute/read exists if it used write tool,
+    # but our fake only called read — assert the loop consumed multiple LLM turns (tool + final).
+    assert llm.turns == 2
+
+
+def test_agent_tool_loop_caps_runaway_tools(tmp_path):
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="sk-test", base_url="http://localhost:9999/v1"),
+        agent_types=[
+            AgentType(
+                id="research", name="Research", description="", system_prompt="",
+                tools=["read"],
+            )
+        ],
+        daemon_endpoint="http://127.0.0.1:9998/mcp",
+    )
+    h = AgentHarness(cfg, name="t", workdir=str(tmp_path))
+    h._current_workdir = str(tmp_path)
+
+    class EndlessLLM:
+        last_finish_reason = "stop"
+
+        def chat_tools(self, messages, tools, temperature=0.2):
+            return ChatResult(content="", tool_calls=[ChatToolCall(id="x", name="read", arguments={"path": "nope.md"})])
+
+        def chat(self, messages, tools=None, temperature=0.2):
+            return "NO"
+
+    h.llm = EndlessLLM()
+    task = {"id": 1, "title": "T", "description": "d", "required_agent_type": "research"}
+
+    async def _drive():
+        return await h._work(FakeClient(), task, 1, [], resume="")
+
+    result = asyncio.run(_drive())
+    # tool_turns capped at max(3, max_loop_iterations*3); run returns without hanging
+    assert result.strip() != ""
+
+def test_agent_stops_early_when_shutdown_requested(tmp_path):
+    """A first Ctrl-C sets _stop; _work observes it and bails before finishing."""
+    h, llm = _harness(tmp_path)
+    h._stop = True  # shutdown signaled mid-task
+    task = {"id": 3, "title": "T", "description": "long task", "required_agent_type": "research"}
+
+    async def _drive():
+        return await h._work(FakeClient(), task, 3, [], resume="")
+
+    result = asyncio.run(_drive())
+    # With no LLM turns consumed, it returns immediately with whatever it had (empty->placeholder handled by caller)
+    assert llm.turns == 0
+    assert result == ""
+
+
+def test_llm_stream_drain_aborts_on_stop(tmp_path):
+    """The stream drain loop stops when _stop is set while a stream is in flight."""
+    h, llm = _harness(tmp_path)
+    h._stop = True
+    h._current_tid = 5
+    task = {"id": 5, "title": "T", "description": "d", "required_agent_type": "research"}
+
+    async def _drive():
+        return await h._llm_stream(FakeClient(), 5, [{"role": "user", "content": "x"}])
+
+    result = asyncio.run(_drive())
+    assert result == ""  # abandoned stream returns nothing rather than hanging forever

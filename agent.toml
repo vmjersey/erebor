@@ -7,6 +7,28 @@ max_loop_iterations = 5
 stream_transcript = true
 daemon_endpoint = "http://127.0.0.1:8000/mcp"
 
+# ---------------------------------------------------------------------------
+# Tools available to agents. Each agent type picks from these via its
+# `tools = [...]` list. Two kinds:
+#   type = "builtin"   -> one of the built-ins (arxiv_search, web_search,
+#                          execute, read, write). Schema is defined in code.
+#   type = "http"      -> a config-driven request; the harness calls it directly.
+#                         params: name, in = "query"|"path"|"header",
+#                                 required = true|false, default = value.
+# ---------------------------------------------------------------------------
+[tools.arxiv_search]
+type = "builtin"
+description = "Search the arXiv API by query and return papers with abstracts."
+
+[tools.crossref_search]
+type = "http"
+description = "Search CrossRef for scholarly works."
+url = "https://api.crossref.org/works"
+params = [
+  { name = "query", in = "query", required = true },
+  { name = "rows", in = "query", default = 5 },
+]
+
 [llm]
 api_key = ""            # set your API key
 base_url = "https://api.openai.com/v1"
@@ -15,14 +37,17 @@ timeout = 60            # per-request timeout (seconds); prevents hangs on unres
 max_retries = 1
 # max_output_tokens = 8192   # cap output tokens per completion (default 8192; too low truncates mid-sentence)
 
-# Agent-type definitions. Tools available: web_search, read, write, execute,
-# search_context (search_context is universal and always available).
+# ---------------------------------------------------------------------------
+# Agent-type definitions. Tools available: web_search, arxiv_search, read,
+# write, execute, plus any configured under [tools.*].
+# search_context is universal and always available.
+# ---------------------------------------------------------------------------
 [[agent_types]]
 id = "research"
 name = "Research"
 description = "Web research: gathers and summarizes information from the web."
 system_prompt = "You are a research agent that finds and summarizes accurate information."
-tools = ["web_search", "read", "write"]
+tools = ["web_search", "arxiv_search", "read", "write"]
 
 [[agent_types]]
 id = "code"

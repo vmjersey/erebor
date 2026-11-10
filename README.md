@@ -164,6 +164,48 @@ only ever freed if the agent actually stops heartbeating.
 - A new agent that adopts a recovered task prints `recovered #N ... resuming prior work` and
   seeds the prior agent's work into its prompt.
 
+## Agent tools
+
+Agents call tools through a native LLM `tool_calls` loop: the model may invoke a tool
+mid-task and the harness feeds the result back before continuing. Each `[[agent_types]]`
+block picks which tools it can use via its `tools = [...]` list, and the `[tools.<name>]`
+section in `agent.toml` defines them. `search_context` (semantic search over prior results)
+is always available to every agent.
+
+Two kinds of tool definitions:
+
+- **Built-in** — `type = "builtin"` (the default). The schema and implementation live in
+  code (`src/swarm/tools/`). Rusty built-ins: `arxiv_search` (arXiv API), `web_search`
+  (DuckDuckGo), `read` / `write` (task-workdir-scoped files), `execute` (Podman container).
+- **Config-driven HTTP** — `type = "http"` lets you add a repository/search endpoint
+  without touching code. The tool sends the request and returns the response text.
+
+```toml
+[tools.arxiv_search]
+type = "builtin"          # schema + impl from src/swarm/tools
+
+[tools.crossref_search]
+type = "http"             # any query-parameter endpoint
+description = "Search CrossRef for scholarly works."
+url = "https://api.crossref.org/works"
+params = [
+  { name = "query", in = "query", required = true },
+  { name = "rows",  in = "query", default = 5 },
+]
+
+[[agent_types]]
+id = "research"
+name = "Research"
+description = "Web research: gathers and summarizes information from the web."
+system_prompt = "You are a research agent that finds and summarizes accurate information."
+tools = ["web_search", "arxiv_search", "read", "write"]   # plus crossref_search if listed here
+```
+
+`params[].in` is `query` (appended to the URL). Tool results (up to 12 KB) are fed back
+into the conversation and recorded on the task's activity timeline as `tool` events. A
+runaway model that keeps calling tools is capped after `max(3, max_loop_iterations*3)`
+tool turns.
+
 ## Configuration
 
 - `swarm.toml` — LLM + embeddings, SQLite path, vector-store path, artefacts path, Podman
@@ -172,9 +214,9 @@ only ever freed if the agent actually stops heartbeating.
   `max_decomposition_per_call`, `max_decomposition_depth`), `max_followup_depth` (follow-up
   chain cap), logging/audit, dashboard + MCP endpoints.
 - `agent.toml` — agent LLM settings, `max_loop_iterations`, `stream_transcript` (default
-  `true`), `workdir` (optional explicit run/identity directory), `daemon_endpoint`, `tools`,
-  and agent-type definitions (`research`, `code`, `planner`, `reviewer`, `synthesis`,
-  `extraction`, `editor`).
+  `true`), `workdir` (optional explicit run/identity directory), `daemon_endpoint`, the
+  `[tools.<name>]` tool definitions, and agent-type definitions (`research`, `code`,
+  `planner`, `reviewer`, `synthesis`, `extraction`, `editor`).
 
 > Note: root-level scalar keys in both files must appear **above** any `[section]` headers
 > (standard TOML table scoping).
@@ -209,7 +251,9 @@ src/swarm/
   mcp_server.py     MCP tools + resources
   client.py         Python MCP client wrapper (async + sync helpers)
   agents.py         agent-type definitions + LLM tool schemas
-  agent_loop.py     agent harness (claim → search → act → submit)
+  agent_loop.py     agent harness (claim → search → tool-call loop → submit)
+  tools/            agent tool registry + implementations (arxiv, web_search,
+                    http, read/write, execute)
   podman_runner.py  containerized code execution
   orchestrator.py   vet/verify/decompose/expand/complete loop + final report
   daemon.py         process wiring (MCP server + dashboard)

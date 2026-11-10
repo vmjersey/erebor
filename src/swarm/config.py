@@ -82,6 +82,34 @@ class SwarmConfig:
 
 
 @dataclass
+class ToolParam:
+    """A request parameter for a config-defined HTTP tool."""
+
+    name: str
+    kind: str = "query"  # query | path | header
+    required: bool = False
+    default: Any = None
+
+
+@dataclass
+class ToolConfig:
+    """A tool defined in agent.toml under [tools.<name>].
+
+    type="builtin" resolves `name` against the built-in registry (arxiv_search,
+    web_search, execute, ...). type="http" defines a config-driven request the
+    harness executes directly (e.g. a repository search API).
+    """
+
+    name: str
+    description: str = ""
+    type: str = "builtin"  # builtin | http
+    method: str = "GET"
+    url: str = ""
+    params: list[ToolParam] = field(default_factory=list)
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class AgentType:
     id: str
     name: str
@@ -96,7 +124,7 @@ class AgentConfig:
     agent_types: list[AgentType] = field(default_factory=list)
     max_loop_iterations: int = 5
     stream_transcript: bool = True
-    tools: dict[str, Any] = field(default_factory=dict)  # extra tool settings
+    tools: dict[str, ToolConfig] = field(default_factory=dict)  # name -> tool definition
     daemon_endpoint: str = "http://127.0.0.1:8000"
     workdir: str = ""  # optional explicit run directory (defaults to the process cwd)
 
@@ -210,7 +238,35 @@ def load_agent_config(path: str | Path) -> AgentConfig:
 
     cfg.max_loop_iterations = int(data.get("max_loop_iterations", cfg.max_loop_iterations))
     cfg.stream_transcript = bool(data.get("stream_transcript", cfg.stream_transcript))
-    cfg.tools = data.get("tools", {}) or {}
+    cfg.tools = parse_tools(data.get("tools", {}) or {})
     cfg.daemon_endpoint = data.get("daemon_endpoint", cfg.daemon_endpoint)
     cfg.workdir = data.get("workdir", cfg.workdir)
     return cfg
+
+
+def parse_tools(raw: dict[str, Any]) -> dict[str, ToolConfig]:
+    """Parse the `[tools.<name>]` section of agent.toml into ToolConfig objects."""
+    out: dict[str, ToolConfig] = {}
+    for name, block in raw.items():
+        if not isinstance(block, dict):
+            continue
+        tc = ToolConfig(name=str(name))
+        tc.type = str(block.get("type", "builtin"))
+        tc.description = str(block.get("description", ""))
+        tc.method = str(block.get("method", "GET")).upper()
+        tc.url = str(block.get("url", ""))
+        tc.headers = {str(k): str(v) for k, v in (block.get("headers") or {}).items()}
+        for p in block.get("params") or []:
+            if isinstance(p, str):
+                tc.params.append(ToolParam(name=p, kind="query"))
+            elif isinstance(p, dict):
+                tc.params.append(
+                    ToolParam(
+                        name=str(p.get("name", "")),
+                        kind=str(p.get("in", p.get("kind", "query"))),
+                        required=bool(p.get("required", False)),
+                        default=p.get("default"),
+                    )
+                )
+        out[name] = tc
+    return out

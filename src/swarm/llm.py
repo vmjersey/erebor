@@ -5,6 +5,7 @@ from the API when provided, otherwise estimated from the config pricing table (p
 """
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
@@ -61,6 +62,32 @@ class Budget:
         if self.caps.max_money and self.cost >= self.caps.max_money:
             return "budget_exhausted"
         return None
+
+
+@dataclass
+class ChatToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass
+class ChatResult:
+    content: str
+    tool_calls: list[ChatToolCall] = field(default_factory=list)
+
+    @classmethod
+    def from_choice(cls, choice: Any) -> "ChatResult":
+        msg = choice.message
+        content = getattr(msg, "content", None) or ""
+        calls: list[ChatToolCall] = []
+        for tc in getattr(msg, "tool_calls", None) or []:
+            try:
+                args = json.loads(getattr(tc.function, "arguments", "{}") or "{}")
+            except Exception:  # noqa: BLE001
+                args = {}
+            calls.append(ChatToolCall(id=tc.id, name=tc.function.name, arguments=args))
+        return cls(content=content, tool_calls=calls)
 
 
 def _extract_usage(resp: Any, model: str) -> tuple[int, int, float | None]:
@@ -122,6 +149,28 @@ class LLMClient:
         choice = resp.choices[0]
         self.last_finish_reason = str(choice.finish_reason or "")
         return choice.message.content or ""
+
+    def chat_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: Iterable[dict[str, Any]],
+        temperature: float = 0.2,
+    ) -> "ChatResult":
+        """Non-streaming tool-calling turn.
+
+        Returns both the assistant's text content and any tool_calls it made
+        (already JSON-parsed), so the harness can execute them and continue.
+        """
+        if not self._client:
+            raise RuntimeError("LLMClient has no api_key configured; cannot call LLM")
+        kwargs = self._request_kwargs(messages, tools)
+        kwargs["temperature"] = temperature
+        resp = self._client.chat.completions.create(**kwargs)
+        inp, out, cost = _extract_usage(resp, self.config.model)
+        self.budget.record(inp, out, cost, self.config.model)
+        choice = resp.choices[0]
+        self.last_finish_reason = str(choice.finish_reason or "")
+        return ChatResult.from_choice(choice)
 
     def chat_stream(
         self,

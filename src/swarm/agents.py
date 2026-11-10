@@ -6,42 +6,6 @@ from typing import Any
 from .store.db import Task
 
 TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
-    "web_search": {
-        "type": "function",
-        "function": {
-            "name": "web_search",
-            "description": "Search the web for information relevant to the task.",
-            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
-        },
-    },
-    "read": {
-        "type": "function",
-        "function": {
-            "name": "read",
-            "description": "Read a local file's contents.",
-            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
-        },
-    },
-    "write": {
-        "type": "function",
-        "function": {
-            "name": "write",
-            "description": "Write text to a local file.",
-            "parameters": {
-                "type": "object",
-                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
-                "required": ["path", "content"],
-            },
-        },
-    },
-    "execute": {
-        "type": "function",
-        "function": {
-            "name": "execute",
-            "description": "Execute Python code inside a sandboxed container and return output.",
-            "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]},
-        },
-    },
     "search_context": {
         "type": "function",
         "function": {
@@ -57,10 +21,26 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
-def spec_for(agent_type) -> list[dict[str, Any]]:
+def spec_for(agent_type, tool_configs=None) -> list[dict[str, Any]]:
+    """Return the LLM-facing tool schemas available to a given agent type.
+
+    Considers: the always-available ``search_context``, tools listed on the agent
+    type that resolve to built-ins or config-defined ([tools.<name>]) tools.
+    """
+    from .tools import BUILTIN_TOOLS, config_schema
+
+    tool_configs = tool_configs or {}
     tools = getattr(agent_type, "tools", None) or []
-    tools = ["search_context"] + [t for t in tools if t != "search_context"]
-    return [TOOL_SCHEMAS[t] for t in tools if t in TOOL_SCHEMAS]
+    names = ["search_context"] + [t for t in tools if t != "search_context"]
+    out: list[dict[str, Any]] = []
+    for name in names:
+        if name in TOOL_SCHEMAS:
+            out.append(TOOL_SCHEMAS[name])
+        elif name in BUILTIN_TOOLS:
+            out.append(BUILTIN_TOOLS[name][0])
+        elif name in tool_configs:
+            out.append(config_schema(tool_configs[name]))
+    return out
 
 
 def task_prompt(task: Task, agent_types) -> str:

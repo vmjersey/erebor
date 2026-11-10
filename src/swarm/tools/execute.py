@@ -1,0 +1,22 @@
+"""execute: run Python code in a Podman container via the programmatic runner."""
+from __future__ import annotations
+
+
+def run_execute(ctx, args: dict) -> str:
+    code = str(args.get("code", ""))
+    if not code.strip():
+        return "ERROR: execute requires a 'code' argument."
+    from ..config import PodmanConfig
+    from ..podman_runner import PodmanRunner
+
+    if ctx.runner is None:
+        ctx.podman = ctx.podman or PodmanConfig()
+        ctx.runner = PodmanRunner(ctx.podman)
+    runner = ctx.runner
+    res = runner.run_script(code, ctx.agent_type)
+    parts = [f"exit_code: {res.exit_code}"]
+    if res.stdout.strip():
+        parts.append(f"stdout:\n{res.stdout[:12000]}")
+    if res.stderr.strip():
+        parts.append(f"stderr:\n{res.stderr[:12000]}")
+    return "\n".join(parts)
