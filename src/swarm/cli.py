@@ -64,6 +64,8 @@ def ctl_status(args) -> None:
     usage = _loads(read_resource_sync(ep, "swarm://usage")) or {}
     print(f"Run: status={run.get('status')} question={run.get('question')!r}")
     print(f"Usage: tokens_in={usage.get('tokens_in')} tokens_out={usage.get('tokens_out')} cost={usage.get('cost'):.4f}")
+    for m in usage.get("by_model") or []:
+        print(f"    {m.get('model')}: in={m.get('tokens_in')} out={m.get('tokens_out')} cost={m.get('cost'):.4f}")
     print(f"Tasks: {len(tasks)}")
     for t in tasks:
         print(f"  #{t['id']} [{t['state']}] p={t['priority']} {t['title']}")
@@ -73,6 +75,8 @@ def ctl_budget(args) -> None:
     ep = _endpoint(args.daemon_config)
     usage = _loads(read_resource_sync(ep, "swarm://usage")) or {}
     print(f"tokens_in={usage.get('tokens_in')} tokens_out={usage.get('tokens_out')} cost={usage.get('cost'):.4f}")
+    for m in usage.get("by_model") or []:
+        print(f"  {m.get('model')}: in={m.get('tokens_in')} out={m.get('tokens_out')} cost={m.get('cost'):.4f}")
 
 
 def ctl_agents(args) -> None:

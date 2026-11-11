@@ -35,10 +35,14 @@ def swarm_env(tmp_path):
     vectors = VectorStore(tmp_path / "vs", embedder=FakeEmbed())
     budget = Budget()
 
-    def _persist(inp, out, cost):
+    def _persist(inp, out, cost, model=""):
         store.bump_counter("tokens_in", inp)
         store.bump_counter("tokens_out", out)
         store.bump_counter("cost", cost)
+        if model:
+            store.bump_counter(f"tokens_in.{model}", inp)
+            store.bump_counter(f"tokens_out.{model}", out)
+            store.bump_counter(f"cost.{model}", cost)
 
     budget.on_record = _persist
     server = SwarmServer(store, vectors, budget, artefacts_path=str(tmp_path / "art"))
@@ -92,7 +96,7 @@ async def _full_flow(port: int):
         await c.tool("verify_task", task_id=tid)
 
         # report usage + resources
-        await c.tool("report_usage", input_tokens=10, output_tokens=5, cost=0.001)
+        await c.tool("report_usage", input_tokens=10, output_tokens=5, cost=0.001, model="m-alpha")
 
         tasks_text = await c.resource("swarm://tasks")
         tasks = _loads(tasks_text)
@@ -107,6 +111,10 @@ def test_full_mcp_flow(swarm_env):
     usage = asyncio.run(_full_flow(port))
     assert usage["tokens_in"] == 10
     assert usage["tokens_out"] == 5
+    # per-model breakdown echoes the reported model usage
+    by_model = {m["model"]: m for m in usage["by_model"]}
+    assert by_model["m-alpha"]["tokens_in"] == 10
+    assert by_model["m-alpha"]["cost"] == 0.001
     # the submit embedded the completed task into the vector store
     assert swarm_env["store"].get_tasks(["verified"])[0].state == "verified"
 
@@ -292,16 +300,16 @@ def test_orchestrator_pushes_usage_per_record():
     o = Orchestrator(cfg)
     assert o.budget.on_record is not None  # wired by default
     calls = []
-    o.budget.on_record = lambda inp, out, cost: calls.append((inp, out, cost))
+    o.budget.on_record = lambda inp, out, cost, model: calls.append((inp, out, cost, model))
 
     # every record() pushes its own deltas (one call per LLM call), not batched
     o.budget.record(10, 4, None, "m")
     o.budget.record(2, 1, 0.5, "m")
     assert len(calls) == 2
-    inp, out, cost = calls[0]
+    inp, out, cost, model = calls[0]
     assert inp == 10 and out == 4
     assert abs(cost - 3.9e-06) < 1e-12  # estimated from default pricing (unknown model)
-    assert calls[1] == (2, 1, 0.5)
+    assert calls[1] == (2, 1, 0.5, "m")
     assert isinstance(o.usage, UsageReporter)
     o.stop()
 

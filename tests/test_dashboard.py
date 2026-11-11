@@ -53,3 +53,28 @@ def test_queue_page_marks_stale_completed(client):
     assert r.status_code == 200
     assert "awaiting verification" in r.text
     assert f"/task/{t.id}" in r.text
+
+
+def test_usage_page_shows_total_and_by_model_breakdown(client):
+    tc, store = client
+    store.bump_counter("tokens_in", 1000)
+    store.bump_counter("tokens_out", 500)
+    store.bump_counter("cost", 0.01234)
+    store.bump_counter("tokens_in.deepseek/deepseek-flash", 700)
+    store.bump_counter("tokens_out.deepseek/deepseek-flash", 400)
+    store.bump_counter("cost.deepseek/deepseek-flash", 0.008)
+    store.bump_counter("tokens_in.other/model", 300)
+    store.bump_counter("tokens_out.other/model", 100)
+    store.bump_counter("cost.other/model", 0.00434)
+
+    r = tc.get("/usage")
+    assert r.status_code == 200
+    assert "Total tokens in" in r.text
+    assert ">1000</td>" in r.text  # total row
+    assert "By model" in r.text
+    assert "deepseek/deepseek-flash" in r.text
+    assert "other/model" in r.text
+    assert "700" in r.text
+    assert "0.0080" in r.text
+    # sorts by cost desc: deepseek (0.008) first
+    assert r.text.index("deepseek/deepseek-flash") < r.text.index("other/model")

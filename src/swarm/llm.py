@@ -26,15 +26,23 @@ DEFAULT_PRICING: dict[str, tuple[float, float]] = {
 
 
 @dataclass
+class ModelUsage:
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost: float = 0.0
+
+
+@dataclass
 class Budget:
     tokens_in: int = 0
     tokens_out: int = 0
     cost: float = 0.0
+    by_model: dict[str, ModelUsage] = field(default_factory=dict)
     caps: BudgetConfig = field(default_factory=BudgetConfig)
     pricing: dict[str, tuple[float, float]] = field(default_factory=dict)
     on_update: Callable[[str, float], None] | None = None
-    # Called exactly once per record() with the deltas (input, output, estimated/actual cost).
-    on_record: Callable[[int, int, float], None] | None = None
+    # Called exactly once per record() with the deltas (input, output, estimated/actual cost, model).
+    on_record: Callable[[int, int, float, str], None] | None = None
     _lock: threading.RLock = field(default_factory=threading.RLock)
 
     @property
@@ -49,12 +57,16 @@ class Budget:
                 ip, op = self.pricing.get(model) or DEFAULT_PRICING.get(model) or DEFAULT_PRICING.get("*", (0.0, 0.0))
                 cost = (input_tokens * ip + output_tokens * op) / 1_000_000.0
             self.cost += cost
+            mu = self.by_model.setdefault(model, ModelUsage())
+            mu.tokens_in += input_tokens
+            mu.tokens_out += output_tokens
+            mu.cost += cost
             if self.on_update:
                 self.on_update("tokens_in", float(input_tokens))
                 self.on_update("tokens_out", float(output_tokens))
                 self.on_update("cost", cost)
         if self.on_record:
-            self.on_record(input_tokens, output_tokens, cost)
+            self.on_record(input_tokens, output_tokens, cost, model)
 
     def exhausted(self) -> str | None:
         if self.caps.max_tokens and self.total_tokens >= self.caps.max_tokens:

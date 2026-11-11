@@ -94,14 +94,14 @@ class UsageReporter:
 
     def __init__(self, url: str) -> None:
         self._url = url
-        self._q: "queue.Queue[tuple[int, int, float]]" = queue.Queue()
+        self._q: "queue.Queue[tuple[int, int, float, str]]" = queue.Queue()
         self._stop_flag = False
         self._thread = threading.Thread(target=self._run, name="usage-reporter", daemon=True)
         self._thread.start()
 
-    def push(self, inp: int, out: int, cost: float) -> None:
+    def push(self, inp: int, out: int, cost: float, model: str = "") -> None:
         try:
-            self._q.put_nowait((int(inp), int(out), float(cost)))
+            self._q.put_nowait((int(inp), int(out), float(cost), model))
         except Exception:  # noqa: BLE001
             pass
 
@@ -110,14 +110,14 @@ class UsageReporter:
             if self._stop_flag and self._q.empty():
                 return
             try:
-                inp, out, cost = self._q.get(timeout=0.2)
+                inp, out, cost, model = self._q.get(timeout=0.2)
             except queue.Empty:
                 continue
-            self._send(inp, out, cost)
+            self._send(inp, out, cost, model)
 
-    def _send(self, inp: int, out: int, cost: float) -> None:
+    def _send(self, inp: int, out: int, cost: float, model: str) -> None:
         try:
-            call_tool_sync(self._url, "report_usage", input_tokens=inp, output_tokens=out, cost=cost)
+            call_tool_sync(self._url, "report_usage", input_tokens=inp, output_tokens=out, cost=cost, model=model)
         except Exception:  # noqa: BLE001
             # One shot only: don't spin on a persistently-unreachable daemon.
             pass

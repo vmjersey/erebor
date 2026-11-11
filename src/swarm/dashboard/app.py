@@ -14,26 +14,114 @@ from ..store.db import TaskStore
 from ..store.vectors import VectorStore
 
 
-def _base_html() -> str:
-    return """
+NAV = [
+    ("/", "Queue", "queue"),
+    ("/agents", "Agents", "agents"),
+    ("/run", "Run", "run"),
+    ("/report", "Report", "report"),
+    ("/usage", "Usage", "usage"),
+]
+
+
+def _base_html(current: str = "queue") -> str:
+    nav_items = "".join(
+        f"<a class='sw-nav' href='{href}' data-active='{'on' if key == current else ''}'>{label}</a>"
+        for href, label, key in NAV
+    )
+    return f"""
     <!doctype html><html lang="en"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Swarm Dashboard</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23118ee9'/%3E%3Ccircle cx='5' cy='5' r='2' fill='white'/%3E%3Ccircle cx='11' cy='5' r='2' fill='white'/%3E%3Crect x='5' y='9' width='6' height='3' rx='1.5' fill='white'/%3E%3C/svg%3E">
     <style>
-      body{font-family:system-ui,sans-serif;margin:1.5rem;color:#222}
-      table{border-collapse:collapse;width:100%;margin-top:1rem}
-      th,td{border:1px solid #ddd;padding:.4rem .6rem;text-align:left;vertical-align:top}
-      th{background:#f5f5f5} .ok{color:#0a0}.bad{color:#a00}.dim{color:#888}
-      a{color:#06c} input,select{padding:.2rem} form{display:inline}
+      :root{{
+        --bg:#f6f7f9; --surface:#ffffff; --ink:#1c2127; --muted:#6b7480;
+        --border:#e3e6ea; --accent:#118ee9; --ok:#1a7f37; --bad:#c62828; --radius:10px;
+      }}
+      *{{box-sizing:border-box}}
+      html,body{{margin:0;padding:0}}
+      body{{
+        font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+        background:var(--bg); color:var(--ink); line-height:1.55; font-size:15px;
+      }}
+      a{{color:var(--accent); text-decoration:none}}
+      a:hover{{text-decoration:underline}}
+      .sw-header{{
+        background:var(--surface); border-bottom:1px solid var(--border);
+        padding:.9rem 1.5rem; position:sticky; top:0; z-index:10;
+      }}
+      .sw-header-inner{{max-width:1100px; margin:0 auto; display:flex; align-items:center; gap:1.25rem; flex-wrap:wrap}}
+      .sw-brand{{font-weight:700; font-size:1.05rem; color:var(--ink); display:flex; align-items:center; gap:.5rem}}
+      .sw-brand svg{{flex:none}}
+      .sw-nav{{padding:.35rem .85rem; border-radius:999px; color:var(--muted); font-size:.9rem}}
+      .sw-nav:hover{{text-decoration:none; color:var(--ink); background:#eef1f4}}
+      .sw-nav[data-active="on"]{{background:var(--accent); color:#fff}}
+      .sw-main{{max-width:1100px; margin:0 auto; padding:1.5rem}}
+      .sw-card{{
+        background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
+        padding:1.25rem 1.5rem; margin-bottom:1.25rem;
+      }}
+      h1{{font-size:1.5rem; margin:0 0 .35rem}}
+      h2{{font-size:1.25rem; margin:0 0 .75rem}}
+      h3{{font-size:1.05rem; margin:1.25rem 0 .5rem}}
+      p{{margin:.35rem 0}}
+      small{{color:var(--muted)}}
+      table{{border-collapse:collapse; width:100%; font-size:.92rem}}
+      th,td{{padding:.55rem .75rem; text-align:left; vertical-align:top; border-bottom:1px solid var(--border)}}
+      th{{font-weight:600; color:var(--muted); font-size:.78rem; text-transform:uppercase; letter-spacing:.04em; background:#fafbfc}}
+      tr:last-child td{{border-bottom:none}}
+      tbody tr:hover td{{background:#fafcff}}
+      .sw-empty{{text-align:center; color:var(--muted); padding:2rem 0; font-style:italic}}
+      .pill{{display:inline-block; padding:.12rem .55rem; border-radius:999px; font-size:.8rem; font-weight:600}}
+      .ok{{color:var(--ok)}} .bad{{color:var(--bad)}} .dim{{color:var(--muted); font-weight:400}}
+      .pill.ok{{background:#e8f6ee}} .pill.bad{{background:#fdeaea}}
+      .sw-form{{display:inline}}
+      input,select,.sw-btn{{
+        font:inherit; font-size:.85rem; padding:.3rem .5rem; border:1px solid var(--border);
+        border-radius:6px; background:#fff; color:var(--ink);
+      }}
+      .sw-btn{{background:#fff; cursor:pointer}}
+      .sw-btn:hover{{border-color:var(--accent); color:var(--accent)}}
+      .sw-btn-primary{{background:var(--accent); border-color:var(--accent); color:#fff}}
+      .sw-btn-primary:hover{{color:#fff; background:#0e7bd0}}
+      .sw-table-wrap{{overflow-x:auto; border:1px solid var(--border); border-radius:var(--radius)}}
+      .sw-layout{{display:flex; gap:1.5rem; align-items:flex-start}}
+      .sw-sidebar{{flex:0 0 210px; position:sticky; top:78px}}
+      .sw-content{{flex:1; min-width:0}}
+      .sw-stat{{
+        background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
+        padding:.9rem 1.1rem; margin-bottom:.75rem; display:flex; align-items:baseline; justify-content:space-between; gap:.5rem;
+      }}
+      .sw-stat-label{{color:var(--muted); font-size:.82rem}}
+      .sw-stat-value{{font-size:1.35rem; font-weight:700}}
+      .sw-stat-value.ok{{color:var(--ok)}} .sw-stat-value.bad{{color:var(--bad)}}
+      .sw-fields{{display:flex; gap:.5rem; align-items:center; flex-wrap:wrap}}
+      .result{{
+        background:#f7f8f9; border:1px solid var(--border); border-radius:8px;
+        padding:1rem; white-space:pre-wrap; word-break:break-word; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:.85rem;
+      }}
+      .view{{max-height:420px; overflow-y:auto; padding:.75rem; border:1px solid var(--border); border-radius:8px; background:#fbfcfd}}
+      .line{{padding:.35rem 0; border-bottom:1px dotted var(--border)}}
+      .line:last-child{{border-bottom:none}}
+      .line code{{color:var(--muted); margin-right:.5rem; font-size:.8rem}}
+      button{{font:inherit}}
     </style></head><body>
-    <h1>Swarm Dashboard</h1>
-    <nav>[ <a href="/">Queue</a> | <a href="/agents">Agents</a> |
-      <a href="/run">Run</a> | <a href="/report">Report</a> | <a href="/usage">Usage</a> ]</nav>
-    <div id="content">
+    <header class="sw-header"><div class="sw-header-inner">
+      <span class="sw-brand">
+        <svg width="20" height="20" viewBox="0 0 16 16"><rect width="16" height="16" rx="3" fill="%23118ee9"/><circle cx="5" cy="5" r="2" fill="white"/><circle cx="11" cy="5" r="2" fill="white"/><rect x="5" y="9" width="6" height="3" rx="1.5" fill="white"/></svg>
+        Swarm Dashboard
+      </span>
+      <nav style="display:flex;gap:.25rem">{nav_items}</nav>
+    </div></header>
+    <main class="sw-main">
     """
 
 
 def _end_html() -> str:
-    return "</div></body></html>"
+    return "</main></body></html>"
+
+def _empty_row(span: int) -> str:
+    return f"<tr><td colspan='{span}' class='sw-empty'>Nothing here yet</td></tr>"
 
 
 def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, artefacts_path: str = "artefacts") -> FastAPI:
@@ -53,6 +141,10 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             f"<b>{_escape(r['stage'])}</b> {_escape(r['message'])}{extra}</div>"
         )
 
+    def _pill(state: str) -> str:
+        cls = "bad" if state in ("failed", "blocked") else "ok" if state in ("completed", "verified", "running", "queued") else ""
+        return f"<span class='pill {cls}'>{_escape(state)}</span>"
+
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request, state: str = "") -> str:
         tasks = store.get_tasks()
@@ -60,35 +152,59 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             tasks = [t for t in tasks if t.state == state]
         stale_completed = {t.id for t in store.get_completed_unverified(older_than_seconds=60)}
         ready = {t.id for t in store.ready_queued()}
+        all_tasks = store.get_tasks()
+        counts = {
+            "queued": sum(1 for t in all_tasks if t.state == "queued"),
+            "verified": sum(1 for t in all_tasks if t.state == "verified"),
+            "running": sum(1 for t in all_tasks if t.state == "running"),
+            "blocked": sum(1 for t in all_tasks if t.state == "queued" and t.id not in ready),
+        }
 
         def _state_cell(t) -> str:
             if t.state == "queued" and t.id not in ready:
-                return "<b class=bad>queued<br/>(blocked)</b>"
-            return f"<b>{t.state}</b>"
+                return "<span class='pill bad'>queued<br/>(blocked)</span>"
+            return _pill(t.state)
 
         rows = "".join(
             f"<tr><td>{t.id}</td><td><a href='/task/{t.id}'>{_escape(t.title)}</a>"
-            f"{' <span class=bad>(awaiting verification)</span>' if t.id in stale_completed else ''}</td><td>{_escape(t.description)[:120]}</td>"
-            f"<td>{t.required_agent_type or '-'}</td><td>{t.priority}</td><td>{_state_cell(t)}</td>"
-            f"<td><form method='post' action='/set-priority'><input type='hidden' name='id' value='{t.id}'>"
-            f"<input name='priority' size='3' value='{t.priority}'> <button>Set</button></form></td>"
-            f"<td><form method='post' action='/edit-desc'><input type='hidden' name='id' value='{t.id}'>"
-            f"<input name='description' size='30' placeholder='edit desc'> <button>Edit</button></form></td>"
-            f"<td><form method='post' action='/end'><input type='hidden' name='id' value='{t.id}'><button>End</button></form></td></tr>"
+            f"{' <span class=&quot;pill bad&quot;>(awaiting verification)</span>' if t.id in stale_completed else ''}</td>"
+            f"<td>{_escape(t.description)[:120]}</td><td>{_escape(t.required_agent_type or '-')}</td>"
+            f"<td>{t.priority}</td><td>{_state_cell(t)}</td>"
+            f"<td><form class='sw-form' method='post' action='/set-priority'><input type='hidden' name='id' value='{t.id}'>"
+            f"<input name='priority' size='3' value='{t.priority}'> <button class='sw-btn'>Set</button></form></td>"
+            f"<td><form class='sw-form' method='post' action='/end'><input type='hidden' name='id' value='{t.id}'>"
+            f"<button class='sw-btn'>End</button></form></td></tr>"
             for t in tasks
-        )
-        states = sorted({t.state for t in store.get_tasks()})
+        ) or _empty_row(8)
+        states = sorted({t.state for t in all_tasks})
         opts = "".join(f"<option value='{s}'>{s}</option>" for s in states)
-        return _base_html() + (
-            f"<h2>Queue <small>({len(tasks)} shown)</small></h2>"
-            f"<form method='get' action='/'><label>State:</label><select name='state'><option value=''>all</option>{opts}</select>"
-            f"<button>Filter</button></form>"
-            f"<hr><h3>Add Task (-> proposed)</h3>"
-            f"<form method='post' action='/add-task'>Title <input name='title' required> Desc "
-            f"<input name='description' size='40' required> Agent type <input name='agent_type'> Priority "
-            f"<input name='priority' size='3' value='0'> <button>Propose</button></form>"
-            f"<table><tr><th>ID</th><th>Title</th><th>Desc</th><th>Agent</th><th>Priority</th><th>State</th>"
-            f"<th>Priority</th><th>Edit</th><th>End</th></tr>{rows}</table>"
+        sel = f"<select name='state'><option value=''>all</option>{opts}</select>"
+        stat_cells = "".join(
+            f"<div class='sw-stat'><span class='sw-stat-label'>{label}</span><span class='sw-stat-value {cls}'>{n}</span></div>"
+            for label, n, cls in [
+                ("In queue", counts["queued"], "ok"),
+                ("Verified", counts["verified"], "ok"),
+                ("Running", counts["running"], "ok"),
+                ("Blocked", counts["blocked"], "bad"),
+            ]
+        )
+        return _base_html("queue") + (
+            f"<div class='sw-layout'>"
+            f"<aside class='sw-sidebar'><h3 style='margin-top:0'>Queue summary</h3>{stat_cells}</aside>"
+            f"<div class='sw-content'>"
+            f"<div class='sw-card'><h1>Queue <small>({len(tasks)} shown)</small></h1>"
+            f"<form method='get' action='/'>State: {sel} <button class='sw-btn'>Filter</button></form></div>"
+            f"<div class='sw-card'><h3>Add task</h3>"
+            f"<form class='sw-fields' method='post' action='/add-task'>"
+            f"<input name='title' placeholder='Title' required> "
+            f"<input name='description' size='40' placeholder='Description' required> "
+            f"<input name='agent_type' placeholder='Agent type'> "
+            f"<input name='priority' size='3' value='0'> <button class='sw-btn sw-btn-primary'>Propose</button>"
+            f"</form></div>"
+            f"<div class='sw-table-wrap'><table><thead><tr><th>ID</th><th>Title</th><th>Desc</th>"
+            f"<th>Agent</th><th>Priority</th><th>State</th><th>Priority</th><th>End</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table></div>"
+            f"</div></div>"
         ) + _end_html()
 
     @app.get("/agents", response_class=HTMLResponse)
@@ -96,26 +212,34 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
         rows = "".join(
             f"<tr><td>{a.id}</td><td>{_escape(a.uid[:8]) or '-'}</td><td>{_escape(a.name)}</td>"
             f"<td>{_escape(a.current_type or a.agent_type)}</td><td><code>{_escape(a.workdir or '-')}</code></td>"
-            f"<td>{_escape(a.hostname) or '-'}</td><td>{a.status}</td><td>{a.pid or '-'}</td>"
+            f"<td>{_escape(a.hostname) or '-'}</td><td>{_pill(a.status)}</td><td>{a.pid or '-'}</td>"
             f"<td>{_escape((a.created_at or '')[:19]) or '-'}</td></tr>"
             for a in store.get_agents()
-        )
-        return _base_html() + (
-            f"<h2>Agents</h2><table>"
+        ) or _empty_row(9)
+        return _base_html("agents") + (
+            f"<div class='sw-card'><h1>Agents <small>({len(store.get_agents())})</small></h1></div>"
+            f"<div class='sw-table-wrap'><table><thead>"
             f"<tr><th>ID</th><th>UID</th><th>Name</th><th>Type</th><th>Workdir</th><th>Host</th><th>Status</th><th>PID</th><th>Created</th></tr>"
-            f"{rows}</table>"
+            f"</thead><tbody>{rows}</tbody></table></div>"
         ) + _end_html()
 
     @app.get("/run", response_class=HTMLResponse)
     def run(request: Request) -> str:
         rs = store.get_run()
         publish = "" if rs.status == "answered" else (
-            "<form method='post' action='/publish-report'><button>Publish report</button></form>"
+            "<form class='sw-form' method='post' action='/publish-report'><button class='sw-btn sw-btn-primary'>Publish report</button></form>"
         )
-        return _base_html() + (
-            f"<h2>Run</h2><p><b>Status:</b> {rs.status}</p><p><b>Question:</b> {rs.question}</p>"
-            f"<p><b>Started:</b> {rs.started_at or '-'}</p>"
-            f"<p><b>Report:</b> {publish} {'<a href=/report>view</a>' if rs.final_report else 'none yet'}</p>"
+        status = _pill(rs.status)
+        report_ctl = (
+            f" <a href='/report' class='sw-btn'>View report</a>"
+            if rs.final_report
+            else " <span class='dim'>no report yet</span>"
+        )
+        return _base_html("run") + (
+            f"<div class='sw-card'><h1>Run {status}</h1>"
+            f"<p><b>Question:</b> {_escape(rs.question or '-')}</p>"
+            f"<p><b>Started:</b> {_escape(rs.started_at or '-')}</p>"
+            f"<p>{publish}{report_ctl}</p></div>"
         ) + _end_html()
 
     @app.post("/publish-report")
@@ -138,16 +262,43 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
         tin = int(c.get("tokens_in", 0))
         tout = int(c.get("tokens_out", 0))
         cost = float(c.get("cost", 0.0)) or 0.0
-        return _base_html() + (
-            f"<h2>Usage</h2><table><tr><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr>"
-            f"<tr><td>{tin}</td><td>{tout}</td><td>{cost:.4f}</td></tr></table>"
+        # Reconstruct the per-model breakdown from the persisted counters
+        # (keys: tokens_in.<model>, tokens_out.<model>, cost.<model>).
+        per = {}
+        for key, val in c.items():
+            if key.startswith("tokens_in."):
+                per.setdefault(key.split(".", 1)[1], {})["tokens_in"] = int(val)
+            elif key.startswith("tokens_out."):
+                per.setdefault(key.split(".", 1)[1], {})["tokens_out"] = int(val)
+            elif key.startswith("cost."):
+                per.setdefault(key.split(".", 1)[1], {})["cost"] = float(val) or 0.0
+        model_rows = "".join(
+            f"<tr><td>{_escape(m)}</td><td>{d.get('tokens_in', 0)}</td><td>{d.get('tokens_out', 0)}</td>"
+            f"<td>{d.get('cost', 0):.4f}</td></tr>"
+            for m, d in sorted(per.items(), key=lambda kv: -kv[1].get("cost", 0))
+        ) or _empty_row(4)
+        breakdown = (
+            f"<div class='sw-card'><h3>By model</h3>"
+            f"<div class='sw-table-wrap'><table><thead><tr><th>Model</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr></thead>"
+            f"<tbody>{model_rows}</tbody></table></div></div>"
+            if per
+            else ""
+        )
+        return _base_html("usage") + (
+            f"<div class='sw-card'><h1>Usage</h1></div>"
+            f"<div class='sw-table-wrap'><table><thead><tr><th>Total tokens in</th><th>Total tokens out</th><th>Total cost</th></tr></thead>"
+            f"<tbody><tr><td>{tin}</td><td>{tout}</td><td>{cost:.4f}</td></tr></tbody></table></div>"
+            f"{breakdown}"
         ) + _end_html()
 
     @app.get("/report", response_class=HTMLResponse)
     def report(request: Request) -> str:
         rs = store.get_run()
-        body = rs.final_report or "<p><i>No final report yet.</i></p>"
-        return _base_html() + f"<h2>Final Report</h2>{body}" + _end_html()
+        body = rs.final_report or "<p class='sw-empty'>No final report yet.</p>"
+        return _base_html("report") + (
+            f"<div class='sw-card'><h1>Final Report</h1>"
+            f"<pre class='result'>{_escape(rs.final_report or '')}</pre>{'' if rs.final_report else body}</div>"
+        ) + _end_html()
 
     @app.post("/set-priority")
     def set_priority(id: int = Form(...), priority: int = Form(0)) -> RedirectResponse:
@@ -180,56 +331,70 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
     def task_detail(request: Request, task_id: int) -> str:
         t = store.get_task(task_id)
         if not t:
-            return _base_html() + f"<h2>Task #{task_id}</h2><p>Not found.</p>" + _end_html()
+            return _base_html("queue") + f"<div class='sw-card'><h1>Task #{task_id}</h1><p>Not found.</p></div>" + _end_html()
         activity = store.get_activity(task_id)
         verdicts = store.get_verdicts(task_id)
         artefacts = store.get_artefacts(task_id)
 
-        activity_html = "".join(_activity_line(a) for a in activity) or "<div class='dim'>no activity yet</div>"
+        activity_html = "".join(_activity_line(a) for a in activity) or "<div class='sw-empty'>no activity yet</div>"
 
         artefact_rows = "".join(
             f"<tr><td><a href='/task/{task_id}/artefacts/{_escape(a['name'])}'>{_escape(a['name'])}</a></td>"
             f"<td>{a['size']} B</td><td>{_escape(a['kind'] or 'text')}</td>"
             f"<td><a href='/task/{task_id}/artefacts/{_escape(a['name'])}/download'>(download)</a></td></tr>"
             for a in artefacts
-        ) or "<tr><td colspan='4' class='dim'>no artefacts yet</td></tr>"
+        ) or _empty_row(4)
 
         awaiting = t.id in {x.id for x in store.get_completed_unverified(older_than_seconds=60)}
-        state_marker = '<span class="bad"> (awaiting verification)</span>' if awaiting else ''
+        state_marker = ' <span class="pill bad">awaiting verification</span>' if awaiting else ''
         review_rows = "".join(
             f"<div class='line'><code>{_escape(v['ts'])[11:19]}</code> "
-            f"<b>{_escape(v['decision'])}</b> {_escape(v['note'] or '')}</div>"
+            f"{_pill(v['decision'])} {_escape(v['note'] or '')}</div>"
             for v in verdicts
         )
-        review_html = review_rows or "<div class='dim'>no reviews yet</div>"
-        body = _base_html() + f"""
-        <h2>Task #{t.id}: {_escape(t.title)}</h2>
-        <p><b>State:</b> {t.state}{state_marker} &nbsp; <b>Agent:</b> {t.required_agent_type or '-'} &nbsp; <b>Priority:</b> {t.priority}</p>
-        <p><b>Description:</b> {_escape(t.description)}</p>
-
-        <h3>Review history</h3>
-        {review_html}
-
-        <h3>Result</h3>
-        <pre class='result'>{_escape(t.result or '(none yet)')}</pre>
-
-        <div>
-          <button id='btnAct' onclick="switchTab('activity')">Activity</button>
-          <button id='btnTr'  onclick="switchTab('transcript')">Raw transcript</button>
-          <label><input type='checkbox' id='scroll' checked> auto-scroll</label>
-          <span class='dim' id='liveState'></span>
-        </div>
-        <div id='view-activity' style='display:block' class='view'>
-          <h3>Live activity (task #{task_id})</h3>
-          <div id='activity'>{activity_html}</div>
-        </div>
-        <div id='view-transcript' style='display:none' class='view'>
-          <h3>Raw LLM transcript (task #{task_id})</h3>
-          <pre id='transcript' class='result'>{_escape(store.full_transcript(task_id)) or ''}</pre>
+        review_html = review_rows or "<div class='sw-empty'>no reviews yet</div>"
+        body = _base_html("queue") + f"""
+        <div class='sw-card'>
+          <h1>Task #{t.id}: {_escape(t.title)}</h1>
+          <p><b>State:</b> {_pill(t.state)}{state_marker} &nbsp; <b>Agent:</b> {_escape(t.required_agent_type or '-')} &nbsp; <b>Priority:</b> {t.priority}</p>
         </div>
 
-        <h3>Artefacts</h3>
-        <table><tr><th>Name</th><th>Size</th><th>Kind</th><th>Get</th></tr>{artefact_rows}</table>
+        <div class='sw-card'>
+          <h3>Description</h3>
+          <p>{_escape(t.description)}</p>
+        </div>
+
+        <div class='sw-card'>
+          <h3>Result</h3>
+          <pre class='result'>{_escape(t.result or '(none yet)')}</pre>
+        </div>
+
+        <div class='sw-card'>
+          <div class='sw-fields' style='margin-bottom:.75rem'>
+            <button id='btnAct' class='sw-btn sw-btn-primary' onclick="switchTab('activity')">Activity</button>
+            <button id='btnTr'  class='sw-btn' onclick="switchTab('transcript')">Raw transcript</button>
+            <label><input type='checkbox' id='scroll' checked> auto-scroll</label>
+            <span class='dim' id='liveState'></span>
+          </div>
+          <div id='view-activity' style='display:block' class='view'>
+            <h3>Live activity (task #{task_id})</h3>
+            <div id='activity'>{activity_html}</div>
+          </div>
+          <div id='view-transcript' style='display:none' class='view'>
+            <h3>Raw LLM transcript (task #{task_id})</h3>
+            <pre id='transcript' class='result'>{_escape(store.full_transcript(task_id)) or ''}</pre>
+          </div>
+        </div>
+
+        <div class='sw-card'>
+          <h3>Review history</h3>
+          {review_html}
+        </div>
+
+        <div class='sw-card'>
+          <h3>Artefacts</h3>
+          <div class='sw-table-wrap'><table><thead><tr><th>Name</th><th>Size</th><th>Kind</th><th>Get</th></tr></thead><tbody>{artefact_rows}</tbody></table></div>
+        </div>
         <p><a href='/'>&larr; back to queue</a></p>
         <script>
         var taskId = {task_id};
@@ -247,8 +412,10 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
           if (document.getElementById('scroll').checked) el.scrollTop = 1e9;
         }};
         function switchTab(which) {{
-          document.getElementById('view-activity').style.display   = which==='activity'?'block':'none';
-          document.getElementById('view-transcript').style.display = which==='transcript'?'block':'none';
+          var viewAct = document.getElementById('view-activity').style.display   = which==='activity'?'block':'none';
+          var viewTr  = document.getElementById('view-transcript').style.display = which==='transcript'?'block':'none';
+          document.getElementById('btnAct').className = which==='activity' ? 'sw-btn sw-btn-primary' : 'sw-btn';
+          document.getElementById('btnTr').className  = which==='transcript' ? 'sw-btn sw-btn-primary' : 'sw-btn';
           document.getElementById('liveState').textContent = '(watching '+which+')';
         }}
         </script>

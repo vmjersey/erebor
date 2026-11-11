@@ -7,7 +7,7 @@ import threading
 
 from .config import SwarmConfig
 from .dashboard.app import build_app
-from .llm import Budget
+from .llm import Budget, ModelUsage
 from .logging import AuditLog, console, get_logger, setup_logging
 from .mcp_server import SwarmServer
 from .store.db import TaskStore
@@ -29,11 +29,25 @@ class Daemon:
         self.budget.tokens_in = int(saved.get("tokens_in", 0))
         self.budget.tokens_out = int(saved.get("tokens_out", 0))
         self.budget.cost = float(saved.get("cost", 0.0)) or 0.0
+        # Restore the persisted per-model breakdown (keys: tokens_in.<model> etc.)
+        for key, val in saved.items():
+            if key.startswith(("tokens_in.", "tokens_out.", "cost.")):
+                model = key.split(".", 1)[1]
+                mu = self.budget.by_model.setdefault(model, ModelUsage())
+                if key.startswith("tokens_in."):
+                    mu.tokens_in = int(val)
+                elif key.startswith("tokens_out."):
+                    mu.tokens_out = int(val)
+                else:
+                    mu.cost = float(val) or 0.0
 
-        def _persist(inp: int, out: int, cost: float) -> None:
+        def _persist(inp: int, out: int, cost: float, model: str) -> None:
             self.store.bump_counter("tokens_in", inp)
             self.store.bump_counter("tokens_out", out)
             self.store.bump_counter("cost", cost)
+            self.store.bump_counter(f"tokens_in.{model}", inp)
+            self.store.bump_counter(f"tokens_out.{model}", out)
+            self.store.bump_counter(f"cost.{model}", cost)
 
         self.budget.on_record = _persist
         self.server = SwarmServer(

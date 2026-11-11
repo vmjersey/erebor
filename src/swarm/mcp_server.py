@@ -332,8 +332,23 @@ class SwarmServer:
                 }
             )
 
-        @s.resource("swarm://usage", name="usage", description="Token and cost counters.")
+        @s.resource("swarm://usage", name="usage", description="Token and cost counters (total plus per-model breakdown).")
         def usage() -> str:
+            by_model = [
+                {
+                    "model": m,
+                    "tokens_in": mu.tokens_in,
+                    "tokens_out": mu.tokens_out,
+                    "cost": mu.cost,
+                }
+                for m, mu in self.budget.by_model.items()
+            ]
+            by_model.sort(key=lambda x: -x["cost"])
             return json.dumps(
-                {"tokens_in": self.budget.tokens_in, "tokens_out": self.budget.tokens_out, "cost": self.budget.cost}
+                {
+                    "tokens_in": self.budget.tokens_in,
+                    "tokens_out": self.budget.tokens_out,
+                    "cost": self.budget.cost,
+                    "by_model": by_model,
+                }
             )
