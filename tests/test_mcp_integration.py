@@ -291,6 +291,29 @@ def test_report_usage_persists_across_restart(swarm_env):
     assert abs(b2.cost - 0.004) < 1e-9
 
 
+def test_report_usage_with_task_id_tracks_per_task(swarm_env):
+    store = swarm_env["store"]
+    url = f"http://127.0.0.1:{swarm_env['port']}/mcp"
+
+    async def _drive():
+        async with SwarmClient(url).connect() as c:
+            await c.tool("report_usage", input_tokens=100, output_tokens=50, cost=0.001, model="m1", task_id=7)
+            await c.tool("report_usage", input_tokens=20, output_tokens=10, cost=0.002, model="m1", task_id=7)
+            await c.tool("report_usage", input_tokens=300, output_tokens=0, cost=0.05, model="m2", task_id=9)
+
+    asyncio.run(_drive())
+    by_task = {u["task_id"]: u for u in store.get_usage_by_task()}
+    assert set(by_task) == {7, 9}
+    assert by_task[7]["tokens_in"] == 120  # accumulated across two reports
+    assert by_task[7]["tokens_out"] == 60
+    assert abs(by_task[7]["cost"] - 0.003) < 1e-9
+    task_usage = {u["model"]: u for u in store.get_task_usage(7)}
+    assert task_usage["m1"]["tokens_in"] == 120
+    assert abs(task_usage["m1"]["cost"] - 0.003) < 1e-9
+    # reports without task_id are still attributed globally, not per-task
+    assert len(store.get_usage_by_task()) == 2
+
+
 def test_orchestrator_pushes_usage_per_record():
     from swarm.config import SwarmConfig
     from swarm.orchestrator import Orchestrator

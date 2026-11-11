@@ -8,6 +8,7 @@ SWARM_TOML = """
 vector_db = { path = "vs" }
 sqlite_path = "db.sqlite"
 orchestrator_agent_max = 5
+max_requeues = 2
 
 [llm]
 api_key = "sk-test"
@@ -51,6 +52,7 @@ def test_load_swarm_config(tmp_path):
     assert cfg.budget.max_tokens == 100000
     assert cfg.budget.max_money == 0.5
     assert cfg.orchestrator_agent_max == 5
+    assert cfg.max_requeues == 2
     assert cfg.pricing["gpt-test"] == (2.0, 8.0)
     assert cfg.mcp.port == 9001
     assert cfg.dashboard.port == 9002

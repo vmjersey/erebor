@@ -18,6 +18,10 @@ orchestrator_agent_max = 3
 # Max follow-up tasks the orchestrator will spawn for one original task before giving up.
 max_followup_depth = 5
 
+# Max times a task may be requeued (retried) before the orchestrator gives up on it
+# and marks it incomplete. 0 = unlimited.
+max_requeues = 3
+
 # Decomposition: grow the research question into a dependency tree toward this ceiling,
 # adding up to ~per_call sub-tasks each expand step (until the depth cap).
 max_decomposition_tasks = 1000

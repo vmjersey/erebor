@@ -106,7 +106,18 @@ class Daemon:
         log.info("dashboard on %s:%s", self.cfg.dashboard.host, self.cfg.dashboard.port)
         uvicorn.run(app, host=self.cfg.dashboard.host, port=self.cfg.dashboard.port, log_level="warning")
 
+    def _sweep_over_requeued(self) -> int:
+        """Give up on queued tasks whose requeue tally exceeds max_requeues, at startup."""
+        n = self.store.give_up_requeued_over_cap(int(self.cfg.max_requeues or 0))
+        if n:
+            console(f"swarm-daemon: gave up on {n} task(s) over the requeue cap ({self.cfg.max_requeues})")
+            log.warning("startup sweep: %s queued task(s) over requeue cap marked incomplete", n)
+        return n
+
     def run(self) -> None:
+        # Give up on over-requeued queued tasks before anything can claim them.
+        self._sweep_over_requeued()
+
         # MCP server runs in its own thread's event loop.
         mcp_thread = threading.Thread(target=self._run_mcp, daemon=True)
         mcp_thread.start()

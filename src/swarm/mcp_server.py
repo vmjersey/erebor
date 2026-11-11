@@ -11,7 +11,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from .config import AgentType
-from .llm import Budget
+from .llm import DEFAULT_PRICING, Budget
 from .store.db import Agent, Task, TaskStore
 from .store.vectors import VectorStore
 
@@ -31,6 +31,7 @@ def _task_dict(t: Task, store: TaskStore | None = None) -> dict[str, Any]:
         "followup_of": t.followup_of,
         "followup_depth": t.followup_depth,
         "final_retry": t.final_retry,
+        "requeue_count": t.requeue_count,
         "resume_context": t.resume_context,
         "children_generated": t.children_generated,
     }
@@ -167,8 +168,13 @@ class SwarmServer:
             return json.dumps({"ok": True, "artefact": a})
 
         @s.tool(name="report_usage", description="Report token/cost usage to the global budget from outside the daemon.")
-        def report_usage(input_tokens: int, output_tokens: int, cost: float | None = None, model: str = "") -> str:
+        def report_usage(input_tokens: int, output_tokens: int, cost: float | None = None, model: str = "", task_id: int | None = None) -> str:
+            if cost is None:
+                ip, op = self.budget.pricing.get(model) or DEFAULT_PRICING.get(model) or DEFAULT_PRICING.get("*", (0.0, 0.0))
+                cost = (int(input_tokens) * ip + int(output_tokens) * op) / 1_000_000.0
             self.budget.record(input_tokens, output_tokens, cost, model)
+            if task_id is not None:
+                self.store.record_task_usage(int(task_id), model, input_tokens, output_tokens, cost)
             return json.dumps({"total_tokens": self.budget.total_tokens, "cost": self.budget.cost})
 
         @s.tool(name="search_context", description="Semantic search over previously completed task context.")
@@ -243,6 +249,7 @@ class SwarmServer:
             if cid and self.vectors is not None:
                 self.vectors.delete(cid)
             self.store.transition(task_id, "queued", actor="orchestrator", detail="requeued")
+            self.store.incr_requeue_count(task_id)
             return json.dumps({"ok": True})
 
         @s.tool(name="requeue_running_tasks", description="Orchestrator: on startup, push every currently-running task back to queued (crash/orphan recovery).")

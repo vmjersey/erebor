@@ -78,3 +78,32 @@ def test_usage_page_shows_total_and_by_model_breakdown(client):
     assert "0.0080" in r.text
     # sorts by cost desc: deepseek (0.008) first
     assert r.text.index("deepseek/deepseek-flash") < r.text.index("other/model")
+
+
+def test_usage_page_shows_per_task_rows(client):
+    tc, store = client
+    store.record_task_usage(1, "m1", 100, 50, 0.001)
+    store.record_task_usage(1, "m1", 20, 10, 0.002)
+    store.record_task_usage(2, "m2", 300, 0, 0.05)
+
+    r = tc.get("/usage")
+    assert r.status_code == 200
+    assert "By task" in r.text
+    assert "'/task/1'" in r.text
+    assert "'/task/2'" in r.text
+    # task 1 totals 120 across the two reported rows
+    assert "120" in r.text
+    # cost-desc order: task 2 (0.05) before task 1 (0.003)
+    assert r.text.index("'/task/2'") < r.text.index("'/task/1'")
+
+
+def test_queue_shows_requeue_count(client):
+    tc, store = client
+    t = store.add_task("R", "desc", None, 0, "queued", "agent")
+    store.incr_requeue_count(t.id)
+    store.incr_requeue_count(t.id)
+
+    r = tc.get("/")
+    assert r.status_code == 200
+    assert "Requeues" in r.text
+    assert ">2</td>" in r.text

@@ -437,3 +437,91 @@ def test_verify_retries_on_transient_error(server_env):
     assert first == "completed"
     assert second == "verified"
     assert calls == 2
+
+
+def test_requeue_cap_marks_task_incomplete(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    orig = _make_completed(store, title="Requeue cap task")
+
+    cfg = SwarmConfig()
+    cfg.max_requeues = 2
+
+    def _recomplete(tid):
+        store.claim_next("tester", ttl_seconds=30)
+        store.set_result(tid, "A real, sufficiently detailed result body, again.")
+        store.transition(tid, "completed", "agent")
+
+    async def _driver():
+        orch = Orchestrator(cfg, poll_interval=0.05)
+        orch.url = url
+        orch._verify = lambda task: ("requeue", "still incorrect")
+
+        async with SwarmClient(url).connect() as c:
+            # 1st completion: count 0 < 2 -> requeued (count 1)
+            await orch._tick(c)
+            assert store.get_task(orig.id).requeue_count == 1
+            # 2nd completion: count 1 < 2 -> requeued (count 2)
+            _recomplete(orig.id)
+            await orch._tick(c)
+            assert store.get_task(orig.id).requeue_count == 2
+            # 3rd completion: count 2 >= 2 -> give up (incomplete), no further requeue
+            _recomplete(orig.id)
+            await orch._tick(c)
+            assert store.get_task(orig.id).requeue_count == 2
+
+    asyncio.run(_driver())
+    final = store.get_task(orig.id)
+    assert final.state == "incomplete"
+    # agents refuse to work on incomplete items: it's terminal and never claimable
+    assert orig.id not in {t.id for t in store.ready_queued()}
+    verdicts = store.get_verdicts(orig.id)
+    assert any(v["decision"] == "incomplete" and "gave up" in v["note"] for v in verdicts)
+
+
+def test_failed_task_requeued_below_cap(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t = store.add_task("Flaky", "desc", None, 0, "failed", "agent")
+
+    cfg = SwarmConfig()
+    cfg.max_requeues = 2
+
+    async def _driver():
+        orch = Orchestrator(cfg, poll_interval=0.05)
+        orch.url = url
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+
+    asyncio.run(_driver())
+    final = store.get_task(t.id)
+    assert final.state == "queued"  # requeued (count 1, under the cap)
+    assert final.requeue_count == 1
+    assert t.id in {x.id for x in store.ready_queued()}
+
+
+def test_failed_task_requeue_capped(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t = store.add_task("Flaky", "desc", None, 0, "failed", "agent")
+    store.incr_requeue_count(t.id)
+    store.incr_requeue_count(t.id)  # already at the cap
+
+    cfg = SwarmConfig()
+    cfg.max_requeues = 2
+
+    async def _driver():
+        orch = Orchestrator(cfg, poll_interval=0.05)
+        orch.url = url
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+
+    asyncio.run(_driver())
+    final = store.get_task(t.id)
+    assert final.state == "incomplete"  # at the cap, failed task is given up, not requeued
+    assert t.id not in {x.id for x in store.ready_queued()}
+    verdicts = store.get_verdicts(t.id)
+    assert any(v["decision"] == "incomplete" and "gave up" in v["note"] for v in verdicts)

@@ -14,10 +14,10 @@ from ..logging import AuditLog
 
 VALID_TRANSITIONS = {
     "proposed": {"queued", "removed"},
-    "queued": {"running", "removed"},
+    "queued": {"running", "removed", "incomplete"},
     "running": {"completed", "failed", "removed"},
     "completed": {"verified", "queued", "incomplete", "removed"},
-    "failed": {"queued", "removed"},
+    "failed": {"queued", "incomplete", "removed"},
     "incomplete": {"removed"},
     "verified": {"removed"},
     "removed": set(),
@@ -62,6 +62,7 @@ def _task_as_dict(t: Task) -> dict:
         "followup_of": t.followup_of,
         "followup_depth": t.followup_depth,
         "final_retry": t.final_retry,
+        "requeue_count": t.requeue_count,
         "resume_context": t.resume_context,
         "children_generated": t.children_generated,
     }
@@ -84,6 +85,7 @@ class Task:
     followup_of: int | None = None
     followup_depth: int = 0
     final_retry: int = 0
+    requeue_count: int = 0
     resume_context: str = ""
     children_generated: int = 0
 
@@ -146,6 +148,7 @@ class TaskStore:
                     followup_of INTEGER,
                     followup_depth INTEGER DEFAULT 0,
                     final_retry INTEGER DEFAULT 0,
+                    requeue_count INTEGER DEFAULT 0,
                     resume_context TEXT,
                     children_generated INTEGER DEFAULT 0
                 );
@@ -168,6 +171,14 @@ class TaskStore:
                 CREATE TABLE IF NOT EXISTS counters (
                     key TEXT PRIMARY KEY,
                     value REAL
+                );
+                CREATE TABLE IF NOT EXISTS task_usage (
+                    task_id INTEGER NOT NULL,
+                    model TEXT NOT NULL DEFAULT '',
+                    tokens_in INTEGER DEFAULT 0,
+                    tokens_out INTEGER DEFAULT 0,
+                    cost REAL DEFAULT 0,
+                    PRIMARY KEY (task_id, model)
                 );
                 CREATE TABLE IF NOT EXISTS embeddings (
                     task_id INTEGER PRIMARY KEY,
@@ -230,10 +241,19 @@ class TaskStore:
                 self._conn.execute("ALTER TABLE tasks ADD COLUMN followup_depth INTEGER DEFAULT 0")
             if "final_retry" not in tcols:
                 self._conn.execute("ALTER TABLE tasks ADD COLUMN final_retry INTEGER DEFAULT 0")
+            if "requeue_count" not in tcols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN requeue_count INTEGER DEFAULT 0")
             if "resume_context" not in tcols:
                 self._conn.execute("ALTER TABLE tasks ADD COLUMN resume_context TEXT")
             if "children_generated" not in tcols:
                 self._conn.execute("ALTER TABLE tasks ADD COLUMN children_generated INTEGER DEFAULT 0")
+            # Backfill requeue count for tasks created before the column existed, from the
+            # accumulated "requeued" review verdicts (so legacy tasks honor the new cap).
+            self._conn.execute(
+                "UPDATE tasks SET requeue_count = "
+                "(SELECT COUNT(*) FROM task_verdicts v WHERE v.task_id = tasks.id AND v.decision='requeued') "
+                "WHERE requeue_count == 0"
+            )
             # Backfill follow-up depth for tasks created before this column existed, using the
             # number of "[incomplete] " title prefixes (so legacy chains count toward the cap).
             self._conn.execute(
@@ -312,6 +332,52 @@ class TaskStore:
         with self._lock:
             return {r["key"]: float(r["value"]) for r in self._conn.execute("SELECT key,value FROM counters")}
 
+    def record_task_usage(self, task_id: int, model: str, tokens_in: int, tokens_out: int, cost: float) -> None:
+        """Accumulate per-task token/cost usage, keyed by (task, model)."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO task_usage(task_id, model, tokens_in, tokens_out, cost) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(task_id, model) DO UPDATE SET "
+                "tokens_in=tokens_in+excluded.tokens_in, "
+                "tokens_out=tokens_out+excluded.tokens_out, "
+                "cost=cost+excluded.cost",
+                (task_id, model, int(tokens_in), int(tokens_out), float(cost)),
+            )
+            self._conn.commit()
+
+    def get_task_usage(self, task_id: int) -> list[dict]:
+        """Per-model usage rows for a single task."""
+        with self._lock:
+            return [
+                {
+                    "model": r["model"],
+                    "tokens_in": r["tokens_in"],
+                    "tokens_out": r["tokens_out"],
+                    "cost": r["cost"],
+                }
+                for r in self._conn.execute(
+                    "SELECT model, tokens_in, tokens_out, cost FROM task_usage WHERE task_id=? ORDER BY cost DESC",
+                    (task_id,),
+                )
+            ]
+
+    def get_usage_by_task(self) -> list[dict]:
+        """Aggregated per-task usage (totals across models), worst-cost first."""
+        with self._lock:
+            return [
+                {
+                    "task_id": r["task_id"],
+                    "model": r["model"],
+                    "tokens_in": r["tokens_in"],
+                    "tokens_out": r["tokens_out"],
+                    "cost": r["cost"],
+                }
+                for r in self._conn.execute(
+                    "SELECT task_id, model, SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out, SUM(cost) AS cost "
+                    "FROM task_usage GROUP BY task_id ORDER BY cost DESC"
+                )
+            ]
+
     # ---- tasks ----
     def add_task(
         self,
@@ -380,6 +446,50 @@ class TaskStore:
             self._conn.commit()
         self.audit.record(actor, task_id, task.state, to_state, detail=detail)
         return self.get_task(task_id)
+
+    def incr_requeue_count(self, task_id: int) -> None:
+        """Increment a task's requeue tally (every retry the orchestrator grants)."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE tasks SET requeue_count=requeue_count+1, updated_at=? WHERE id=?",
+                (_now(), task_id),
+            )
+            self._conn.commit()
+
+    def give_up_requeued_over_cap(self, max_requeues: int) -> int:
+        """Mark tasks whose requeue tally exceeds the cap as incomplete (terminal).
+
+        Called at daemon startup so over-requeued tasks are never claimed/processed again,
+        whatever their current state (queued, running orphaned by a crash, completed awaiting
+        verification, failed, proposed). Strictly greater-than: a task at exactly
+        ``max_requeues`` is a legitimately pending final attempt and is left alone.
+        ``max_requeues <= 0`` means unlimited (no-op). Terminal tasks are never touched.
+        """
+        if not max_requeues or max_requeues <= 0:
+            return 0
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, requeue_count, state FROM tasks "
+                "WHERE state NOT IN ('verified','removed','incomplete') AND requeue_count > ?",
+                (int(max_requeues),),
+            ).fetchall()
+            hits = [(r["id"], r["requeue_count"], r["state"]) for r in rows]
+        if not hits:
+            return 0
+        with self._lock, self._conn:
+            for tid, n, _ in hits:
+                self._conn.execute(
+                    "UPDATE tasks SET state='incomplete', updated_at=? WHERE id=?",
+                    (_now(), tid),
+                )
+                self._conn.execute(
+                    "INSERT INTO task_verdicts(task_id, ts, decision, note) VALUES(?,?,?,?)",
+                    (tid, _now(), "incomplete", f"requeued {n} times (max {int(max_requeues)}); gave up at startup"),
+                )
+            self._conn.commit()
+        for tid, n, from_state in hits:
+            self.audit.record("daemon", tid, from_state, "incomplete", detail=f"over requeue cap ({int(max_requeues)}) at startup")
+        return len(hits)
 
     # ---- leases (crash recovery / handoff) ----
     @staticmethod
@@ -539,13 +649,13 @@ class TaskStore:
         with self._lock, self._conn:
             if new_description:
                 self._conn.execute(
-                    "UPDATE tasks SET result='', final_retry=1, resume_context=?, description=?, state='queued', "
+                    "UPDATE tasks SET result='', final_retry=1, requeue_count=requeue_count+1, resume_context=?, description=?, state='queued', "
                     "lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
                     (resume, new_description, _now(), task_id),
                 )
             else:
                 self._conn.execute(
-                    "UPDATE tasks SET result='', final_retry=1, resume_context=?, state='queued', "
+                    "UPDATE tasks SET result='', final_retry=1, requeue_count=requeue_count+1, resume_context=?, state='queued', "
                     "lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
                     (resume, _now(), task_id),
                 )
@@ -687,6 +797,14 @@ class TaskStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def count_requeues(self, task_id: int) -> int:
+        """Number of times a task was requeued, i.e. 'requeued' review verdicts."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM task_verdicts WHERE task_id=? AND decision='requeued'", (task_id,)
+            ).fetchone()
+            return int(row["n"])
+
     def task_detail(self, task_id: int) -> dict | None:
         task = self.get_task(task_id)
         if not task:
@@ -809,6 +927,7 @@ class TaskStore:
             followup_of=r["followup_of"],
             followup_depth=r["followup_depth"] or 0,
             final_retry=r["final_retry"] or 0,
+            requeue_count=r["requeue_count"] or 0,
             resume_context=r["resume_context"] or "",
             children_generated=r["children_generated"] or 0,
         )

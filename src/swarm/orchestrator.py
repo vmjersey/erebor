@@ -214,11 +214,20 @@ class Orchestrator:
                     await self._act(c, t["id"], "verify", "verified by orchestrator", note)
                     log.info("verified task %s (%s)", t["id"], note)
                 elif verdict == "requeue":
-                    await c.tool("requeue_task", task_id=t["id"], clear_result=True, new_description=self._clarified(t, note))
-                    self._seen_completed.discard(t["id"])  # it will be re-verified when completed again
-                    await c.tool("add_verdict", task_id=t["id"], decision="requeued", note=note)
-                    await self._act(c, t["id"], "verify", "requeued by orchestrator", note)
-                    log.warning("requeued task %s (%s)", t["id"], note)
+                    n = int(t.get("requeue_count", 0) or 0)
+                    max_requeues = int(self.cfg.max_requeues or 0)
+                    if max_requeues and n >= max_requeues:
+                        # Requeued too many times: give up (terminal), never re-claimed.
+                        await c.tool("mark_incomplete", task_id=t["id"])
+                        await c.tool("add_verdict", task_id=t["id"], decision="incomplete", note=f"requeued {n} times (max {max_requeues}); gave up: {note}")
+                        await self._act(c, t["id"], "verify", f"gave up after {n} requeues (max {max_requeues})", note)
+                        log.warning("gave up on task %s after %s requeues (max %s)", t["id"], n, max_requeues)
+                    else:
+                        await c.tool("requeue_task", task_id=t["id"], clear_result=True, new_description=self._clarified(t, note))
+                        self._seen_completed.discard(t["id"])  # it will be re-verified when completed again
+                        await c.tool("add_verdict", task_id=t["id"], decision="requeued", note=note)
+                        await self._act(c, t["id"], "verify", "requeued by orchestrator", note)
+                        log.warning("requeued task %s (%s)", t["id"], note)
                 else:  # newtask
                     depth = int(t.get("followup_depth", 0) or 0)
                     max_depth = int(self.cfg.max_followup_depth or 0)
@@ -255,11 +264,21 @@ class Orchestrator:
         # 3. Failure handling
         for t in tasks:
             if t["state"] == "failed":
-                await c.tool("requeue_task", task_id=t["id"], clear_result=True)
-                await c.tool("add_verdict", task_id=t["id"], decision="failed", note="task failed; requeued by orchestrator")
-                await self._act(c, t["id"], "verify", "requeued failed task by orchestrator")
-                console(f"failure handled: requeued #{t['id']}")
-                log.warning("requeued failed task %s", t["id"])
+                n = int(t.get("requeue_count", 0) or 0)
+                max_requeues = int(self.cfg.max_requeues or 0)
+                if max_requeues and n >= max_requeues:
+                    # Already requeued up to the cap: give up (terminal), never re-claimed.
+                    await c.tool("mark_incomplete", task_id=t["id"])
+                    await c.tool("add_verdict", task_id=t["id"], decision="incomplete", note=f"task failed after being requeued {n} times (max {max_requeues}); gave up")
+                    await self._act(c, t["id"], "verify", f"gave up on failed task #{t['id']} after {n} requeues (max {max_requeues})")
+                    console(f"failure handled: gave up on #{t['id']} after {n} requeues (max {max_requeues})")
+                    log.warning("gave up on failed task %s after %s requeues (max %s)", t["id"], n, max_requeues)
+                else:
+                    await c.tool("requeue_task", task_id=t["id"], clear_result=True)
+                    await c.tool("add_verdict", task_id=t["id"], decision="failed", note="task failed; requeued by orchestrator")
+                    await self._act(c, t["id"], "verify", "requeued failed task by orchestrator")
+                    console(f"failure handled: requeued #{t['id']}")
+                    log.warning("requeued failed task %s", t["id"])
 
         # 4. Completion / final report
         states = {t["state"] for t in tasks}

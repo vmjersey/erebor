@@ -52,3 +52,47 @@ def test_load_problem_empty_question(tmp_path):
     prob.write_text("[x]\n")
     assert d.load_problem(str(prob)) is False
     assert d.store.get_run().question == ""
+
+
+def test_startup_sweep_marks_over_requeued_incomplete(tmp_path):
+    d = _daemon(tmp_path)
+    over = d.store.add_task("Over", "desc", None, 0, "queued", "agent")
+    d.store.incr_requeue_count(over.id)
+    d.store.incr_requeue_count(over.id)
+    d.store.incr_requeue_count(over.id)  # count 3 > cap 2
+    orphaned = d.store.add_task("Orphaned", "desc", None, 0, "running", "agent")
+    d.store.incr_requeue_count(orphaned.id)
+    d.store.incr_requeue_count(orphaned.id)
+    d.store.incr_requeue_count(orphaned.id)  # running over-cap task is swept at startup too
+    at_cap = d.store.add_task("AtCap", "desc", None, 0, "queued", "agent")
+    d.store.incr_requeue_count(at_cap.id)
+    d.store.incr_requeue_count(at_cap.id)  # count 2 == cap 2 (final attempt, untouched)
+
+    d.cfg.max_requeues = 2
+    n = d._sweep_over_requeued()
+    assert n == 2
+    assert d.store.get_task(over.id).state == "incomplete"
+    assert d.store.get_task(orphaned.id).state == "incomplete"
+    assert d.store.get_task(at_cap.id).state == "queued"
+    # swept tasks are terminal and never claimable
+    assert over.id not in {t.id for t in d.store.ready_queued()}
+    assert orphaned.id not in {t.id for t in d.store.ready_queued()}
+    # unlimited config is a no-op
+    d.cfg.max_requeues = 0
+    assert d._sweep_over_requeued() == 0
+
+
+def test_run_sweeps_over_requeued_on_startup(tmp_path):
+    d = _daemon(tmp_path)
+    over = d.store.add_task("Over", "desc", None, 0, "queued", "agent")
+    d.store.incr_requeue_count(over.id)
+    d.store.incr_requeue_count(over.id)
+    d.store.incr_requeue_count(over.id)  # count 3 > cap 2
+    d.cfg.max_requeues = 2
+
+    # Patch the blocking server/dashboard loops out so run() exits after the sweep.
+    d._run_mcp = lambda: None
+    d._run_dashboard = lambda: None
+    d.run()
+
+    assert d.store.get_task(over.id).state == "incomplete"

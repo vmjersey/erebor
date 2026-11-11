@@ -296,9 +296,83 @@ def test_final_retry_requeues_and_flags(tmp_path):
     retried = store.final_retry_task(t.id, new_description="clarified rework")
     assert retried.state == "queued"
     assert retried.final_retry == 1
+    assert retried.requeue_count == 1  # the final retry counts as a requeue
     assert "partial result to resume" in retried.resume_context
     # result is cleared for the retry
     assert store.get_task(t.id).result == ""
+
+
+def test_incr_requeue_count(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "queued", "agent")
+    assert t.requeue_count == 0
+    store.incr_requeue_count(t.id)
+    store.incr_requeue_count(t.id)
+    assert store.get_task(t.id).requeue_count == 2
+
+
+def test_requeue_count_backfilled_from_verdicts(tmp_path):
+    # Emulate a pre-migration DB: a task with "requeued" verdicts but no column yet.
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "queued", "agent")
+    store.add_verdict(t.id, "requeued", "one")
+    store.add_verdict(t.id, "requeued", "two")
+    store._conn.execute("ALTER TABLE tasks DROP COLUMN requeue_count")
+    store._conn.commit()
+    del store
+    store2 = TaskStore(tmp_path / "t.db")  # reopen triggers migration backfill
+    assert store2.get_task(t.id).requeue_count == 2
+
+
+def test_failed_to_incomplete_transition(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "failed", "agent")
+    store.transition(t.id, "incomplete", "orchestrator")
+    assert store.get_task(t.id).state == "incomplete"
+
+
+def test_give_up_requeued_over_cap(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    over = store.add_task("Over", "desc", None, 0, "queued", "agent")
+    store.incr_requeue_count(over.id)
+    store.incr_requeue_count(over.id)
+    store.incr_requeue_count(over.id)  # count 3 > cap 2
+    running = store.add_task("Running", "desc", None, 0, "running", "agent")
+    store.incr_requeue_count(running.id)
+    store.incr_requeue_count(running.id)
+    store.incr_requeue_count(running.id)  # orphaned running over-cap task is swept too
+    at_cap = store.add_task("AtCap", "desc", None, 0, "queued", "agent")
+    store.incr_requeue_count(at_cap.id)
+    store.incr_requeue_count(at_cap.id)  # count 2 == cap 2 (final attempt, untouched)
+    under = store.add_task("Under", "desc", None, 0, "queued", "agent")
+    store.incr_requeue_count(under.id)  # count 1 < cap 2
+    verified = store.add_task("Verified", "desc", None, 0, "verified", "agent")
+    store.incr_requeue_count(verified.id)
+    store.incr_requeue_count(verified.id)
+    store.incr_requeue_count(verified.id)  # terminal: never swept
+
+    n = store.give_up_requeued_over_cap(2)
+    assert n == 2
+    assert store.get_task(over.id).state == "incomplete"
+    assert store.get_task(running.id).state == "incomplete"
+    assert store.get_task(at_cap.id).state == "queued"
+    assert store.get_task(under.id).state == "queued"
+    assert store.get_task(verified.id).state == "verified"
+    # a verdict explaining the give-up is recorded on each swept task
+    for tid in (over.id, running.id):
+        verdicts = store.get_verdicts(tid)
+        assert any(v["decision"] == "incomplete" and "gave up" in v["note"] for v in verdicts)
+
+
+def test_give_up_requeued_over_cap_unlimited_noop(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    t = store.add_task("T", "desc", None, 0, "queued", "agent")
+    store.incr_requeue_count(t.id)
+    store.incr_requeue_count(t.id)
+    store.incr_requeue_count(t.id)
+    assert store.give_up_requeued_over_cap(0) == 0  # 0 = unlimited
+    assert store.give_up_requeued_over_cap(-1) == 0
+    assert store.get_task(t.id).state == "queued"
 
 
 def test_migrate_backfills_followup_depth_from_title(tmp_path):

@@ -56,7 +56,7 @@ def _base_html(current: str = "queue") -> str:
       .sw-nav{{padding:.35rem .85rem; border-radius:999px; color:var(--muted); font-size:.9rem}}
       .sw-nav:hover{{text-decoration:none; color:var(--ink); background:#eef1f4}}
       .sw-nav[data-active="on"]{{background:var(--accent); color:#fff}}
-      .sw-main{{max-width:1400px; margin:0 auto; padding:1.5rem}}
+      .sw-main{{max-width:none; width:100%; margin:0 auto; padding:1.5rem}}
       .sw-card{{
         background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
         padding:1.25rem 1.5rem; margin-bottom:1.25rem;
@@ -194,12 +194,13 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             f"<td>{_escape(t.description)}</td><td>{_escape(t.required_agent_type or '-')}</td>"
             f"<td>{t.priority}</td><td>{_state_cell(t)}</td>"
             f"<td>{_blocked_by(t)}</td>"
+            f"<td>{t.requeue_count}</td>"
             f"<td><form class='sw-form' method='post' action='/set-priority'><input type='hidden' name='id' value='{t.id}'>"
             f"<input name='priority' size='3' value='{t.priority}'> <button class='sw-btn'>Set</button></form></td>"
             f"<td><form class='sw-form' method='post' action='/end'><input type='hidden' name='id' value='{t.id}'>"
             f"<button class='sw-btn'>End</button></form></td></tr>"
             for t in tasks
-        ) or _empty_row(9)
+        ) or _empty_row(10)
         states = sorted({t.state for t in all_tasks})
         opts = "".join(
             f"<option value='{s}'{' selected' if s == state else ''}>{s}</option>" for s in states
@@ -250,7 +251,7 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             f"<input name='priority' size='3' value='0'> <button class='sw-btn sw-btn-primary'>Propose</button>"
             f"</form></div>"
             f"<div class='sw-table-wrap'><table><thead><tr><th>ID</th><th>Title</th><th>Desc</th>"
-            f"<th>Agent</th><th>Priority</th><th>State</th><th>Blocked by</th><th>Set priority</th><th>End</th></tr></thead>"
+            f"<th>Agent</th><th>Priority</th><th>State</th><th>Blocked by</th><th>Requeues</th><th>Set priority</th><th>End</th></tr></thead>"
             f"<tbody>{rows}</tbody></table></div>"
             f"</div></div>"
         ) + _end_html()
@@ -332,11 +333,29 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             if per
             else ""
         )
+        task_by_id = {t.id: t for t in store.get_tasks()}
+        def _task_title(tid: int) -> str:
+            t = task_by_id.get(tid)
+            return getattr(t, "title", "") or ""
+        by_task_rows = store.get_usage_by_task()
+        task_rows = "".join(
+            f"<tr><td><a href='/task/{u['task_id']}'>#{u['task_id']} {_escape(_task_title(u['task_id']))}</a></td>"
+            f"<td>{u['tokens_in']}</td><td>{u['tokens_out']}</td><td>{u['cost']:.4f}</td></tr>"
+            for u in by_task_rows
+        ) or _empty_row(4)
+        by_task = (
+            f"<div class='sw-card'><h3>By task</h3>"
+            f"<div class='sw-table-wrap'><table><thead><tr><th>Task</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr></thead>"
+            f"<tbody>{task_rows}</tbody></table></div></div>"
+            if by_task_rows
+            else ""
+        )
         return _base_html("usage") + (
             f"<div class='sw-card'><h1>Usage</h1></div>"
             f"<div class='sw-table-wrap'><table><thead><tr><th>Total tokens in</th><th>Total tokens out</th><th>Total cost</th></tr></thead>"
             f"<tbody><tr><td>{tin}</td><td>{tout}</td><td>{cost:.4f}</td></tr></tbody></table></div>"
             f"{breakdown}"
+            f"{by_task}"
         ) + _end_html()
 
     @app.get("/report", response_class=HTMLResponse)
@@ -401,6 +420,19 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             for v in verdicts
         )
         review_html = review_rows or "<div class='sw-empty'>no reviews yet</div>"
+        tusage = store.get_task_usage(task_id)
+        usage_rows = "".join(
+            f"<tr><td>{_escape(u['model'] or '(default)')}</td><td>{u['tokens_in']}</td>"
+            f"<td>{u['tokens_out']}</td><td>{u['cost']:.4f}</td></tr>"
+            for u in tusage
+        ) or "<tr><td colspan='4' class='sw-empty'>no usage recorded</td></tr>"
+        usage_card = (
+            "<div class='sw-card'><h3>Usage</h3>"
+            f"<div class='sw-table-wrap'><table><thead><tr><th>Model</th><th>Tokens in</th>"
+            f"<th>Tokens out</th><th>Cost</th></tr></thead><tbody>{usage_rows}</tbody></table></div></div>"
+            if tusage
+            else ""
+        )
         body = _base_html("queue") + f"""
         <div class='sw-card'>
           <h1>Task #{t.id}: {_escape(t.title)}</h1>
@@ -416,6 +448,8 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
           <h3>Result</h3>
           <pre class='result'>{_escape(t.result or '(none yet)')}</pre>
         </div>
+
+        {usage_card}
 
         <div class='sw-card'>
           <div class='sw-fields' style='margin-bottom:.75rem'>

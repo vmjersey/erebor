@@ -34,7 +34,7 @@ class AgentHarness:
         self.agent_uid = self._load_or_create_identity()
         self.budget = Budget()
         self.usage = UsageReporter(cfg.daemon_endpoint)
-        self.budget.on_record = self.usage.push
+        self.budget.on_record = lambda inp, out, cost, model: self.usage.push(inp, out, cost, model, self._current_tid)
         self.llm = LLMClient(cfg.llm, self.budget)
         self.podman = PodmanRunner(PodmanConfig())
         self.url = cfg.daemon_endpoint
