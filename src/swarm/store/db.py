@@ -1,4 +1,4 @@
-"""SQLite-backed store: tasks, flights, agents, run/counter state, and the task state machine."""
+"""SQLite-backed store: tasks, agents, run/counter state, and the task state machine."""
 from __future__ import annotations
 
 import sqlite3
@@ -56,7 +56,6 @@ def _task_as_dict(t: Task) -> dict:
         "required_agent_type": t.required_agent_type,
         "priority": t.priority,
         "state": t.state,
-        "flight_id": t.flight_id,
         "created_by": t.created_by,
         "created_at": t.created_at,
         "updated_at": t.updated_at,
@@ -77,7 +76,6 @@ class Task:
     required_agent_type: str | None = None
     priority: int = 0
     state: str = "proposed"
-    flight_id: int | None = None
     created_by: str = ""
     created_at: str = ""
     updated_at: str = ""
@@ -88,14 +86,6 @@ class Task:
     final_retry: int = 0
     resume_context: str = ""
     children_generated: int = 0
-
-
-@dataclass
-class Flight:
-    id: int
-    name: str
-    priority: int = 0
-    created_at: str = ""
 
 
 @dataclass
@@ -148,7 +138,6 @@ class TaskStore:
                     required_agent_type TEXT,
                     priority INTEGER DEFAULT 0,
                     state TEXT NOT NULL DEFAULT 'proposed',
-                    flight_id INTEGER,
                     created_by TEXT,
                     created_at TEXT,
                     updated_at TEXT,
@@ -159,12 +148,6 @@ class TaskStore:
                     final_retry INTEGER DEFAULT 0,
                     resume_context TEXT,
                     children_generated INTEGER DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS flights (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name TEXT,
-                    priority INTEGER DEFAULT 0,
-                    created_at TEXT
                 );
                 CREATE TABLE IF NOT EXISTS agents (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -328,30 +311,6 @@ class TaskStore:
     def get_counters(self) -> dict[str, float]:
         with self._lock:
             return {r["key"]: float(r["value"]) for r in self._conn.execute("SELECT key,value FROM counters")}
-
-    # ---- flights ----
-    def create_flight(self, name: str, priority: int = 0, task_ids: Iterable[int] = ()) -> Flight:
-        created = _now()
-        with self._lock, self._conn:
-            cur = self._conn.execute(
-                "INSERT INTO flights(name,priority,created_at) VALUES(?,?,?)", (name, priority, created)
-            )
-            fid = cur.lastrowid or 0
-            for tid in task_ids:
-                self._conn.execute("UPDATE tasks SET flight_id=? WHERE id=?", (fid, tid))
-            self._conn.commit()
-        return Flight(id=fid, name=name, priority=priority, created_at=created)
-
-    def get_flights(self) -> list[Flight]:
-        with self._lock:
-            return [
-                Flight(id=r["id"], name=r["name"], priority=r["priority"], created_at=r["created_at"])
-                for r in self._conn.execute("SELECT * FROM flights ORDER BY priority DESC, id")
-            ]
-
-    def task_ids_in_flight(self, flight_id: int) -> list[int]:
-        with self._lock:
-            return [r["id"] for r in self._conn.execute("SELECT id FROM tasks WHERE flight_id=?", (flight_id,))]
 
     # ---- tasks ----
     def add_task(
@@ -842,7 +801,6 @@ class TaskStore:
             required_agent_type=r["required_agent_type"],
             priority=r["priority"],
             state=r["state"],
-            flight_id=r["flight_id"],
             created_by=r["created_by"],
             created_at=r["created_at"],
             updated_at=r["updated_at"],

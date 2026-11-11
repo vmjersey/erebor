@@ -26,7 +26,7 @@ def _base_html() -> str:
       a{color:#06c} input,select{padding:.2rem} form{display:inline}
     </style></head><body>
     <h1>Swarm Dashboard</h1>
-    <nav>[ <a href="/">Queue</a> | <a href="/flights">Flights</a> | <a href="/agents">Agents</a> |
+    <nav>[ <a href="/">Queue</a> | <a href="/agents">Agents</a> |
       <a href="/run">Run</a> | <a href="/report">Report</a> | <a href="/usage">Usage</a> ]</nav>
     <div id="content">
     """
@@ -90,14 +90,6 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             f"<table><tr><th>ID</th><th>Title</th><th>Desc</th><th>Agent</th><th>Priority</th><th>State</th>"
             f"<th>Priority</th><th>Edit</th><th>End</th></tr>{rows}</table>"
         ) + _end_html()
-
-    @app.get("/flights", response_class=HTMLResponse)
-    def flights(request: Request) -> str:
-        rows = "".join(
-            f"<tr><td>{f.id}</td><td>{f.name}</td><td>{f.priority}</td><td>{store.task_ids_in_flight(f.id)}</td></tr>"
-            for f in store.get_flights()
-        )
-        return _base_html() + f"<h2>Flights</h2><table><tr><th>ID</th><th>Name</th><th>Priority</th><th>Task IDs</th></tr>{rows}</table>" + _end_html()
 
     @app.get("/agents", response_class=HTMLResponse)
     def agents(request: Request) -> str:

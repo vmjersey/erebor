@@ -75,15 +75,6 @@ def test_priority_ordering(tmp_path):
     assert [t.title for t in queued] == ["high", "mid", "low"]
 
 
-def test_flights(tmp_path):
-    store = TaskStore(tmp_path / "t.db")
-    a = store.add_task("a", "d", None, 0, "queued", "o")
-    b = store.add_task("b", "d", None, 0, "queued", "o")
-    f = store.create_flight("f1", priority=1, task_ids=[a.id, b.id])
-    assert f.id is not None
-    assert store.task_ids_in_flight(f.id) == [a.id, b.id]
-
-
 def test_counter(tmp_path):
     store = TaskStore(tmp_path / "t.db")
     store.bump_counter("tokens", 10)
@@ -193,7 +184,7 @@ def test_lease_columns_migrated_on_existing_db(tmp_path):
     conn.execute(
         "CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, description TEXT, "
         "result TEXT, required_agent_type TEXT, priority INTEGER DEFAULT 0, state TEXT DEFAULT 'proposed', "
-        "flight_id INTEGER, created_by TEXT, created_at TEXT, updated_at TEXT)"
+        "created_by TEXT, created_at TEXT, updated_at TEXT)"
     )
     conn.commit()
     conn.close()

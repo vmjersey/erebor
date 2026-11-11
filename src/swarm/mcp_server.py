@@ -12,7 +12,7 @@ from mcp.server.mcpserver import MCPServer
 
 from .config import AgentType
 from .llm import Budget
-from .store.db import Agent, Flight, Task, TaskStore
+from .store.db import Agent, Task, TaskStore
 from .store.vectors import VectorStore
 
 
@@ -25,7 +25,6 @@ def _task_dict(t: Task, store: TaskStore | None = None) -> dict[str, Any]:
         "required_agent_type": t.required_agent_type,
         "priority": t.priority,
         "state": t.state,
-        "flight_id": t.flight_id,
         "created_by": t.created_by,
         "created_at": t.created_at,
         "updated_at": t.updated_at,
@@ -39,10 +38,6 @@ def _task_dict(t: Task, store: TaskStore | None = None) -> dict[str, Any]:
         d["dependencies"] = store.get_dependencies(t.id)
         d["ready"] = store.dependencies_satisfied(t.id)
     return d
-
-
-def _flight_dict(f: Flight) -> dict[str, Any]:
-    return {"id": f.id, "name": f.name, "priority": f.priority, "created_at": f.created_at}
 
 
 def _agent_dict(a: Agent) -> dict[str, Any]:
@@ -255,11 +250,6 @@ class SwarmServer:
             ids = self.store.reset_stuck_running()
             return json.dumps({"ok": True, "count": len(ids)})
 
-        @s.tool(name="create_flight", description="Orchestrator: group tasks into a parallel flight.")
-        def create_flight(name: str, task_ids: list[int], priority: int = 0) -> str:
-            f = self.store.create_flight(name, priority, task_ids)
-            return json.dumps({"ok": True, "flight_id": f.id})
-
         @s.tool(name="mark_final_retry", description="Orchestrator: give a completed task one last requeue, seeded with its own partial output, so it has a final retry before the follow-up chain stops.")
         def mark_final_retry(task_id: int, new_description: str = "") -> str:
             cid = self.store.forget_embedding(task_id)
@@ -324,10 +314,6 @@ class SwarmServer:
         @s.resource("swarm://tasks", name="tasks", description="All tasks in the queue.", mime_type="application/json")
         def tasks() -> str:
             return self._task_json()
-
-        @s.resource("swarm://flights", name="flights", description="All flights.", mime_type="application/json")
-        def flights() -> str:
-            return json.dumps([_flight_dict(f) for f in self.store.get_flights()])
 
         @s.resource("swarm://agents", name="agents", description="Registered agent harnesses.", mime_type="application/json")
         def agents() -> str:

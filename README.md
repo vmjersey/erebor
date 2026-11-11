@@ -14,7 +14,7 @@ and `agent.toml` (agents).
 ```
                      swarm daemon (long-running server process)
    ┌────────────────────────────────────────────────────────────────┐
-   │  SQLite store (tasks/flights/agents/run/counters)              │
+   │  SQLite store (tasks/agents/run/counters)                         │
    │  ChromaDB (semantic search over completed task context)        │
    │  Budget (token/money counters + pricing table)                 │
    │  MCP server (Streamable HTTP)   ── on 127.0.0.1:8000/mcp      │
@@ -33,7 +33,6 @@ and `agent.toml` (agents).
   tree (`depends_on` parents). A task is only claimable once every one of its parents reaches a
   terminal state (`verified` / `incomplete` / `removed`); until then it stays `queued` but is
   marked **(blocked)** on the dashboard.
-- **Flights** are a metadata grouping of task IDs; they do not gate execution (dependencies do).
 - The **run** carries a status surfaced by `swarm://run` and the `/run` page:
   `idle` → `running` → `answered` (final report published), or `ended` / `budget_exhausted`.
 - Every proposed task is vetted by the **orchestrator**: it either approves it to `queued` or
@@ -98,7 +97,7 @@ Served by the daemon on `[dashboard] host:port` (`http://127.0.0.1:8080`).
   and end individual tasks. A `queued` task whose dependencies aren't satisfied yet shows as
   **(blocked)**.
 - `/task/{id}` — drill-down page (see *Drilling into a task* below).
-- `/flights`, `/agents`, `/run`, `/usage`, `/report` — monitoring pages (`/health` is the
+- `/agents`, `/run`, `/usage`, `/report` — monitoring pages (`/health` is the
   health check).
 - When every active task is verified/terminal the orchestrator asks the completion judge once, then auto-publishes the final report (so it can't spin in "more work needed"). A human can force it via **`swarm publish`** or the **Publish report** button on `/run`.
 - **End** buttons let you end individual tasks or the whole swarm.
@@ -112,12 +111,12 @@ Tools, grouped by the actor that uses them (any MCP client can call any tool):
   `search_context`, `register_agent`, `propose_task`.
 - **Orchestrator internals**: `approve_task`, `reject_task`, `verify_task`, `mark_incomplete`,
   `requeue_task`, `requeue_running_tasks`, `mark_final_retry`, `create_task`,
-  `add_dependencies`, `set_children_generated`, `create_flight`, `add_verdict`,
+  `add_dependencies`, `set_children_generated`, `add_verdict`,
   `publish_report`, `finalize_report`, `end_swarm`.
 - **Dashboard / general**: `propose_task`, `set_priority`, `edit_task_description`,
   `start_run`, `end_swarm`, `search_context`, `get_task_detail`.
 
-Resources: `swarm://tasks`, `swarm://flights`, `swarm://agents`, `swarm://run`,
+Resources: `swarm://tasks`, `swarm://agents`, `swarm://run`,
 `swarm://usage`. Any MCP-compatible client can connect; a Python harness is shipped in
 `src/swarm/client.py`.
 
