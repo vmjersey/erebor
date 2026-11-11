@@ -10,7 +10,7 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 
 from ..llm import Budget
-from ..store.db import TaskStore
+from ..store.db import TERMINAL_STATES, TaskStore
 from ..store.vectors import VectorStore
 
 
@@ -50,13 +50,13 @@ def _base_html(current: str = "queue") -> str:
         background:var(--surface); border-bottom:1px solid var(--border);
         padding:.9rem 1.5rem; position:sticky; top:0; z-index:10;
       }}
-      .sw-header-inner{{max-width:1100px; margin:0 auto; display:flex; align-items:center; gap:1.25rem; flex-wrap:wrap}}
+      .sw-header-inner{{max-width:1400px; margin:0 auto; display:flex; align-items:center; gap:1.25rem; flex-wrap:wrap}}
       .sw-brand{{font-weight:700; font-size:1.05rem; color:var(--ink); display:flex; align-items:center; gap:.5rem}}
       .sw-brand svg{{flex:none}}
       .sw-nav{{padding:.35rem .85rem; border-radius:999px; color:var(--muted); font-size:.9rem}}
       .sw-nav:hover{{text-decoration:none; color:var(--ink); background:#eef1f4}}
       .sw-nav[data-active="on"]{{background:var(--accent); color:#fff}}
-      .sw-main{{max-width:1100px; margin:0 auto; padding:1.5rem}}
+      .sw-main{{max-width:1400px; margin:0 auto; padding:1.5rem}}
       .sw-card{{
         background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
         padding:1.25rem 1.5rem; margin-bottom:1.25rem;
@@ -146,10 +146,18 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
         return f"<span class='pill {cls}'>{_escape(state)}</span>"
 
     @app.get("/", response_class=HTMLResponse)
-    def index(request: Request, state: str = "") -> str:
+    def index(request: Request, state: str = "", sort: str = "", order: str = "asc") -> str:
         tasks = store.get_tasks()
         if state:
             tasks = [t for t in tasks if t.state == state]
+        keys = {
+            "state": lambda t: t.state,
+            "agent": lambda t: t.required_agent_type or "",
+            "priority": lambda t: t.priority,
+            "id": lambda t: t.id,
+        }
+        if sort in keys:
+            tasks = sorted(tasks, key=keys[sort], reverse=(order == "desc"))
         stale_completed = {t.id for t in store.get_completed_unverified(older_than_seconds=60)}
         ready = {t.id for t in store.ready_queued()}
         all_tasks = store.get_tasks()
@@ -165,20 +173,60 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
                 return "<span class='pill bad'>queued<br/>(blocked)</span>"
             return _pill(t.state)
 
+        by_id = {t.id: t for t in all_tasks}
+
+        def _blocked_by(t) -> str:
+            if t.state != "queued" or t.id in ready:
+                return "-"
+            parents = [by_id.get(p) for p in store.get_dependencies(t.id)]
+            blockers = [p for p in parents if p and p.state not in TERMINAL_STATES]
+            if not blockers:
+                return "-"
+            pieces = [
+                f"<a href='/task/{b.id}'>#{b.id} {_escape(b.title)}</a> {_pill(b.state)}"
+                for b in blockers
+            ]
+            return "<br>".join(pieces)
+
         rows = "".join(
             f"<tr><td>{t.id}</td><td><a href='/task/{t.id}'>{_escape(t.title)}</a>"
             f"{' <span class=&quot;pill bad&quot;>(awaiting verification)</span>' if t.id in stale_completed else ''}</td>"
-            f"<td>{_escape(t.description)[:120]}</td><td>{_escape(t.required_agent_type or '-')}</td>"
+            f"<td>{_escape(t.description)}</td><td>{_escape(t.required_agent_type or '-')}</td>"
             f"<td>{t.priority}</td><td>{_state_cell(t)}</td>"
+            f"<td>{_blocked_by(t)}</td>"
             f"<td><form class='sw-form' method='post' action='/set-priority'><input type='hidden' name='id' value='{t.id}'>"
             f"<input name='priority' size='3' value='{t.priority}'> <button class='sw-btn'>Set</button></form></td>"
             f"<td><form class='sw-form' method='post' action='/end'><input type='hidden' name='id' value='{t.id}'>"
             f"<button class='sw-btn'>End</button></form></td></tr>"
             for t in tasks
-        ) or _empty_row(8)
+        ) or _empty_row(9)
         states = sorted({t.state for t in all_tasks})
-        opts = "".join(f"<option value='{s}'>{s}</option>" for s in states)
+        opts = "".join(
+            f"<option value='{s}'{' selected' if s == state else ''}>{s}</option>" for s in states
+        )
         sel = f"<select name='state'><option value=''>all</option>{opts}</select>"
+        sort_opts = {
+            "": "(none)",
+            "state": "State",
+            "agent": "Agent type",
+            "priority": "Priority",
+            "id": "ID",
+        }
+        sort_sel = "".join(
+            f"<option value='{k}'{' selected' if k == sort else ''}>{v}</option>"
+            for k, v in sort_opts.items()
+        )
+        order_sel = "".join(
+            f"<option value='{o}'{' selected' if o == order else ''}>{label}</option>"
+            for o, label in (("asc", "Ascending"), ("desc", "Descending"))
+        )
+        filter_form = (
+            f"<form class='sw-fields' method='get' action='/'>"
+            f"<label>State:</label>{sel} "
+            f"<label>Sort by:</label><select name='sort'>{sort_sel}</select> "
+            f"<label>Order:</label><select name='order'>{order_sel}</select> "
+            f"<button class='sw-btn'>Apply</button></form>"
+        )
         stat_cells = "".join(
             f"<div class='sw-stat'><span class='sw-stat-label'>{label}</span><span class='sw-stat-value {cls}'>{n}</span></div>"
             for label, n, cls in [
@@ -193,7 +241,7 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             f"<aside class='sw-sidebar'><h3 style='margin-top:0'>Queue summary</h3>{stat_cells}</aside>"
             f"<div class='sw-content'>"
             f"<div class='sw-card'><h1>Queue <small>({len(tasks)} shown)</small></h1>"
-            f"<form method='get' action='/'>State: {sel} <button class='sw-btn'>Filter</button></form></div>"
+            f"{filter_form}</div>"
             f"<div class='sw-card'><h3>Add task</h3>"
             f"<form class='sw-fields' method='post' action='/add-task'>"
             f"<input name='title' placeholder='Title' required> "
@@ -202,7 +250,7 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             f"<input name='priority' size='3' value='0'> <button class='sw-btn sw-btn-primary'>Propose</button>"
             f"</form></div>"
             f"<div class='sw-table-wrap'><table><thead><tr><th>ID</th><th>Title</th><th>Desc</th>"
-            f"<th>Agent</th><th>Priority</th><th>State</th><th>Priority</th><th>End</th></tr></thead>"
+            f"<th>Agent</th><th>Priority</th><th>State</th><th>Blocked by</th><th>Set priority</th><th>End</th></tr></thead>"
             f"<tbody>{rows}</tbody></table></div>"
             f"</div></div>"
         ) + _end_html()
