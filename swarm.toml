@@ -15,6 +15,9 @@ artefacts_path = "artefacts"
 # (retained for compatibility; the orchestrator does not spawn agents — run `swarm agent` manually)
 orchestrator_agent_max = 3
 
+# How old an orchestrator heartbeat may be before the dashboard flags it as stuck (seconds).
+orchestrator_stale_seconds = 60
+
 # Max follow-up tasks the orchestrator will spawn for one original task before giving up.
 max_followup_depth = 5
 

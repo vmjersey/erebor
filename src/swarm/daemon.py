@@ -101,7 +101,7 @@ class Daemon:
     def _run_dashboard(self) -> None:
         import uvicorn
 
-        app = build_app(self.store, self.vectors, self.budget, artefacts_path=self.cfg.artefacts_path)
+        app = build_app(self.store, self.vectors, self.budget, artefacts_path=self.cfg.artefacts_path, orchestrator_stale_seconds=float(self.cfg.orchestrator_stale_seconds or 60.0))
         console(f"swarm-daemon: dashboard on http://{self.cfg.dashboard.host}:{self.cfg.dashboard.port}")
         log.info("dashboard on %s:%s", self.cfg.dashboard.host, self.cfg.dashboard.port)
         uvicorn.run(app, host=self.cfg.dashboard.host, port=self.cfg.dashboard.port, log_level="warning")

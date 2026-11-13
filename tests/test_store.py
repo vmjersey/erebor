@@ -405,6 +405,75 @@ def test_dag_dependencies_gate_claiming(tmp_path):
     assert child.id in {t.id for t in store.ready_queued()}
 
 
+def test_dependencies_require_verified_parents(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    parent = store.add_task("Parent", "desc", None, 0, "queued", "o")
+    child = store.add_task("Child", "desc", None, 0, "queued", "o")
+    store.add_dependencies(child.id, [parent.id])
+
+    assert not store.dependencies_satisfied(child.id)
+    assert child.id not in {t.id for t in store.ready_queued()}
+    assert not store.unsatisfiable(child.id)
+
+    # a completed parent (awaiting verification) does NOT unblock the child
+    parent2, _ = store.claim_next("a1", ttl_seconds=10)
+    store.set_result(parent2.id, "a sufficiently long result here for verification.")
+    store.transition(parent2.id, "completed", "agent")
+    assert not store.dependencies_satisfied(child.id)
+    assert not store.unsatisfiable(child.id)
+
+    # only a verified parent unblocks the child
+    store.transition(parent.id, "verified", "orchestrator")
+    assert store.dependencies_satisfied(child.id)
+    assert child.id in {t.id for t in store.ready_queued()}
+    assert not store.unsatisfiable(child.id)
+
+
+def test_incomplete_or_removed_parent_never_unblocks(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    for dead in ("incomplete", "removed"):
+        parent = store.add_task(f"P-{dead}", "desc", None, 0, dead, "o")
+        child = store.add_task(f"C-{dead}", "desc", None, 0, "queued", "o")
+        store.add_dependencies(child.id, [parent.id])
+
+        # a dead parent never unblocks: the child is not claimable and can never be.
+        assert not store.dependencies_satisfied(child.id)
+        assert store.unsatisfiable(child.id)
+        assert child.id not in {t.id for t in store.ready_queued()}
+        # no cascade: the child stays queued (blocked forever), not auto-marked incomplete
+        assert store.get_task(child.id).state == "queued"
+
+
+def test_unsatisfiable_when_parent_deleted(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    parent = store.add_task("P", "desc", None, 0, "queued", "o")
+    child = store.add_task("C", "desc", None, 0, "queued", "o")
+    store.add_dependencies(child.id, [parent.id])
+    store.delete_task(parent.id)  # parent row gone, dependency row remains
+    assert not store.dependencies_satisfied(child.id)
+    assert store.unsatisfiable(child.id)
+
+
+def test_get_dependents_and_replace_dependency_parent(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    a = store.add_task("A", "d", None, 0, "queued", "o")
+    b = store.add_task("B", "d", None, 0, "queued", "o")
+    c = store.add_task("C", "d", None, 0, "queued", "o")
+    d = store.add_task("D", "d", None, 0, "queued", "o")
+    store.add_dependencies(b.id, [a.id])
+    store.add_dependencies(c.id, [a.id])
+    assert set(store.get_dependents(a.id)) == {b.id, c.id}
+
+    # swap B's parent A -> {D}; C still depends on A
+    store.replace_dependency_parent(b.id, [a.id], [d.id])
+    assert store.get_dependencies(b.id) == [d.id]
+    assert store.get_dependents(a.id) == [c.id]
+
+    # self-refs and duplicates are ignored
+    store.replace_dependency_parent(c.id, [a.id], [c.id, d.id, d.id])
+    assert store.get_dependencies(c.id) == [d.id]
+
+
 def test_dependency_self_ref_ignored(tmp_path):
     store = TaskStore(tmp_path / "t.db")
     t = store.add_task("T", "desc", None, 0, "queued", "o")
@@ -433,3 +502,33 @@ def test_agent_identity_reused_across_restart(tmp_path):
     # legacy agent (no uid) re-keyed by non-empty workdir also reuses its id
     a4 = store.register_agent("agent", "generic", workdir=wd, hostname="h")
     assert a4.id == a1.id
+
+
+def test_orchestrator_heartbeat_and_activity_dedupe(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    store = TaskStore(tmp_path / "t.db")
+    uid = "orch-1"
+    store.register_agent("orchestrator", "orchestrator", pid=42, workdir="/tmp", hostname="h", uid=uid)
+
+    store.orchestrator_heartbeat(uid, "connected", "orchestrator connected")
+    store.orchestrator_heartbeat(uid, "active", "orchestrator running")
+    store.orchestrator_heartbeat(uid, "active", "orchestrator running")  # dedupe: no extra line
+    store.orchestrator_heartbeat(uid, "verifying", "verifying task #7", "some title")
+
+    o = store.get_orchestrator()
+    assert o is not None
+    assert o["status"] == "active"
+    assert o["status_message"] == "verifying task #7"
+    assert o["last_seen"]
+    messages = [a["message"] for a in store.get_orchestrator_activity()]
+    assert messages == ["orchestrator connected", "orchestrator running", "verifying task #7"]
+
+    # stale detection: a heartbeat older than the threshold flags the orchestrator as stuck
+    old = (datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat()
+    store._conn.execute("UPDATE agents SET last_seen=? WHERE uid=?", (old, uid))
+    store._conn.commit()
+    stale = store.get_orchestrator(stale_seconds=60)
+    assert stale["status"] == "stale"
+    # a generous threshold keeps it active again
+    assert store.get_orchestrator(stale_seconds=300)["status"] == "active"

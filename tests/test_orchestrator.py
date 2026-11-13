@@ -288,6 +288,36 @@ def test_all_verified_publishes_once(server_env):
     assert rs2.status == "answered"
 
 
+def test_run_completes_with_permanently_blocked_dependent(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    parent = store.add_task("Parent", "a desc", None, 0, "incomplete", "orchestrator")
+    t = store.add_task("T", "a desc", None, 0, "verified", "agent")
+    store.set_result(t.id, "A real result body that is long enough to be a report.")
+    child = store.add_task("Child", "depends on parent", None, 0, "queued", "o")
+    store.add_dependencies(child.id, [parent.id])
+    _arm_running(store)
+
+    calls = {"n": 0}
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        orch._decide_complete = _make_decision(calls, True)
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+            return store.get_run()
+
+    rs = asyncio.run(_driver())
+    assert rs.status == "answered"
+    assert rs.final_report
+    # the dependent is never run and never cascaded to incomplete: it just stays
+    # queued and blocked forever, and the run still finishes.
+    assert store.get_task(child.id).state == "queued"
+    assert child.id not in {x.id for x in store.ready_queued()}
+
+
 def test_all_verified_no_judge_then_auto_publishes(server_env):
     port = server_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
@@ -525,3 +555,161 @@ def test_failed_task_requeue_capped(server_env):
     assert t.id not in {x.id for x in store.ready_queued()}
     verdicts = store.get_verdicts(t.id)
     assert any(v["decision"] == "incomplete" and "gave up" in v["note"] for v in verdicts)
+
+
+def test_requeue_cap_rewrites_and_splits(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    orig = _make_completed(store, title="Big scope task")
+    dependent = store.add_task("Dependent", "uses output", None, 0, "queued", "o")
+    store.add_dependencies(dependent.id, [orig.id])
+
+    cfg = SwarmConfig()
+    cfg.max_requeues = 1
+
+    def _recomplete(tid):
+        store.claim_next("tester", ttl_seconds=30)
+        store.set_result(tid, "A real, sufficiently detailed result body, again.")
+        store.transition(tid, "completed", "agent")
+
+    async def _driver():
+        orch = Orchestrator(cfg, poll_interval=0.05)
+        orch.url = url
+        orch._verify = lambda task: ("requeue", "still incorrect")
+        # simulate the LLM splitting the task into two sequential pieces
+        orch._rewrite_task = lambda t, reasons: [
+            ("Part A", "Produce part A.", "research", set()),
+            ("Part B", "Produce part B.", "research", {1}),
+        ]
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)  # requeue -> count 1 (== max)
+            assert store.get_task(orig.id).requeue_count == 1
+            _recomplete(orig.id)
+            await orch._tick(c)  # give up + rewrite
+
+    asyncio.run(_driver())
+    assert store.get_task(orig.id).state == "incomplete"
+    rewrites = [x for x in store.get_tasks(["queued"]) if x.followup_of == orig.id]
+    assert len(rewrites) == 2
+    assert all(r.title.startswith(f"{orig.id}.") for r in rewrites)
+    a = next(r for r in rewrites if r.title.endswith("Part A"))
+    b = next(r for r in rewrites if r.title.endswith("Part B"))
+    # intra-batch dependency: Part B depends on Part A
+    assert store.get_dependencies(b.id) == [a.id]
+    # the dependent was re-wired onto the replacements and is no longer unsatisfiable
+    assert set(store.get_dependencies(dependent.id)) == {a.id, b.id}
+    assert not store.unsatisfiable(dependent.id)
+    assert dependent.id not in {x.id for x in store.ready_queued()}  # waits for both to verify
+
+
+def test_requeue_cap_giveup_no_llm_fallback(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    orig = _make_completed(store, title="Fallback task")
+
+    cfg = SwarmConfig()
+    cfg.max_requeues = 1
+
+    def _recomplete(tid):
+        store.claim_next("tester", ttl_seconds=30)
+        store.set_result(tid, "A real, sufficiently detailed result body, again.")
+        store.transition(tid, "completed", "agent")
+
+    async def _driver():
+        orch = Orchestrator(cfg, poll_interval=0.05)
+        orch.url = url
+        orch._verify = lambda task: ("requeue", "still unclear")
+        # no LLM configured -> _rewrite_task returns [] -> single fallback rewrite
+        assert orch.llm is None
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+            _recomplete(orig.id)
+            await orch._tick(c)
+
+    asyncio.run(_driver())
+    assert store.get_task(orig.id).state == "incomplete"
+    rewrites = [x for x in store.get_tasks(["queued"]) if x.followup_of == orig.id]
+    assert len(rewrites) == 1
+    assert "REPLACES failed task" in rewrites[0].description
+
+
+def test_rewrite_bounded_by_followup_depth(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    parent = store.add_task("Parent", "d", None, 0, "queued", "o")
+    orig = store.add_task("Orig", "d", None, 10, "completed", "agent", followup_of=parent.id)
+    store.set_result(orig.id, "A real, sufficiently detailed result body.")
+
+    cfg = SwarmConfig()
+    cfg.max_requeues = 1
+    cfg.max_followup_depth = 1  # orig has followup_depth 1 -> at the cap, no rewrite
+
+    def _recomplete(tid):
+        store.claim_next("tester", ttl_seconds=30)
+        store.set_result(tid, "A real, sufficiently detailed result body, again.")
+        store.transition(tid, "completed", "agent")
+
+    async def _driver():
+        orch = Orchestrator(cfg, poll_interval=0.05)
+        orch.url = url
+        orch._verify = lambda task: ("requeue", "still incorrect")
+        orch._rewrite_task = lambda t, reasons: [("R", "rewrite", "research", set())]
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)  # requeue -> count 1
+            _recomplete(orig.id)
+            await orch._tick(c)  # give up; rewrite skipped at depth cap
+
+    asyncio.run(_driver())
+    assert store.get_task(orig.id).state == "incomplete"
+    assert not [x for x in store.get_tasks(["queued"]) if x.followup_of == orig.id]
+
+
+def test_crash_loop_giveup_rewrites(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t = store.add_task("Flaky", "desc", None, 0, "failed", "agent")
+    store.incr_requeue_count(t.id)
+    store.incr_requeue_count(t.id)  # at the cap
+
+    cfg = SwarmConfig()
+    cfg.max_requeues = 2
+
+    async def _driver():
+        orch = Orchestrator(cfg, poll_interval=0.05)
+        orch.url = url
+        orch._rewrite_task = lambda task, reasons: [("Redo", "Redo it.", "research", set())]
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+
+    asyncio.run(_driver())
+    assert store.get_task(t.id).state == "incomplete"
+    rewrites = [x for x in store.get_tasks(["queued"]) if x.followup_of == t.id]
+    assert len(rewrites) == 1
+
+def test_orchestrator_heartbeats_while_verifying(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t = _make_completed(store, title="V")
+
+    uid = "orch-test"
+    store.register_agent("orchestrator", "orchestrator", pid=1, workdir="/tmp", hostname="h", uid=uid)
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        orch.agent_uid = uid
+        orch._verify = lambda task: ("verified", "ok")
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+
+    asyncio.run(_driver())
+    o = store.get_orchestrator()
+    assert o is not None
+    assert o["status_message"] == "verifying task #1"  # last action the orchestrator reported
+    messages = [a["message"] for a in store.get_orchestrator_activity()]
+    assert "verifying task #1" in messages

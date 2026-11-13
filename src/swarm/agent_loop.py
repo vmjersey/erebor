@@ -32,7 +32,7 @@ class AgentHarness:
         self.name = name
         self.workdir = str(workdir or os.getcwd()).rstrip(os.sep) or os.sep
         self.agent_uid = self._load_or_create_identity()
-        self.budget = Budget()
+        self.budget = Budget(pricing=self.cfg.pricing)
         self.usage = UsageReporter(cfg.daemon_endpoint)
         self.budget.on_record = lambda inp, out, cost, model: self.usage.push(inp, out, cost, model, self._current_tid)
         self.llm = LLMClient(cfg.llm, self.budget)

@@ -22,6 +22,7 @@ from .prompts import (
     DECOMPOSE_SYSTEM,
     EXPAND_SYSTEM,
     REPORT_INTRO_SYSTEM,
+    REWRITE_SYSTEM,
     VERIFY_SYSTEM,
 )
 
@@ -77,6 +78,13 @@ class Orchestrator:
         self.usage.stop()
 
     # ------------------------------------------------ judging helpers
+    async def _hb(self, c: SwarmClient, status: str, message: str, detail: str = "") -> None:
+        """Report orchestrator liveness + current action (best-effort)."""
+        try:
+            await c.tool("orchestrator_heartbeat", uid=self.agent_uid, status=status, message=message, detail=detail)
+        except Exception:  # noqa: BLE001
+            pass
+
     async def _act(self, c: SwarmClient, task_id: int, stage: str, message: str, detail: str = "") -> None:
         """Record an orchestrator action on the task's live activity timeline."""
         try:
@@ -201,9 +209,11 @@ class Orchestrator:
         for t in tasks:
             if t["state"] == "completed" and t["id"] not in self._seen_completed:
                 try:
+                    await self._hb(c, "verifying", f"verifying task #{t['id']}", t["title"])
                     verdict, note = self._verify(t)
                 except Exception as exc:  # noqa: BLE001
                     console(f"verify #{t['id']}: error {type(exc).__name__}: {exc} (retrying next tick)")
+                    await self._hb(c, "error", f"verify error on task #{t['id']}: {type(exc).__name__}", str(exc)[:200])
                     log.warning("verify error on task %s: %s (will retry)", t["id"], exc)
                     continue
                 console(f"verify #{t['id']}: {verdict} ({note})")
@@ -222,6 +232,7 @@ class Orchestrator:
                         await c.tool("add_verdict", task_id=t["id"], decision="incomplete", note=f"requeued {n} times (max {max_requeues}); gave up: {note}")
                         await self._act(c, t["id"], "verify", f"gave up after {n} requeues (max {max_requeues})", note)
                         log.warning("gave up on task %s after %s requeues (max %s)", t["id"], n, max_requeues)
+                        await self._replace_failed_task(c, t)
                     else:
                         await c.tool("requeue_task", task_id=t["id"], clear_result=True, new_description=self._clarified(t, note))
                         self._seen_completed.discard(t["id"])  # it will be re-verified when completed again
@@ -273,6 +284,7 @@ class Orchestrator:
                     await self._act(c, t["id"], "verify", f"gave up on failed task #{t['id']} after {n} requeues (max {max_requeues})")
                     console(f"failure handled: gave up on #{t['id']} after {n} requeues (max {max_requeues})")
                     log.warning("gave up on failed task %s after %s requeues (max %s)", t["id"], n, max_requeues)
+                    await self._replace_failed_task(c, t)
                 else:
                     await c.tool("requeue_task", task_id=t["id"], clear_result=True)
                     await c.tool("add_verdict", task_id=t["id"], decision="failed", note="task failed; requeued by orchestrator")
@@ -281,8 +293,18 @@ class Orchestrator:
                     log.warning("requeued failed task %s", t["id"])
 
         # 4. Completion / final report
+        def _effectively_done(t: dict) -> bool:
+            if t["state"] in ("verified", "removed", "incomplete"):
+                return True
+            # A queued task whose parents can never be verified (e.g. a parent was given up
+            # on as incomplete) will never be claimable; count it as done so the run can
+            # finish instead of hanging on a permanently-blocked task.
+            if t["state"] == "queued" and t.get("unsatisfiable"):
+                return True
+            return False
+
+        terminal = bool(tasks) and all(_effectively_done(t) for t in tasks)
         states = {t["state"] for t in tasks}
-        terminal = bool(states) and states.issubset({"verified", "removed", "incomplete"})
         if not terminal:
             self._completion_asked = False  # new active work appeared; a later terminal phase re-consults
         if terminal and run.get("status") == "running":
@@ -300,6 +322,7 @@ class Orchestrator:
                 for t in tasks:
                     if t["state"].endswith("verified") or t["state"] == "verified":
                         await self._act(c, t["id"], "report", "contributed to final report (orchestrator)")
+                await self._hb(c, "publishing", "final report published")
                 console("final report published")
                 log.info("published final report")
 
@@ -449,6 +472,120 @@ class Orchestrator:
     def _clarified(self, task: dict, note: str) -> str:
         return f"{task['description']}\n[orchestrator note: {note}]"
 
+    async def _replace_failed_task(self, c: SwarmClient, t: dict) -> None:
+        """After giving up on a task at the requeue cap, spawn rewritten / split
+        replacement sub-task(s) and re-wire the failed task's dependents to them.
+
+        Bounded by max_followup_depth: a rewrite is only spawned while the task is under
+        the depth cap, so the rewrite chain cannot loop forever.
+        """
+        depth = int(t.get("followup_depth", 0) or 0)
+        max_depth = int(self.cfg.max_followup_depth or 0)
+        if max_depth and depth >= max_depth:
+            console(f"rewrite skipped for #{t['id']} (follow-up depth {depth} >= {max_depth})")
+            log.warning("rewrite skipped for task %s at follow-up depth %s", t["id"], depth)
+            return
+
+        reasons = await self._failure_reasons(c, t["id"])
+        items = self._rewrite_task(t, reasons)
+        if not items:
+            items = self._fallback_rewrite(t, reasons)
+        if not items:
+            return
+        await self._create_rewrites(c, t, items)
+        console(f"rewrote failed task #{t['id']} into {len(items)} replacement task(s)")
+
+    async def _failure_reasons(self, c: SwarmClient, task_id: int) -> list[str]:
+        try:
+            detail = _loads(await c.tool("get_task_detail", task_id=task_id)) or {}
+        except Exception:  # noqa: BLE001
+            return []
+        notes = [
+            (v.get("note") or "").strip()
+            for v in detail.get("verdicts") or []
+            if (v.get("note") or "").strip()
+        ]
+        return notes[-8:]  # the most recent attempts are the most relevant
+
+    def _rewrite_task(self, t: dict, reasons: list[str]) -> list[tuple[str, str, str, set[int]]]:
+        """Ask the LLM to clarify or split the failed task. Returns parsed sub-tasks."""
+        if not self.llm:
+            return []
+        reasons_text = "\n".join(f"- {r[:200]}" for r in reasons) or "(no prior failure notes)"
+        try:
+            answer = self.llm.chat(
+                [
+                    {"role": "system", "content": REWRITE_SYSTEM},
+                    {"role": "user", "content": (
+                        f"Original task #{t['id']}: {t['title']}\n"
+                        f"Original description:\n{t['description']}\n\n"
+                        f"Failure reasons from previous attempts:\n{reasons_text}"
+                    )},
+                ]
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("rewrite LLM call failed for task %s: %s", t["id"], exc)
+            return []
+        return self._parse_decomposition(answer)
+
+    def _fallback_rewrite(self, t: dict, reasons: list[str]) -> list[tuple[str, str, str, set[int]]]:
+        """No-LLM fallback: one clarified task carrying the original + why it failed."""
+        reasons_text = "\n".join(f"- {r[:200]}" for r in reasons) or "(no prior failure notes)"
+        desc = (
+            f"REPLACES failed task #{t['id']} ('{t['title']}').\n"
+            f"Original description:\n{t['description']}\n\n"
+            f"Why it failed:\n{reasons_text}\n\n"
+            "Produce the outcome described above, addressing the noted failure reasons."
+        )
+        atype = Orchestrator._map_agent_type(t.get("required_agent_type") or "")
+        return [(t["title"], desc, atype, set())]
+
+    async def _create_rewrites(self, c: SwarmClient, orig: dict, items: list[tuple[str, str, str, set[int]]]) -> None:
+        """Create rewrite sub-tasks (queued, followup_of=orig), wire intra-batch deps,
+        then re-wire the failed task's dependents to the replacements."""
+        created: list[int | None] = []
+        for i, (title, desc, agent_type, _refs) in enumerate(items, start=1):
+            numbered = f"{orig['id']}.{i:02d} {title}"
+            body = f"REPLACES failed task #{orig['id']} ('{orig['title']}').\n{desc}"
+            res = await c.tool(
+                "create_task", title=numbered, description=body,
+                required_agent_type=agent_type, priority=int(orig.get("priority", 0)),
+                followup_of=orig["id"],
+            )
+            info = _loads(res) or {}
+            created.append((info.get("task") or {}).get("id"))
+        new_ids = [tid for tid in created if tid is not None]
+        if not new_ids:
+            return
+        # intra-batch depends_on (#k line refs within this rewrite)
+        for i, (_t, _d, _a, refs) in enumerate(items):
+            tid = created[i]
+            if tid is None:
+                continue
+            parents = {
+                p
+                for k in refs
+                if 1 <= k <= len(created) and k - 1 != i
+                for p in [created[k - 1]]
+                if p is not None
+            }
+            if parents:
+                await c.tool("add_dependencies", task_id=tid, parent_ids=sorted(parents))
+        # re-wire dependents of the failed task onto the replacements
+        try:
+            tasks = _loads(await c.resource("swarm://tasks")) or []
+        except Exception:  # noqa: BLE001
+            tasks = []
+        dependents = [td for td in tasks if orig["id"] in (td.get("dependencies") or [])]
+        for td in dependents:
+            try:
+                await c.tool("replace_dependencies", task_id=td["id"], old_parent_ids=[orig["id"]], new_parent_ids=new_ids)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("failed to re-wire dependents of task %s: %s", td["id"], exc)
+        if dependents:
+            console(f"re-wired {len(dependents)} dependent(s) of #{orig['id']} onto {len(new_ids)} replacement task(s)")
+            log.info("re-wired dependents of task %s onto replacements %s", orig["id"], new_ids)
+
     def _decide_complete(self) -> bool:
         if not self.llm:
             return True
@@ -493,10 +630,13 @@ class Orchestrator:
             if pushed:
                 console(f"fresh start: pushed {pushed} running task(s) back to queued")
                 log.info("fresh start: pushed %s running task(s) back to queued", pushed)
+            await self._hb(c, "connected", "orchestrator connected")
             while not self._stop:
                 try:
                     await self._tick(c)
+                    await self._hb(c, "active", "orchestrator running")  # liveness pulse (deduped in the store)
                 except Exception as exc:  # noqa: BLE001
                     console(f"tick error: {type(exc).__name__}: {exc}")
+                    await self._hb(c, "error", f"tick error: {type(exc).__name__}", str(exc)[:300])
                     log.warning("orchestrator tick error: %s", exc)
                 await asyncio.sleep(self.poll)

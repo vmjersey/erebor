@@ -10,13 +10,14 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 
 from ..llm import Budget
-from ..store.db import TERMINAL_STATES, TaskStore
+from ..store.db import TaskStore
 from ..store.vectors import VectorStore
 
 
 NAV = [
     ("/", "Queue", "queue"),
     ("/agents", "Agents", "agents"),
+    ("/orchestrator", "Orchestrator", "orchestrator"),
     ("/run", "Run", "run"),
     ("/report", "Report", "report"),
     ("/usage", "Usage", "usage"),
@@ -124,7 +125,7 @@ def _empty_row(span: int) -> str:
     return f"<tr><td colspan='{span}' class='sw-empty'>Nothing here yet</td></tr>"
 
 
-def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, artefacts_path: str = "artefacts") -> FastAPI:
+def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, artefacts_path: str = "artefacts", orchestrator_stale_seconds: float = 60.0) -> FastAPI:
     app = FastAPI(title="Swarm Dashboard")
 
     def _escape(s: str | None) -> str:
@@ -163,6 +164,7 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
         all_tasks = store.get_tasks()
         counts = {
             "queued": sum(1 for t in all_tasks if t.state == "queued"),
+            "waiting": sum(1 for t in all_tasks if t.state == "queued" and t.id in ready),
             "verified": sum(1 for t in all_tasks if t.state == "verified"),
             "running": sum(1 for t in all_tasks if t.state == "running"),
             "blocked": sum(1 for t in all_tasks if t.state == "queued" and t.id not in ready),
@@ -170,22 +172,31 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
 
         def _state_cell(t) -> str:
             if t.state == "queued" and t.id not in ready:
+                if t.id in unsat:
+                    return "<span class='pill bad'>queued<br/>(never runs)</span>"
                 return "<span class='pill bad'>queued<br/>(blocked)</span>"
             return _pill(t.state)
 
         by_id = {t.id: t for t in all_tasks}
+        unsat = {
+            t.id
+            for t in tasks
+            if t.state == "queued" and t.id not in ready and store.unsatisfiable(t.id)
+        }
 
         def _blocked_by(t) -> str:
             if t.state != "queued" or t.id in ready:
                 return "-"
             parents = [by_id.get(p) for p in store.get_dependencies(t.id)]
-            blockers = [p for p in parents if p and p.state not in TERMINAL_STATES]
+            blockers = [p for p in parents if p is None or p.state != "verified"]
             if not blockers:
                 return "-"
-            pieces = [
-                f"<a href='/task/{b.id}'>#{b.id} {_escape(b.title)}</a> {_pill(b.state)}"
-                for b in blockers
-            ]
+            pieces = []
+            for b in blockers:
+                if b is None:
+                    pieces.append("<span class='dim'>missing parent</span>")
+                else:
+                    pieces.append(f"<a href='/task/{b.id}'>#{b.id} {_escape(b.title)}</a> {_pill(b.state)}")
             return "<br>".join(pieces)
 
         rows = "".join(
@@ -232,6 +243,7 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             f"<div class='sw-stat'><span class='sw-stat-label'>{label}</span><span class='sw-stat-value {cls}'>{n}</span></div>"
             for label, n, cls in [
                 ("In queue", counts["queued"], "ok"),
+                ("Waiting", counts["waiting"], "ok"),
                 ("Verified", counts["verified"], "ok"),
                 ("Running", counts["running"], "ok"),
                 ("Blocked", counts["blocked"], "bad"),
@@ -271,6 +283,91 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             f"<tr><th>ID</th><th>UID</th><th>Name</th><th>Type</th><th>Workdir</th><th>Host</th><th>Status</th><th>PID</th><th>Created</th></tr>"
             f"</thead><tbody>{rows}</tbody></table></div>"
         ) + _end_html()
+
+    def _orch_summary() -> dict:
+        return {
+            "agent": store.get_orchestrator(stale_seconds=orchestrator_stale_seconds),
+            "activity": store.get_orchestrator_activity(limit=200),
+            "run": {
+                "status": store.get_run().status,
+                "question": store.get_run().question,
+            },
+        }
+
+    @app.get("/orchestrator", response_class=HTMLResponse)
+    def orchestrator(request: Request) -> str:
+        summary = _orch_summary()
+        a = summary["agent"]
+        if a is None:
+            body = "<div class='sw-card'><h1>Orchestrator</h1><p class='sw-empty'>No orchestrator has registered yet.</p></div>"
+            return _base_html("orchestrator") + body + _end_html()
+
+        status = a["status"]
+        pill = "<span class='pill ok'>active</span>" if status == "active" else "<span class='pill bad'>stuck</span>"
+        last_seen = a["last_seen"] or "-"
+        age = a.get("age_seconds", 0.0)
+        ago = f"({age:.0f}s ago)" if age else ""
+
+        def _rel(ts: str) -> str:
+            try:
+                from datetime import datetime, timezone
+
+                d = datetime.fromisoformat(ts)
+                secs = max(0, int((datetime.now(timezone.utc) - d).total_seconds()))
+                return f"{secs}s ago"
+            except Exception:
+                return ts
+
+        log_rows = "".join(
+            f"<div class='line'><code>{_escape(r['ts'])[11:19]}</code> {_escape(r['message'])}"
+            f"{' <span class=&quot;dim&quot;>' + _escape((r['detail'] or '')[:120]) + '</span>' if r.get('detail') else ''}</div>"
+            for r in summary["activity"]
+        ) or "<div class='sw-empty'>no activity yet</div>"
+
+        agent_meta = (
+            f"<p><b>PID:</b> {a.get('pid') or '-'} &nbsp; <b>Host:</b> {_escape(a.get('hostname') or '-')}"
+            f" &nbsp; <b>UID:</b> {_escape((a.get('uid') or '')[:8]) or '-'}</p>"
+            f"<p class='dim'>{_escape(a.get('workdir') or '')}</p>"
+        )
+        return _base_html("orchestrator") + (
+            f"<div class='sw-card'><h1>Orchestrator {pill}</h1>"
+            f"<p><b>Status:</b> {_escape(status)} {ago if age else ''}</p>"
+            f"<p><b>Last heartbeat:</b> {_rel(last_seen)}</p>"
+            f"<p><b>Current action:</b> {_escape(a.get('status_message') or '-')}</p>"
+            f"<p><b>Run:</b> {_escape(summary['run']['status'])} &mdash; {_escape(summary['run']['question'] or '-')}</p>"
+            f"{agent_meta}</div>"
+            f"<div class='sw-card'><h3>Live activity log <small id='arch-live'></small></h3>"
+            f"<div id='arch-log' class='view' style='max-height:480px'>{log_rows}</div></div>"
+        ) + _end_html() + """
+        <script>
+        function refresh() {
+          fetch('/orchestrator/api').then(r=>r.json()).then(d=>{
+            var a = d.agent;
+            var tag = document.getElementById('arch-live');
+            var log = document.getElementById('arch-log');
+            if (!a) { if(tag) tag.textContent='(unregistered)'; return; }
+            var st = a.status==='active';
+            document.querySelector('h1') && (document.querySelector('h1').outerHTML =
+              '<h1>Orchestrator ' + (st?'<span class="pill ok">active</span>':'<span class="pill bad">stuck</span>') + '</h1>');
+            var rows = (d.activity||[]).map(function(r){
+              return '<div class="line"><code>'+r.ts.slice(11,19)+'</code> '+
+                (r.message||'') + (r.detail?' <span class="dim">'+(r.detail||'').slice(0,120)+'</span>':'') + '</div>';
+            }).join('') || '<div class="sw-empty">no activity yet</div>';
+            if (log) log.innerHTML = rows;
+            if (tag) tag.textContent = (a.status_message||'');
+          });
+        }
+        setInterval(refresh, 5000);
+        </script>
+        """
+
+    @app.get("/orchestrator/api")
+    def orchestrator_api() -> Response:
+        return Response(
+            json.dumps(_orch_summary()),
+            media_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/run", response_class=HTMLResponse)
     def run(request: Request) -> str:

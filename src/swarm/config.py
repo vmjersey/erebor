@@ -72,6 +72,7 @@ class SwarmConfig:
     pricing: dict[str, tuple[float, float]] = field(default_factory=dict)  # model -> (in,out) per 1M tokens
     orchestrator_agent_max: int = 3
     lease_ttl_seconds: float = 240.0
+    orchestrator_stale_seconds: float = 60.0  # how old a heartbeat may be before the dashboard flags the orchestrator as stuck
     max_followup_depth: int = 5
     max_requeues: int = 3  # 0 = unlimited: requeues granted per task before it's given up on
     max_decomposition_tasks: int = 1000  # ceiling for the number of sub-tasks to grow toward; 0 = unlimited
@@ -128,6 +129,7 @@ class AgentConfig:
     tools: dict[str, ToolConfig] = field(default_factory=dict)  # name -> tool definition
     daemon_endpoint: str = "http://127.0.0.1:8000"
     workdir: str = ""  # optional explicit run directory (defaults to the process cwd)
+    pricing: dict[str, tuple[float, float]] = field(default_factory=dict)  # model -> (in,out) per 1M tokens
 
 
 @dataclass
@@ -182,6 +184,7 @@ def load_swarm_config(path: str | Path) -> SwarmConfig:
 
     cfg.orchestrator_agent_max = int(data.get("orchestrator_agent_max", cfg.orchestrator_agent_max))
     cfg.lease_ttl_seconds = float(data.get("lease_ttl_seconds", cfg.lease_ttl_seconds))
+    cfg.orchestrator_stale_seconds = float(data.get("orchestrator_stale_seconds", cfg.orchestrator_stale_seconds))
     cfg.max_followup_depth = int(data.get("max_followup_depth", cfg.max_followup_depth))
     cfg.max_requeues = int(data.get("max_requeues", cfg.max_requeues))
     cfg.max_decomposition_tasks = int(data.get("max_decomposition_tasks", cfg.max_decomposition_tasks))
@@ -243,6 +246,12 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     cfg.tools = parse_tools(data.get("tools", {}) or {})
     cfg.daemon_endpoint = data.get("daemon_endpoint", cfg.daemon_endpoint)
     cfg.workdir = data.get("workdir", cfg.workdir)
+
+    if "pricing" in data:
+        for model, costs in data["pricing"].items():
+            if isinstance(costs, dict):
+                cfg.pricing[model] = (float(costs.get("input", 0.0)), float(costs.get("output", 0.0)))
+
     return cfg
 
 

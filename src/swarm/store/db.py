@@ -102,6 +102,8 @@ class Agent:
     workdir: str = ""      # directory the agent runs from (its identity key)
     hostname: str = ""
     current_type: str = ""  # agent-type of the task the agent is currently working
+    last_seen: str = ""     # ISO timestamp of the agent's most recent heartbeat
+    status_message: str = ""
 
 
 @dataclass
@@ -161,9 +163,18 @@ class TaskStore:
                     uid TEXT,
                     workdir TEXT,
                     hostname TEXT,
-                    created_at TEXT
+                    created_at TEXT,
+                    last_seen TEXT,
+                    status_message TEXT
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_uid ON agents(uid);
+                CREATE TABLE IF NOT EXISTS orchestrator_activity (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT,
+                    level TEXT,
+                    message TEXT,
+                    detail TEXT
+                );
                 CREATE TABLE IF NOT EXISTS run_state (
                     key TEXT PRIMARY KEY,
                     value TEXT
@@ -268,6 +279,10 @@ class TaskStore:
                 self._conn.execute("ALTER TABLE agents ADD COLUMN workdir TEXT")
             if "hostname" not in acols:
                 self._conn.execute("ALTER TABLE agents ADD COLUMN hostname TEXT")
+            if "last_seen" not in acols:
+                self._conn.execute("ALTER TABLE agents ADD COLUMN last_seen TEXT")
+            if "status_message" not in acols:
+                self._conn.execute("ALTER TABLE agents ADD COLUMN status_message TEXT")
             if "workdir" not in acols or "uid" not in acols:
                 self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_uid ON agents(uid)")
             self._conn.commit()
@@ -513,6 +528,14 @@ class TaskStore:
             ).fetchall()
         return [r["depends_on"] for r in rows]
 
+    def get_dependents(self, task_id: int) -> list[int]:
+        """Return the ids of tasks that depend on this task (its children)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT task_id FROM task_dependencies WHERE depends_on=?", (task_id,)
+            ).fetchall()
+        return [r["task_id"] for r in rows]
+
     def add_dependencies(self, task_id: int, parent_ids: Iterable[int]) -> None:
         with self._lock, self._conn:
             for p in parent_ids:
@@ -523,8 +546,31 @@ class TaskStore:
                 )
             self._conn.commit()
 
+    def replace_dependency_parent(self, task_id: int, old_parent_ids: Iterable[int], new_parent_ids: Iterable[int]) -> None:
+        """Drop the given old parent dependencies and add the new ones in one transaction.
+
+        Used when a failed task is replaced by rewrite sub-tasks: tasks that depended on the
+        old task are re-pointed to its replacements (so they wait for the new work to verify).
+        """
+        old = [int(p) for p in old_parent_ids if int(p) != task_id]
+        new = [int(p) for p in new_parent_ids if int(p) != task_id]
+        with self._lock, self._conn:
+            for o in old:
+                self._conn.execute(
+                    "DELETE FROM task_dependencies WHERE task_id=? AND depends_on=?", (task_id, o)
+                )
+            for n in new:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO task_dependencies(task_id, depends_on) VALUES(?,?)", (task_id, n)
+                )
+            self._conn.commit()
+
     def dependencies_satisfied(self, task_id: int) -> bool:
-        """True if the task has no depends_on parents, or all of them are terminal."""
+        """True if the task has no depends_on parents, or ALL of them are verified.
+
+        A task only becomes claimable once every parent it depends on has been verified;
+        a parent that is merely terminal (incomplete/removed) does NOT unblock it.
+        """
         deps = self.get_dependencies(task_id)
         if not deps:
             return True
@@ -533,8 +579,28 @@ class TaskStore:
             rows = self._conn.execute(
                 f"SELECT state FROM tasks WHERE id IN ({marks})", deps
             ).fetchall()
-        states = {r["state"] for r in rows}
-        return bool(states) and states.issubset(set(TERMINAL_STATES))
+        if len(rows) != len(deps):
+            return False  # a parent row is missing; it can never be verified
+        return {r["state"] for r in rows} == {"verified"}
+
+    def unsatisfiable(self, task_id: int) -> bool:
+        """True if the task can never become runnable because at least one of its
+        depends_on parents is permanently dead (incomplete, removed, or missing)."""
+        deps = self.get_dependencies(task_id)
+        if not deps:
+            return False
+        marks = ",".join("?" * len(deps))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id, state FROM tasks WHERE id IN ({marks})", deps
+            ).fetchall()
+        present = {r["id"]: r["state"] for r in rows}
+        for p in deps:
+            if p not in present:
+                return True  # parent row deleted
+            if present[p] in ("incomplete", "removed"):
+                return True
+        return False
 
     def mark_children_generated(self, task_id: int) -> None:
         with self._lock, self._conn:
@@ -542,7 +608,7 @@ class TaskStore:
             self._conn.commit()
 
     def ready_queued(self) -> list[Task]:
-        """Queued tasks whose depends_on parents are all terminal (claimable)."""
+        """Queued tasks whose depends_on parents are all verified (claimable)."""
         return [t for t in self.get_tasks(["queued"]) if self.dependencies_satisfied(t.id)]
 
     def claim_next(self, agent_id: str, ttl_seconds: float = 240.0) -> tuple[Task, str] | None:
@@ -870,6 +936,7 @@ class TaskStore:
             id=r["id"], name=r["name"], agent_type=r["agent_type"], status=r["status"],
             pid=r["pid"], created_at=r["created_at"], uid=r["uid"] or "",
             workdir=r["workdir"] or "", hostname=r["hostname"] or "",
+            last_seen=r["last_seen"] or "", status_message=r["status_message"] or "",
         )
 
     def _live_work_map(self) -> dict[str, dict]:
@@ -908,6 +975,70 @@ class TaskStore:
             a.status = "working"
             a.current_type = cur.get("required_agent_type") or a.agent_type
         return a
+
+    # ---- orchestrator liveness / activity ----
+    def orchestrator_heartbeat(self, uid: str, status: str, message: str, detail: str = "") -> None:
+        """Record an orchestrator heartbeat: refresh its agent row and append an activity line.
+
+        A line is only appended when its message differs from the previous one, so routine
+        liveness pulses (e.g. a per-tick "running") refresh `last_seen` without flooding the log.
+        """
+        now = _now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE agents SET last_seen=?, status_message=?, status=? WHERE uid=? AND agent_type='orchestrator'",
+                (now, message, status, uid),
+            )
+            last = self._conn.execute(
+                "SELECT message FROM orchestrator_activity ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if last is None or last["message"] != message:
+                self._conn.execute(
+                    "INSERT INTO orchestrator_activity(ts, level, message, detail) VALUES(?,?,?,?)",
+                    (now, status, message, detail),
+                )
+            self._conn.execute(
+                "DELETE FROM orchestrator_activity WHERE id NOT IN "
+                "(SELECT id FROM orchestrator_activity ORDER BY id DESC LIMIT 500)"
+            )
+            self._conn.commit()
+
+    def get_orchestrator(self, stale_seconds: float = 60.0) -> dict | None:
+        """The orchestrator agent dict plus a derived liveness status (active|stale|stopped)."""
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT * FROM agents WHERE agent_type='orchestrator' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        if not r:
+            return None
+        a = self._agent_from_row(r)
+        status, seconds = "active", 0.0
+        if a.last_seen:
+            try:
+                from datetime import datetime, timezone
+
+                age = datetime.now(timezone.utc) - datetime.fromisoformat(a.last_seen)
+                seconds = max(0.0, age.total_seconds())
+                if seconds > stale_seconds:
+                    status = "stale"
+            except (TypeError, ValueError):
+                status = "stale"
+        else:
+            status = "stopped"
+        return {
+            "id": a.id, "uid": a.uid, "name": a.name, "agent_type": a.agent_type,
+            "pid": a.pid, "workdir": a.workdir, "hostname": a.hostname,
+            "status": status, "last_seen": a.last_seen, "status_message": a.status_message,
+            "age_seconds": seconds, "stale_seconds": stale_seconds,
+        }
+
+    def get_orchestrator_activity(self, limit: int = 200) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, level, message, detail FROM orchestrator_activity ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [{"ts": r["ts"], "level": r["level"], "message": r["message"], "detail": r["detail"]} for r in reversed(rows)]
 
     @staticmethod
     def _row_to_task(r: sqlite3.Row) -> Task:

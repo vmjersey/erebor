@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone, timedelta
 
 import pytest
@@ -107,3 +108,75 @@ def test_queue_shows_requeue_count(client):
     assert r.status_code == 200
     assert "Requeues" in r.text
     assert ">2</td>" in r.text
+
+
+def test_sidebar_counts_waiting_vs_blocked(client):
+    tc, store = client
+    store.add_task("Ready1", "d", None, 0, "queued", "a")
+    store.add_task("Ready2", "d", None, 0, "queued", "a")
+    parent = store.add_task("P", "d", None, 0, "running", "a")
+    blocked = store.add_task("Blocked", "d", None, 0, "queued", "a")
+    store.add_dependencies(blocked.id, [parent.id])
+
+    r = tc.get("/")
+    assert r.status_code == 200
+    assert "Waiting" in r.text
+    # 2 ready queued tasks are "waiting", 1 queued task is "blocked"
+    m = re.search(r"sw-stat-label'>Waiting</span><span class='sw-stat-value [a-z]*'>(\d+)</span>", r.text)
+    assert m and m.group(1) == "2"
+    m = re.search(r"sw-stat-label'>Blocked</span><span class='sw-stat-value [a-z]*'>(\d+)</span>", r.text)
+    assert m and m.group(1) == "1"
+
+
+def test_queue_marks_blocked_forever_with_dead_parent(client):
+    tc, store = client
+    parent = store.add_task("DeadParent", "desc", None, 0, "incomplete", "orchestrator")
+    child = store.add_task("Child", "depends", None, 0, "queued", "agent")
+    store.add_dependencies(child.id, [parent.id])
+
+    r = tc.get("/")
+    assert r.status_code == 200
+    assert "DeadParent" in r.text  # the dead parent shows as the blocker
+    assert "never runs" in r.text  # permanently-blocked task is flagged
+    # and a merely-waiting task (parent still runnable) is just "blocked", not "never runs"
+    p2 = store.add_task("LiveParent", "desc", None, 0, "running", "agent")
+    c2 = store.add_task("Child2", "depends", None, 0, "queued", "agent")
+    store.add_dependencies(c2.id, [p2.id])
+    r2 = tc.get("/")
+    assert "queued<br/>(blocked)" in r2.text
+    assert r2.text.count("never runs") == 1
+
+
+def test_orchestrator_page_shows_status_and_activity(client):
+    tc, store = client
+    store.register_agent("orchestrator", "orchestrator", pid=9, workdir="/tmp", hostname="h", uid="orch-1")
+    store.orchestrator_heartbeat("orch-1", "verifying", "verifying task #3", "title")
+
+    r = tc.get("/orchestrator")
+    assert r.status_code == 200
+    assert "verifying task #3" in r.text
+    assert "active" in r.text
+    assert "/orchestrator/api" in r.text
+
+    r2 = tc.get("/orchestrator/api")
+    data = r2.json()
+    assert data["agent"]["status"] == "active"
+    assert data["agent"]["status_message"] == "verifying task #3"
+
+    r3 = tc.get("/")
+    assert "/orchestrator" in r3.text  # nav tab present
+
+
+def test_orchestrator_page_stale_when_heartbeat_old(client):
+    from datetime import datetime, timedelta, timezone
+
+    tc, store = client
+    store.register_agent("orchestrator", "orchestrator", uid="orch-1")
+    old = (datetime.now(timezone.utc) - timedelta(seconds=300)).isoformat()
+    store._conn.execute("UPDATE agents SET last_seen=? WHERE uid=?", (old, "orch-1"))
+    store._conn.commit()
+
+    r = tc.get("/orchestrator")
+    assert r.status_code == 200
+    assert "stuck" in r.text
+    assert tc.get("/orchestrator/api").json()["agent"]["status"] == "stale"

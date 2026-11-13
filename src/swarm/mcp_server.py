@@ -38,6 +38,7 @@ def _task_dict(t: Task, store: TaskStore | None = None) -> dict[str, Any]:
     if store is not None:
         d["dependencies"] = store.get_dependencies(t.id)
         d["ready"] = store.dependencies_satisfied(t.id)
+        d["unsatisfiable"] = store.unsatisfiable(t.id)
     return d
 
 
@@ -53,6 +54,8 @@ def _agent_dict(a: Agent) -> dict[str, Any]:
         "hostname": a.hostname,
         "current_type": a.current_type or a.agent_type,
         "created_at": a.created_at,
+        "last_seen": a.last_seen,
+        "status_message": a.status_message,
     }
 
 
@@ -275,6 +278,11 @@ class SwarmServer:
             self.store.add_dependencies(task_id, parent_ids)
             return json.dumps({"ok": True})
 
+        @s.tool(name="replace_dependencies", description="Orchestrator: swap a task's parent dependencies (drop old parents, add new ones). Used when a failed task is replaced by rewrite sub-tasks.")
+        def replace_dependencies(task_id: int, old_parent_ids: list[int], new_parent_ids: list[int]) -> str:
+            self.store.replace_dependency_parent(task_id, old_parent_ids, new_parent_ids)
+            return json.dumps({"ok": True})
+
         @s.tool(name="set_children_generated", description="Orchestrator: mark a task as already expanded into sub-tasks (idempotent).")
         def set_children_generated(task_id: int) -> str:
             self.store.mark_children_generated(task_id)
@@ -307,6 +315,11 @@ class SwarmServer:
             a = self.store.register_agent(name, agent_type, pid=pid, workdir=workdir, hostname=hostname, uid=agent_uid)
             return json.dumps({"ok": True, "agent": _agent_dict(a)})
 
+        @s.tool(name="orchestrator_heartbeat", description="Orchestrator: report liveness and the action it is currently performing.")
+        def orchestrator_heartbeat(uid: str, status: str, message: str, detail: str = "") -> str:
+            self.store.orchestrator_heartbeat(uid, status, message, detail)
+            return json.dumps({"ok": True})
+
         @s.tool(name="get_task_detail", description="Full detail for a task: state, result, activity timeline, transcript, artefacts.")
         def get_task_detail(task_id: int) -> str:
             detail = self.store.task_detail(task_id)
@@ -325,6 +338,13 @@ class SwarmServer:
         @s.resource("swarm://agents", name="agents", description="Registered agent harnesses.", mime_type="application/json")
         def agents() -> str:
             return json.dumps([_agent_dict(a) for a in self.store.get_agents()])
+
+        @s.resource("swarm://orchestrator", name="orchestrator", description="Orchestrator liveness status and recent activity.", mime_type="application/json")
+        def orchestrator() -> str:
+            return json.dumps({
+                "agent": self.store.get_orchestrator(),
+                "activity": self.store.get_orchestrator_activity(),
+            })
 
         @s.resource("swarm://run", name="run", description="Run status, question, and report link.", mime_type="application/json")
         def run() -> str:

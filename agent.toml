@@ -37,6 +37,16 @@ timeout = 60            # per-request timeout (seconds); prevents hangs on unres
 max_retries = 1
 # max_output_tokens = 8192   # cap output tokens per completion (default 8192; too low truncates mid-sentence)
 
+# Per-model pricing (USD per 1M tokens), used to estimate cost when the API doesn't
+# return one. Lookup order: this table -> built-in defaults -> "*" fallback.
+[pricing."gpt-4o-mini"]
+input = 0.15
+output = 0.60
+
+[pricing."deepseek/deepseek-flash"]
+input = 0.06
+output = 0.28
+
 # ---------------------------------------------------------------------------
 # Agent-type definitions. Tools available: web_search, arxiv_search, read,
 # write, execute, plus any configured under [tools.*].

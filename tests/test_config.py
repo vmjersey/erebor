@@ -9,6 +9,7 @@ vector_db = { path = "vs" }
 sqlite_path = "db.sqlite"
 orchestrator_agent_max = 5
 max_requeues = 2
+orchestrator_stale_seconds = 30
 
 [llm]
 api_key = "sk-test"
@@ -53,6 +54,7 @@ def test_load_swarm_config(tmp_path):
     assert cfg.budget.max_money == 0.5
     assert cfg.orchestrator_agent_max == 5
     assert cfg.max_requeues == 2
+    assert cfg.orchestrator_stale_seconds == 30
     assert cfg.pricing["gpt-test"] == (2.0, 8.0)
     assert cfg.mcp.port == 9001
     assert cfg.dashboard.port == 9002
@@ -68,6 +70,10 @@ daemon_endpoint = "http://127.0.0.1:9001/mcp"
 api_key = "sk-agent"
 model = "gpt-agent"
 
+[pricing."gpt-agent"]
+input = 1.25
+output = 5.0
+
 [[agent_types]]
 id = "research"
 name = "Research"
@@ -81,6 +87,7 @@ tools = ["web_search"]
     assert cfg.max_loop_iterations == 4
     assert cfg.agent_types[0].id == "research"
     assert cfg.agent_types[0].tools == ["web_search"]
+    assert cfg.pricing["gpt-agent"] == (1.25, 5.0)
 
 
 def test_load_problem(tmp_path):

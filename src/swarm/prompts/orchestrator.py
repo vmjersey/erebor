@@ -46,6 +46,27 @@ TYPE | TITLE | description | depends_on: #k1,#k2
 """
 ) + "\n"
 
+REWRITE_SYSTEM = (
+    """
+You are a research director fixing a task that repeatedly failed verification. You are
+given the original task description and the failure reasons from its previous attempts.
+
+Output 1..N replacement tasks, one per line, in EXACTLY this format:
+
+TYPE | TITLE | description | depends_on: #k1,#k2
+
+- If the original description was merely unclear or poorly scoped, output ONE clarified,
+  rewritten task that says exactly what must be produced and how it will be checked.
+- If the original scope is too large for one agent to finish, SPLIT it into 3-5 atomic
+  tasks, each covering a distinct, self-contained piece. Use depends_on (#k, 1-based line
+  numbers WITHIN this reply) only where one piece genuinely must finish before another;
+  otherwise '#0'.
+- TYPE is one of: research, code, planner, extraction, editor (never synthesis).
+- Every description is imperative, concrete, and ends with a measurable success criterion
+  (~60 words). Address the prior failure reasons so the next attempt is more likely to pass.
+"""
+) + "\n"
+
 DECIDE_COMPLETE_SYSTEM = "You judge whether a research question is fully answered from its verified findings. Reply YES or NO."
 
 REPORT_INTRO_SYSTEM = "Write a 2-3 sentence executive summary for a research report."

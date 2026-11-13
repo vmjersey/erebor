@@ -9,5 +9,6 @@ from .orchestrator import (  # noqa: F401
     DECOMPOSE_SYSTEM,
     EXPAND_SYSTEM,
     REPORT_INTRO_SYSTEM,
+    REWRITE_SYSTEM,
     VERIFY_SYSTEM,
 )
