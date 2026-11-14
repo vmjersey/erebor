@@ -46,9 +46,9 @@ def test_requeue_only_for_completed_or_failed(tmp_path):
 def test_reset_stuck_running(tmp_path):
     audit = AuditLog(tmp_path / "audit.jsonl")
     store = TaskStore(tmp_path / "t.db", audit=audit)
-    # a running task owned by a dead agent (lapsed lease)
+    # a running task owned by a dead agent (expired lease)
     t1 = store.add_task("T1", "desc", None, 0, "queued", "o")
-    g1, _ = store.claim_next("dead-agent", ttl_seconds=5)
+    store.claim_next("dead-agent", ttl_seconds=-5)  # lease already lapsed
     # a queued task that must be left alone
     t2 = store.add_task("T2", "desc", None, 0, "queued", "o")
 
@@ -58,6 +58,13 @@ def test_reset_stuck_running(tmp_path):
     assert store.get_task(t1.id).lease_owner is None
     assert store.get_task(t1.id).lease_until is None
     assert store.get_task(t2.id).state == "queued"  # untouched
+
+    # a running task with a LIVE lease (surviving agent): preserved across a reset
+    store.claim_next("alive-agent", ttl_seconds=300)  # adopts t1 with a fresh live lease
+    assert store.get_task(t1.id).state == "running"
+    assert store.reset_stuck_running() == []
+    assert store.get_task(t1.id).state == "running"  # live agent's work kept
+    assert store.get_task(t1.id).lease_owner == "alive-agent"
 
     lines = audit.path.read_text().strip().splitlines()
     assert any("fresh-start reset" in line for line in lines)
@@ -353,15 +360,15 @@ def test_give_up_requeued_over_cap(tmp_path):
 
     n = store.give_up_requeued_over_cap(2)
     assert n == 2
-    assert store.get_task(over.id).state == "incomplete"
-    assert store.get_task(running.id).state == "incomplete"
+    assert store.get_task(over.id).state == "failed"
+    assert store.get_task(running.id).state == "failed"
     assert store.get_task(at_cap.id).state == "queued"
     assert store.get_task(under.id).state == "queued"
     assert store.get_task(verified.id).state == "verified"
     # a verdict explaining the give-up is recorded on each swept task
     for tid in (over.id, running.id):
         verdicts = store.get_verdicts(tid)
-        assert any(v["decision"] == "incomplete" and "gave up" in v["note"] for v in verdicts)
+        assert any(v["decision"] == "failed" and "gave up" in v["note"] for v in verdicts)
 
 
 def test_give_up_requeued_over_cap_unlimited_noop(tmp_path):
@@ -431,7 +438,7 @@ def test_dependencies_require_verified_parents(tmp_path):
 
 def test_incomplete_or_removed_parent_never_unblocks(tmp_path):
     store = TaskStore(tmp_path / "t.db")
-    for dead in ("incomplete", "removed"):
+    for dead in ("incomplete", "removed", "failed"):
         parent = store.add_task(f"P-{dead}", "desc", None, 0, dead, "o")
         child = store.add_task(f"C-{dead}", "desc", None, 0, "queued", "o")
         store.add_dependencies(child.id, [parent.id])
@@ -440,8 +447,19 @@ def test_incomplete_or_removed_parent_never_unblocks(tmp_path):
         assert not store.dependencies_satisfied(child.id)
         assert store.unsatisfiable(child.id)
         assert child.id not in {t.id for t in store.ready_queued()}
-        # no cascade: the child stays queued (blocked forever), not auto-marked incomplete
+        # no cascade: the child stays queued (blocked forever), not auto-marked failed
         assert store.get_task(child.id).state == "queued"
+
+
+def test_get_followups(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    orig = store.add_task("Orig", "d", None, 0, "failed", "o")
+    f1 = store.add_task("[incomplete] Orig", "d", None, 0, "queued", "orchestrator", followup_of=orig.id)
+    f2 = store.add_task("[incomplete] [incomplete] Orig", "d", None, 0, "queued", "orchestrator", followup_of=f1.id)
+
+    assert store.get_followups(orig.id) == [f1.id]
+    assert store.get_followups(f1.id) == [f2.id]
+    assert store.get_followups(f2.id) == []
 
 
 def test_unsatisfiable_when_parent_deleted(tmp_path):

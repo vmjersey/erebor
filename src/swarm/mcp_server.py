@@ -12,8 +12,11 @@ from mcp.server.mcpserver import MCPServer
 
 from .config import AgentType
 from .llm import DEFAULT_PRICING, Budget
+from .logging import get_logger
 from .store.db import Agent, Task, TaskStore
 from .store.vectors import VectorStore
+
+log = get_logger()
 
 
 def _task_dict(t: Task, store: TaskStore | None = None) -> dict[str, Any]:
@@ -39,6 +42,7 @@ def _task_dict(t: Task, store: TaskStore | None = None) -> dict[str, Any]:
         d["dependencies"] = store.get_dependencies(t.id)
         d["ready"] = store.dependencies_satisfied(t.id)
         d["unsatisfiable"] = store.unsatisfiable(t.id)
+        d["followups"] = store.get_followups(t.id)
     return d
 
 
@@ -122,11 +126,22 @@ class SwarmServer:
             t = self.store.set_result(task_id, result)
             if not t:
                 return json.dumps({"ok": False, "error": "no such task"})
-            self.store.transition(task_id, "completed", actor="agent")
+            try:
+                self.store.transition(task_id, "completed", actor="agent")
+            except ValueError:
+                # The task is no longer running (e.g. it was reset/requeued while the agent
+                # worked): report it clearly instead of crashing the tool call.
+                cur = self.store.get_task(task_id)
+                state = cur.state if cur else "?"
+                log.warning("submit_result: task %s not running (state=%s); rejecting", task_id, state)
+                return json.dumps({"ok": False, "error": f"task not running (state={state})"})
             if self.vectors is not None:
-                cid = f"task-{task_id}"
-                self.vectors.upsert(cid, f"{t.description}\n===RESULT===\n{result}", {"task_id": task_id})
-                self.store.register_embedding(task_id, cid)
+                try:
+                    cid = f"task-{task_id}"
+                    self.vectors.upsert(cid, f"{t.description}\n===RESULT===\n{result}", {"task_id": task_id})
+                    self.store.register_embedding(task_id, cid)
+                except Exception as exc:  # noqa: BLE001 - embedding must never block a completed result
+                    log.warning("submit_result: embedding failed for task %s (%s); result still saved", task_id, type(exc).__name__)
             return json.dumps({"ok": True, "task_id": task_id})
 
         @s.tool(name="renew_lease", description="Renew an agent's lease on a task it is still working on.")
@@ -142,12 +157,18 @@ class SwarmServer:
                 content = "".join(t["delta"] for t in (detail["transcript"] if detail else [])).strip()
             if content:
                 self.store.save_artefact(task_id, "partial_result.md", content, "markdown", base_dir=self.artefacts_path)
-            self.store.release_task(task_id, actor=actor)
+            try:
+                self.store.release_task(task_id, actor=actor)
+            except ValueError:
+                log.warning("release_task: task %s no longer running (state already moved)", task_id)
             return json.dumps({"ok": True})
 
         @s.tool(name="mark_failed", description="Mark a running task as failed.")
         def mark_failed(task_id: int, detail: str = "") -> str:
-            self.store.transition(task_id, "failed", actor="agent", detail=detail)
+            try:
+                self.store.transition(task_id, "failed", actor="agent", detail=detail)
+            except ValueError:
+                log.warning("mark_failed: task %s not in a failable state (state already moved)", task_id)
             return json.dumps({"ok": True})
 
         @s.tool(name="add_verdict", description="Record why a task was reviewed (verified, requeued, incomplete, or failed) on its verdict history.")
@@ -237,9 +258,23 @@ class SwarmServer:
             self.store.transition(task_id, "verified", actor="orchestrator")
             return json.dumps({"ok": True})
 
-        @s.tool(name="mark_incomplete", description="Orchestrator: mark a completed task as incomplete (a follow-up task now carries the remaining work).")
+        @s.tool(name="mark_incomplete", description="Orchestrator: mark a completed task as incomplete (a follow-up task carries the remaining work; the original is then failed once replaced).")
         def mark_incomplete(task_id: int) -> str:
             t = self.store.transition(task_id, "incomplete", actor="orchestrator", detail="judged incomplete")
+            return json.dumps({"ok": True, "state": t.state if t else None})
+
+        @s.tool(name="fail_task", description="Orchestrator: move a completed/incomplete task to the terminal `failed` state (it was superseded by replacement sub-tasks or given up after max requeues).")
+        def fail_task(task_id: int) -> str:
+            cur = self.store.get_task(task_id)
+            if not cur:
+                return json.dumps({"ok": False, "error": "no such task"})
+            if cur.state == "failed":
+                return json.dumps({"ok": True, "state": "failed"})
+            try:
+                t = self.store.transition(task_id, "failed", actor="orchestrator", detail="superseded / gave up")
+            except ValueError as exc:
+                log.warning("fail_task: task %s not failable (state=%s): %s", task_id, cur.state, exc)
+                return json.dumps({"ok": False, "error": str(exc)})
             return json.dumps({"ok": True, "state": t.state if t else None})
 
         @s.tool(name="requeue_task", description="Orchestrator: requeue a completed/failed task (optionally clearing its result).")
@@ -272,6 +307,10 @@ class SwarmServer:
         def create_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, followup_of: int | None = None) -> str:
             t = self.store.add_task(title, description, required_agent_type or None, priority, "queued", "orchestrator", followup_of=followup_of)
             return json.dumps({"ok": True, "task": _task_dict(t)})
+
+        @s.tool(name="get_dependents", description="Orchestrator: ids of tasks that depend on this task (its children).")
+        def get_dependents(task_id: int) -> str:
+            return json.dumps(self.store.get_dependents(task_id))
 
         @s.tool(name="add_dependencies", description="Orchestrator: record that a task depends on other tasks (its parents).")
         def add_dependencies(task_id: int, parent_ids: list[int]) -> str:

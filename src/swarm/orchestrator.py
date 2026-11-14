@@ -227,9 +227,9 @@ class Orchestrator:
                     n = int(t.get("requeue_count", 0) or 0)
                     max_requeues = int(self.cfg.max_requeues or 0)
                     if max_requeues and n >= max_requeues:
-                        # Requeued too many times: give up (terminal), never re-claimed.
-                        await c.tool("mark_incomplete", task_id=t["id"])
-                        await c.tool("add_verdict", task_id=t["id"], decision="incomplete", note=f"requeued {n} times (max {max_requeues}); gave up: {note}")
+                        # Requeued too many times: give up (terminal failed), never re-claimed.
+                        await c.tool("fail_task", task_id=t["id"])
+                        await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"requeued {n} times (max {max_requeues}); gave up: {note}")
                         await self._act(c, t["id"], "verify", f"gave up after {n} requeues (max {max_requeues})", note)
                         log.warning("gave up on task %s after %s requeues (max %s)", t["id"], n, max_requeues)
                         await self._replace_failed_task(c, t)
@@ -244,8 +244,8 @@ class Orchestrator:
                     max_depth = int(self.cfg.max_followup_depth or 0)
                     if t.get("final_retry"):
                         # Already had its final retry; stop the follow-up chain here.
-                        await c.tool("mark_incomplete", task_id=t["id"])
-                        await c.tool("add_verdict", task_id=t["id"], decision="incomplete", note=f"gave up after final retry (max follow-up depth {max_depth} reached): {note}")
+                        await c.tool("fail_task", task_id=t["id"])
+                        await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"gave up after final retry (max follow-up depth {max_depth} reached): {note}")
                         await self._act(c, t["id"], "verify", f"stopped after final retry (max follow-up depth {max_depth})", note)
                         log.warning("stopped task %s after final retry (depth %s)", t["id"], depth)
                     elif depth < max_depth:
@@ -256,14 +256,19 @@ class Orchestrator:
                             f"\nPrior partial result from the last agent:\n{prior[-4000:] or '(none)'}\n"
                             f"\nOriginal description:\n{t['description']}"
                         )
-                        await c.tool(
+                        await c.tool("mark_incomplete", task_id=t["id"])
+                        res = await c.tool(
                             "create_task", title=f"[incomplete] {t['title']}", description=new_desc,
                             priority=t["priority"], followup_of=t["id"],
                         )
-                        await c.tool("mark_incomplete", task_id=t["id"])
-                        await c.tool("add_verdict", task_id=t["id"], decision="incomplete", note=note)
-                        await self._act(c, t["id"], "verify", "marked incomplete and created follow-up task (orchestrator)", note)
-                        log.warning("marked task %s incomplete and created follow-up (depth %s of %s)", t["id"], depth, max_depth)
+                        info = _loads(res) or {}
+                        followup_id = (info.get("task") or {}).get("id")
+                        await c.tool("fail_task", task_id=t["id"])
+                        await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"judged incomplete; follow-up #{followup_id} created: {note}")
+                        await self._act(c, t["id"], "verify", "marked failed and created follow-up task (orchestrator)", note)
+                        log.warning("marked task %s failed and created follow-up (depth %s of %s)", t["id"], depth, max_depth)
+                        if followup_id:
+                            await self._rewire_dependents(c, t["id"], [followup_id])
                     else:
                         # At max depth, not yet final-retried: one last requeue of the same task.
                         await c.tool("mark_final_retry", task_id=t["id"], new_description=self._clarified(t, note))
@@ -277,11 +282,14 @@ class Orchestrator:
             if t["state"] == "failed":
                 n = int(t.get("requeue_count", 0) or 0)
                 max_requeues = int(self.cfg.max_requeues or 0)
+                if t.get("followups"):
+                    # A superseded original (already replaced by follow-up/rewrite sub-tasks):
+                    # the replacements carry the work, so never requeue the dead original.
+                    continue
                 if max_requeues and n >= max_requeues:
-                    # Already requeued up to the cap: give up (terminal), never re-claimed.
-                    await c.tool("mark_incomplete", task_id=t["id"])
-                    await c.tool("add_verdict", task_id=t["id"], decision="incomplete", note=f"task failed after being requeued {n} times (max {max_requeues}); gave up")
+                    # Already requeued up to the cap: give up (terminal failed), never re-claimed.
                     await self._act(c, t["id"], "verify", f"gave up on failed task #{t['id']} after {n} requeues (max {max_requeues})")
+                    await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"task failed after being requeued {n} times (max {max_requeues}); gave up")
                     console(f"failure handled: gave up on #{t['id']} after {n} requeues (max {max_requeues})")
                     log.warning("gave up on failed task %s after %s requeues (max %s)", t["id"], n, max_requeues)
                     await self._replace_failed_task(c, t)
@@ -294,7 +302,7 @@ class Orchestrator:
 
         # 4. Completion / final report
         def _effectively_done(t: dict) -> bool:
-            if t["state"] in ("verified", "removed", "incomplete"):
+            if t["state"] in ("verified", "removed", "failed", "incomplete"):
                 return True
             # A queued task whose parents can never be verified (e.g. a parent was given up
             # on as incomplete) will never be claimable; count it as done so the run can
@@ -572,19 +580,30 @@ class Orchestrator:
             if parents:
                 await c.tool("add_dependencies", task_id=tid, parent_ids=sorted(parents))
         # re-wire dependents of the failed task onto the replacements
+        await self._rewire_dependents(c, orig["id"], new_ids)
+
+    async def _rewire_dependents(self, c: SwarmClient, old_task_id: int, new_ids: list[int]) -> None:
+        """Re-point every task that depended on `old_task_id` onto the replacement `new_ids`.
+
+        Used when a task is marked incomplete but replacement work was spawned (a follow-up
+        or rewrite sub-tasks): its dependents then wait for the replacements to verify instead
+        of being permanently blocked by the dead parent.
+        """
+        if not new_ids:
+            return
         try:
-            tasks = _loads(await c.resource("swarm://tasks")) or []
+            dependents = _loads(await c.tool("get_dependents", task_id=old_task_id)) or []
         except Exception:  # noqa: BLE001
-            tasks = []
-        dependents = [td for td in tasks if orig["id"] in (td.get("dependencies") or [])]
+            log.warning("get_dependents failed for task %s; re-wiring skipped", old_task_id)
+            return
         for td in dependents:
             try:
-                await c.tool("replace_dependencies", task_id=td["id"], old_parent_ids=[orig["id"]], new_parent_ids=new_ids)
+                await c.tool("replace_dependencies", task_id=int(td), old_parent_ids=[old_task_id], new_parent_ids=new_ids)
             except Exception as exc:  # noqa: BLE001
-                log.warning("failed to re-wire dependents of task %s: %s", td["id"], exc)
+                log.warning("failed to re-wire dependents of task %s: %s", td, exc)
         if dependents:
-            console(f"re-wired {len(dependents)} dependent(s) of #{orig['id']} onto {len(new_ids)} replacement task(s)")
-            log.info("re-wired dependents of task %s onto replacements %s", orig["id"], new_ids)
+            console(f"re-wired {len(dependents)} dependent(s) of #{old_task_id} onto replacement(s) {new_ids}")
+            log.info("re-wired dependents of task %s onto replacements %s", old_task_id, new_ids)
 
     def _decide_complete(self) -> bool:
         if not self.llm:

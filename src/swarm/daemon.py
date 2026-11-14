@@ -107,12 +107,17 @@ class Daemon:
         uvicorn.run(app, host=self.cfg.dashboard.host, port=self.cfg.dashboard.port, log_level="warning")
 
     def _sweep_over_requeued(self) -> int:
-        """Give up on queued tasks whose requeue tally exceeds max_requeues, at startup."""
+        """Give up on tasks whose requeue tally exceeds max_requeues, at startup; also resolve
+        any stale `incomplete` marker left behind by a crash back to the terminal `failed`."""
         n = self.store.give_up_requeued_over_cap(int(self.cfg.max_requeues or 0))
         if n:
             console(f"swarm-daemon: gave up on {n} task(s) over the requeue cap ({self.cfg.max_requeues})")
-            log.warning("startup sweep: %s queued task(s) over requeue cap marked incomplete", n)
-        return n
+            log.warning("startup sweep: %s queued task(s) over requeue cap marked failed", n)
+        resolved = self.store.resolve_stale_incomplete()
+        if resolved:
+            console(f"swarm-daemon: resolved {resolved} stale incomplete task(s) to failed")
+            log.warning("startup sweep: %s stale incomplete task(s) marked failed", resolved)
+        return n + resolved
 
     def run(self) -> None:
         # Give up on over-requeued queued tasks before anything can claim them.

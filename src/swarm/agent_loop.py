@@ -183,7 +183,9 @@ class AgentHarness:
                 # Closing with finished work in hand: hand it off as an artefact, don't mark complete.
                 console(f"swarm-agent {self.name}: closing; releasing #{tid} with work for another agent")
             else:
-                await c.tool("submit_result", task_id=tid, result=result_text)
+                resp = _loads(await c.tool("submit_result", task_id=tid, result=result_text))
+                if not (resp or {}).get("ok", True):
+                    raise RuntimeError((resp or {}).get("error") or "submit_result rejected")
                 submitted = True
                 console(f"swarm-agent {self.name}: completed #{tid} in {elapsed:.1f}s")
                 log.info("agent %s completed task %s", self.name, tid)

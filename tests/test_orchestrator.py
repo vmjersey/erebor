@@ -202,12 +202,12 @@ def test_incomplete_verify_creates_marked_followup(server_env):
     assert "missing the evidence section and a conclusion" in follow.description
     # the prior agent's partial result is embedded too
     assert "sufficiently detailed result body" in follow.description
-    # the original task is marked incomplete in the queue, not left completed
+    # the original task is marked failed (terminal, superseded) in the queue, not left completed
     orig = store.get_task(t.id)
-    assert orig.state == "incomplete"
+    assert orig.state == "failed"
     # the incompleteness reason is recorded in the original task's verdict history
     verdicts = store.get_verdicts(t.id)
-    assert any(v["decision"] == "incomplete" and "missing the evidence" in v["note"] for v in verdicts)
+    assert any(v["decision"] == "failed" and "missing the evidence" in v["note"] for v in verdicts)
 
 
 def test_followup_chain_capped_with_final_retry(server_env):
@@ -229,7 +229,7 @@ def test_followup_chain_capped_with_final_retry(server_env):
             store.transition(fu.id, "completed", "agent")
 
         async with SwarmClient(url).connect() as c:
-            await orch._tick(c)  # orig -> follow-up A (depth 1), orig incomplete
+            await orch._tick(c)  # orig -> follow-up A (depth 1), orig failed
             for _ in range(6):  # complete + re-verify each follow-up until the chain stops
                 queued = store.get_tasks(["queued"])
                 if not queued:
@@ -243,8 +243,8 @@ def test_followup_chain_capped_with_final_retry(server_env):
     assert len(all_tasks) == 3, f"expected chain to stop at 3, got {len(all_tasks)}"
     a = next(t for t in all_tasks if t.followup_of == orig.id)
     b = next(t for t in all_tasks if t.followup_of == a.id)
-    assert a.state == "incomplete"
-    assert b.state == "incomplete"
+    assert a.state == "failed"   # superseded by its follow-up B
+    assert b.state == "failed"   # final retry exhausted -> terminal failed
     assert b.final_retry == 1  # it got the one final retry, then stopped
     # the follow-up was seeded with the parent's partial result
     assert "A real, sufficiently detailed result body" in a.resume_context
@@ -389,8 +389,8 @@ def test_verify_records_reason_history(server_env):
 
     asyncio.run(_driver())
     verdicts = store.get_verdicts(t.id)
-    assert verdicts and verdicts[0]["decision"] == "incomplete"
-    assert verdicts[0]["note"] == "missing citations to back the claim"
+    assert verdicts and verdicts[0]["decision"] == "failed"
+    assert "missing citations to back the claim" in verdicts[0]["note"]
 
 
 def test_result_snippet_keeps_head_and_tail():
@@ -469,7 +469,7 @@ def test_verify_retries_on_transient_error(server_env):
     assert calls == 2
 
 
-def test_requeue_cap_marks_task_incomplete(server_env):
+def test_requeue_cap_marks_task_failed(server_env):
     port = server_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
     store = server_env["store"]
@@ -496,18 +496,18 @@ def test_requeue_cap_marks_task_incomplete(server_env):
             _recomplete(orig.id)
             await orch._tick(c)
             assert store.get_task(orig.id).requeue_count == 2
-            # 3rd completion: count 2 >= 2 -> give up (incomplete), no further requeue
+            # 3rd completion: count 2 >= 2 -> give up (failed), no further requeue
             _recomplete(orig.id)
             await orch._tick(c)
             assert store.get_task(orig.id).requeue_count == 2
 
     asyncio.run(_driver())
     final = store.get_task(orig.id)
-    assert final.state == "incomplete"
-    # agents refuse to work on incomplete items: it's terminal and never claimable
+    assert final.state == "failed"
+    # agents refuse to work on failed (terminal) items: it's never claimable
     assert orig.id not in {t.id for t in store.ready_queued()}
     verdicts = store.get_verdicts(orig.id)
-    assert any(v["decision"] == "incomplete" and "gave up" in v["note"] for v in verdicts)
+    assert any(v["decision"] == "failed" and "gave up" in v["note"] for v in verdicts)
 
 
 def test_failed_task_requeued_below_cap(server_env):
@@ -551,10 +551,10 @@ def test_failed_task_requeue_capped(server_env):
 
     asyncio.run(_driver())
     final = store.get_task(t.id)
-    assert final.state == "incomplete"  # at the cap, failed task is given up, not requeued
+    assert final.state == "failed"  # at the cap, failed task is given up (terminal failed), not requeued
     assert t.id not in {x.id for x in store.ready_queued()}
     verdicts = store.get_verdicts(t.id)
-    assert any(v["decision"] == "incomplete" and "gave up" in v["note"] for v in verdicts)
+    assert any(v["decision"] == "failed" and "gave up" in v["note"] for v in verdicts)
 
 
 def test_requeue_cap_rewrites_and_splits(server_env):
@@ -589,7 +589,7 @@ def test_requeue_cap_rewrites_and_splits(server_env):
             await orch._tick(c)  # give up + rewrite
 
     asyncio.run(_driver())
-    assert store.get_task(orig.id).state == "incomplete"
+    assert store.get_task(orig.id).state == "failed"
     rewrites = [x for x in store.get_tasks(["queued"]) if x.followup_of == orig.id]
     assert len(rewrites) == 2
     assert all(r.title.startswith(f"{orig.id}.") for r in rewrites)
@@ -629,7 +629,7 @@ def test_requeue_cap_giveup_no_llm_fallback(server_env):
             await orch._tick(c)
 
     asyncio.run(_driver())
-    assert store.get_task(orig.id).state == "incomplete"
+    assert store.get_task(orig.id).state == "failed"
     rewrites = [x for x in store.get_tasks(["queued"]) if x.followup_of == orig.id]
     assert len(rewrites) == 1
     assert "REPLACES failed task" in rewrites[0].description
@@ -663,7 +663,7 @@ def test_rewrite_bounded_by_followup_depth(server_env):
             await orch._tick(c)  # give up; rewrite skipped at depth cap
 
     asyncio.run(_driver())
-    assert store.get_task(orig.id).state == "incomplete"
+    assert store.get_task(orig.id).state == "failed"
     assert not [x for x in store.get_tasks(["queued"]) if x.followup_of == orig.id]
 
 
@@ -686,7 +686,7 @@ def test_crash_loop_giveup_rewrites(server_env):
             await orch._tick(c)
 
     asyncio.run(_driver())
-    assert store.get_task(t.id).state == "incomplete"
+    assert store.get_task(t.id).state == "failed"
     rewrites = [x for x in store.get_tasks(["queued"]) if x.followup_of == t.id]
     assert len(rewrites) == 1
 
@@ -713,3 +713,65 @@ def test_orchestrator_heartbeats_while_verifying(server_env):
     assert o["status_message"] == "verifying task #1"  # last action the orchestrator reported
     messages = [a["message"] for a in store.get_orchestrator_activity()]
     assert "verifying task #1" in messages
+
+
+def test_incomplete_followup_rewires_dependents(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    orig = _make_completed(store, title="Original incomplete task")
+    dep = store.add_task("Dependent", "depends on orig", None, 0, "queued", "o")
+    store.add_dependencies(dep.id, [orig.id])
+    # a second dependent that also waits on another live parent (still re-wired)
+    other = store.add_task("Other", "other parent", None, 0, "running", "a")
+    dep2 = store.add_task("Dependent2", "depends on both", None, 0, "queued", "o")
+    store.add_dependencies(dep2.id, [orig.id, other.id])
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        orch._verify = lambda task: ("newtask", "missing the evidence section and a conclusion")
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+
+    asyncio.run(_driver())
+    assert store.get_task(orig.id).state == "failed"
+    follow = next(x for x in store.get_tasks(["queued"]) if x.followup_of == orig.id)
+
+    # dependents now point at the follow-up (not the dead original) and are no longer
+    # unsatisfiable; they wait for the follow-up to be verified before running.
+    assert store.get_dependencies(dep.id) == [follow.id]
+    assert not store.unsatisfiable(dep.id)
+    assert dep.id not in {x.id for x in store.ready_queued()}
+
+    # dep2 keeps its other parent and gains the follow-up
+    assert set(store.get_dependencies(dep2.id)) == {other.id, follow.id}
+    assert not store.unsatisfiable(dep2.id)
+
+
+def test_followup_rewires_dependents_even_in_large_queue(server_env):
+    """Regression: dependents must be re-wired even when they fall outside the top-500
+    tasks returned by swarm://tasks. The re-wire uses a direct dependents lookup."""
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    orig = _make_completed(store, title="Big orig")
+    # seed a large queue so the dependent lands well past the top-500 slice
+    for i in range(600):
+        store.add_task(f"filler-{i}", f"filler {i}", None, 0, "queued", "o")
+    dep = store.add_task("Dependent", "depends on orig", None, 0, "queued", "o")
+    store.add_dependencies(dep.id, [orig.id])
+    assert dep.id > 500
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        orch._verify = lambda task: ("newtask", "incomplete")
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+
+    asyncio.run(_driver())
+    assert store.get_task(orig.id).state == "failed"
+    follow = next(x for x in store.get_tasks(["queued"]) if x.followup_of == orig.id)
+    assert store.get_dependencies(dep.id) == [follow.id]
+    assert not store.unsatisfiable(dep.id)

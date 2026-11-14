@@ -16,17 +16,20 @@ VALID_TRANSITIONS = {
     "proposed": {"queued", "removed"},
     "queued": {"running", "removed", "incomplete"},
     "running": {"completed", "failed", "removed"},
-    "completed": {"verified", "queued", "incomplete", "removed"},
+    "completed": {"verified", "queued", "incomplete", "failed", "removed"},
     "failed": {"queued", "incomplete", "removed"},
-    "incomplete": {"removed"},
+    "incomplete": {"removed", "failed"},
     "verified": {"removed"},
     "removed": set(),
 }
 
 
 # A task's depends_on parents are "terminal" when they reach any of these states; a task
-# whose parents are all terminal (or that has no parents) is ready to be claimed.
-TERMINAL_STATES = ("verified", "removed", "incomplete")
+# whose parents are all terminal (or that has no parents) is ready to be claimed. `failed`
+# is the terminal state for an original task that was superseded by replacement sub-tasks or
+# that the orchestrator gave up on (requeued past max_requeues); `incomplete` is kept only
+# as a transient marker used *while* a task is waiting to be requeued or replaced.
+TERMINAL_STATES = ("verified", "removed", "failed", "incomplete")
 
 
 def _now() -> str:
@@ -472,7 +475,7 @@ class TaskStore:
             self._conn.commit()
 
     def give_up_requeued_over_cap(self, max_requeues: int) -> int:
-        """Mark tasks whose requeue tally exceeds the cap as incomplete (terminal).
+        """Mark tasks whose requeue tally exceeds the cap as failed (terminal).
 
         Called at daemon startup so over-requeued tasks are never claimed/processed again,
         whatever their current state (queued, running orphaned by a crash, completed awaiting
@@ -485,7 +488,7 @@ class TaskStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id, requeue_count, state FROM tasks "
-                "WHERE state NOT IN ('verified','removed','incomplete') AND requeue_count > ?",
+                "WHERE state NOT IN ('verified','removed','incomplete','failed') AND requeue_count > ?",
                 (int(max_requeues),),
             ).fetchall()
             hits = [(r["id"], r["requeue_count"], r["state"]) for r in rows]
@@ -494,17 +497,44 @@ class TaskStore:
         with self._lock, self._conn:
             for tid, n, _ in hits:
                 self._conn.execute(
-                    "UPDATE tasks SET state='incomplete', updated_at=? WHERE id=?",
+                    "UPDATE tasks SET state='failed', updated_at=? WHERE id=?",
                     (_now(), tid),
                 )
                 self._conn.execute(
                     "INSERT INTO task_verdicts(task_id, ts, decision, note) VALUES(?,?,?,?)",
-                    (tid, _now(), "incomplete", f"requeued {n} times (max {int(max_requeues)}); gave up at startup"),
+                    (tid, _now(), "failed", f"requeued {n} times (max {int(max_requeues)}); gave up at startup"),
                 )
             self._conn.commit()
         for tid, n, from_state in hits:
-            self.audit.record("daemon", tid, from_state, "incomplete", detail=f"over requeue cap ({int(max_requeues)}) at startup")
+            self.audit.record("daemon", tid, from_state, "failed", detail=f"over requeue cap ({int(max_requeues)}) at startup")
         return len(hits)
+
+    def resolve_stale_incomplete(self) -> int:
+        """Convert any lingering ``incomplete`` task to ``failed`` (terminal).
+
+        ``incomplete`` is now only a transient marker used while a task waits to be requeued
+        or replaced. A task left in ``incomplete`` (e.g. after a crash between judging a task
+        incomplete and spawning its follow-up) is a superseded/gave-up original and should be
+        terminal ``failed``, exactly as the normal replace path leaves it.
+        """
+        with self._lock:
+            ids = [
+                r["id"] for r in self._conn.execute(
+                    "SELECT id FROM tasks WHERE state='incomplete'"
+                ).fetchall()
+            ]
+        if not ids:
+            return 0
+        with self._lock, self._conn:
+            for tid in ids:
+                self._conn.execute(
+                    "UPDATE tasks SET state='failed', updated_at=? WHERE id=?",
+                    (_now(), tid),
+                )
+            self._conn.commit()
+        for tid in ids:
+            self.audit.record("daemon", tid, "incomplete", "failed", detail="stale incomplete resolved to failed at startup")
+        return len(ids)
 
     # ---- leases (crash recovery / handoff) ----
     @staticmethod
@@ -535,6 +565,16 @@ class TaskStore:
                 "SELECT task_id FROM task_dependencies WHERE depends_on=?", (task_id,)
             ).fetchall()
         return [r["task_id"] for r in rows]
+
+    def get_followups(self, task_id: int) -> list[int]:
+        """Return the ids of the follow-up/rewrite tasks spawned from this task (child tasks
+        whose followup_of points at it). A task with follow-ups is a superseded original whose
+        remaining work continues in those sub-tasks."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id FROM tasks WHERE followup_of=?", (task_id,)
+            ).fetchall()
+        return [r["id"] for r in rows]
 
     def add_dependencies(self, task_id: int, parent_ids: Iterable[int]) -> None:
         with self._lock, self._conn:
@@ -598,7 +638,7 @@ class TaskStore:
         for p in deps:
             if p not in present:
                 return True  # parent row deleted
-            if present[p] in ("incomplete", "removed"):
+            if present[p] in ("incomplete", "removed", "failed"):
                 return True
         return False
 
@@ -660,20 +700,27 @@ class TaskStore:
         return [t for t in self.get_tasks(["running"]) if self.lease_expired(t.lease_until)]
 
     def reset_stuck_running(self) -> list[int]:
-        """Push every currently-running task back to queued (fresh orchestrator start).
+        """Push orphaned `running` tasks back to queued (crash recovery on orchestrator start).
 
-        Clears any lease so a surviving agent can't keep blocking the task. Runs directly on
-        the DB (running -> queued is not a valid machine transition) the same way release_task does.
+        Only tasks whose lease is expired or missing are reset — a task still covered by a
+        live (unexpired) lease is being actively worked by a surviving agent and is left
+        alone, so agent work is never yanked out from under it (and its later submit_result
+        stays valid).
         """
-        ids = [t.id for t in self.get_tasks(["running"])]
+        ids = [
+            t.id
+            for t in self.get_tasks(["running"])
+            if t.lease_until is None or self.lease_expired(t.lease_until)
+        ]
         if not ids:
             return []
+        marks = ",".join("?" * len(ids))
         now = _now()
         with self._lock, self._conn:
             self._conn.execute(
-                "UPDATE tasks SET state='queued', lease_until=NULL, lease_owner=NULL, updated_at=?"
-                " WHERE state='running'",
-                (now,),
+                f"UPDATE tasks SET state='queued', lease_until=NULL, lease_owner=NULL, updated_at=?"
+                f" WHERE state='running' AND id IN ({marks}) AND (lease_until IS NULL OR lease_until <= ?)",
+                (now, *ids, now),
             )
             self._conn.commit()
         for tid in ids:

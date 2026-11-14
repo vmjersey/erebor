@@ -92,7 +92,10 @@ def _base_html(current: str = "queue") -> str:
       .sw-stat{{
         background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
         padding:.9rem 1.1rem; margin-bottom:.75rem; display:flex; align-items:baseline; justify-content:space-between; gap:.5rem;
+        text-decoration:none; color:var(--ink); cursor:pointer;
       }}
+      .sw-stat:hover{{border-color:var(--accent)}}
+      .sw-stat.active{{border-color:var(--accent); box-shadow:0 0 0 1px var(--accent)}}
       .sw-stat-label{{color:var(--muted); font-size:.82rem}}
       .sw-stat-value{{font-size:1.35rem; font-weight:700}}
       .sw-stat-value.ok{{color:var(--ok)}} .sw-stat-value.bad{{color:var(--bad)}}
@@ -147,10 +150,18 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
         return f"<span class='pill {cls}'>{_escape(state)}</span>"
 
     @app.get("/", response_class=HTMLResponse)
-    def index(request: Request, state: str = "", sort: str = "", order: str = "asc") -> str:
-        tasks = store.get_tasks()
+    def index(request: Request, state: str = "", ready_only: bool = False, blocked_only: bool = False, sort: str = "", order: str = "asc") -> str:
+        stale_completed = {t.id for t in store.get_completed_unverified(older_than_seconds=60)}
+        ready = {t.id for t in store.ready_queued()}
+        all_tasks = store.get_tasks()
+        tasks = all_tasks
         if state:
             tasks = [t for t in tasks if t.state == state]
+        if state == "queued":
+            if ready_only:
+                tasks = [t for t in tasks if t.id in ready]
+            elif blocked_only:
+                tasks = [t for t in tasks if t.id not in ready]
         keys = {
             "state": lambda t: t.state,
             "agent": lambda t: t.required_agent_type or "",
@@ -159,14 +170,15 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
         }
         if sort in keys:
             tasks = sorted(tasks, key=keys[sort], reverse=(order == "desc"))
-        stale_completed = {t.id for t in store.get_completed_unverified(older_than_seconds=60)}
-        ready = {t.id for t in store.ready_queued()}
-        all_tasks = store.get_tasks()
         counts = {
             "queued": sum(1 for t in all_tasks if t.state == "queued"),
             "waiting": sum(1 for t in all_tasks if t.state == "queued" and t.id in ready),
             "verified": sum(1 for t in all_tasks if t.state == "verified"),
             "running": sum(1 for t in all_tasks if t.state == "running"),
+            "completed": sum(1 for t in all_tasks if t.state == "completed"),
+            "incomplete": sum(1 for t in all_tasks if t.state == "incomplete"),
+            "failed": sum(1 for t in all_tasks if t.state == "failed"),
+            "removed": sum(1 for t in all_tasks if t.state == "removed"),
             "blocked": sum(1 for t in all_tasks if t.state == "queued" and t.id not in ready),
         }
 
@@ -239,15 +251,38 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             f"<label>Order:</label><select name='order'>{order_sel}</select> "
             f"<button class='sw-btn'>Apply</button></form>"
         )
+        current_filter = (
+            "all" if not state
+            else "ready" if state == "queued" and ready_only
+            else "blocked" if state == "queued" and blocked_only
+            else "inqueue" if state == "queued"
+            else state
+        )
+
+        def _qs(**kw):
+            qs = {k: v for k, v in kw.items() if v}
+            if sort in keys:
+                qs["sort"] = sort
+            if order != "asc":
+                qs["order"] = order
+            return ("?" + "&".join(f"{k}={v}" for k, v in qs.items())) if qs else ""
+
+        stat_defs = [
+            ("all", "All", {}, len(all_tasks), "ok"),
+            ("inqueue", "In queue", {"state": "queued"}, counts["queued"], "ok"),
+            ("ready", "Ready", {"state": "queued", "ready_only": 1}, counts["waiting"], "ok"),
+            ("blocked", "Blocked", {"state": "queued", "blocked_only": 1}, counts["blocked"], "bad"),
+            ("running", "Running", {"state": "running"}, counts["running"], "ok"),
+            ("awaiting", "Awaiting verification", {"state": "completed"}, counts["completed"], "bad"),
+            ("verified", "Verified", {"state": "verified"}, counts["verified"], "ok"),
+            ("incomplete", "Incomplete", {"state": "incomplete"}, counts["incomplete"], ""),
+            ("failed", "Failed", {"state": "failed"}, counts["failed"], "bad"),
+            ("removed", "Removed", {"state": "removed"}, counts["removed"], ""),
+        ]
         stat_cells = "".join(
-            f"<div class='sw-stat'><span class='sw-stat-label'>{label}</span><span class='sw-stat-value {cls}'>{n}</span></div>"
-            for label, n, cls in [
-                ("In queue", counts["queued"], "ok"),
-                ("Waiting", counts["waiting"], "ok"),
-                ("Verified", counts["verified"], "ok"),
-                ("Running", counts["running"], "ok"),
-                ("Blocked", counts["blocked"], "bad"),
-            ]
+            f"<a class='sw-stat{(' active' if key == current_filter else '')}' href='{_qs(**kw)}'>"
+            f"<span class='sw-stat-label'>{label}</span><span class='sw-stat-value {cls}'>{n}</span></a>"
+            for key, label, kw, n, cls in stat_defs
         )
         return _base_html("queue") + (
             f"<div class='sw-layout'>"

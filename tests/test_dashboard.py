@@ -117,15 +117,96 @@ def test_sidebar_counts_waiting_vs_blocked(client):
     parent = store.add_task("P", "d", None, 0, "running", "a")
     blocked = store.add_task("Blocked", "d", None, 0, "queued", "a")
     store.add_dependencies(blocked.id, [parent.id])
+    store.add_task("Done", "d", None, 0, "verified", "a")
+    store.add_task("Dud", "d", None, 0, "failed", "a")
 
     r = tc.get("/")
     assert r.status_code == 200
-    assert "Waiting" in r.text
-    # 2 ready queued tasks are "waiting", 1 queued task is "blocked"
-    m = re.search(r"sw-stat-label'>Waiting</span><span class='sw-stat-value [a-z]*'>(\d+)</span>", r.text)
+    assert "Ready" in r.text
+    # 2 ready queued tasks are "ready", 1 queued task is "blocked"
+    m = re.search(r"sw-stat-label'>Ready</span><span class='sw-stat-value [a-z]*'>(\d+)</span>", r.text)
     assert m and m.group(1) == "2"
     m = re.search(r"sw-stat-label'>Blocked</span><span class='sw-stat-value [a-z]*'>(\d+)</span>", r.text)
     assert m and m.group(1) == "1"
+    # full per-state breakdown is shown (verified + failed counted)
+    m = re.search(r"sw-stat-label'>Verified</span><span class='sw-stat-value [a-z]*'>(\d+)</span>", r.text)
+    assert m and m.group(1) == "1"
+    m = re.search(r"sw-stat-label'>Failed</span><span class='sw-stat-value [a-z]*'>(\d+)</span>", r.text)
+    assert m and m.group(1) == "1"
+    assert "Awaiting verification" in r.text
+
+
+def test_sidebar_stats_filter_the_queue(client):
+    tc, store = client
+    store.add_task("Ready1", "d", None, 0, "queued", "a")
+    store.add_task("Ready2", "d", None, 0, "queued", "a")
+    parent = store.add_task("P", "d", None, 0, "running", "a")
+    blocked = store.add_task("BlockedTask", "d", None, 0, "queued", "a")
+    store.add_dependencies(blocked.id, [parent.id])
+    v = store.add_task("VerifiedOne", "d", None, 0, "verified", "a")
+    r = store.add_task("RunningOne", "d", None, 0, "running", "a")
+
+    # every stat links to its state filter
+    idx = tc.get("/")
+    for label, target in [
+        ("Verified", "state=verified"),
+        ("In queue", "state=queued"),
+        ("Ready", "state=queued&ready_only=1"),
+        ("Blocked", "state=queued&blocked_only=1"),
+        ("Running", "state=running"),
+    ]:
+        assert f"sw-stat-label'>{label}</span>" in idx.text
+        assert target in idx.text
+
+    # clicking Verified only shows verified tasks
+    rv = tc.get("/?state=verified")
+    assert "VerifiedOne" in rv.text
+    assert "Ready1" not in rv.text
+    assert "RunningOne" not in rv.text
+
+    # Ready filter shows only dependency-ready queued tasks (no blocked task row)
+    rr = tc.get("/?state=queued&ready_only=1")
+    assert "Ready1" in rr.text and "Ready2" in rr.text
+    assert "BlockedTask" not in rr.text
+
+    # Blocked filter shows only the queued task with unmet dependencies
+    rb = tc.get("/?state=queued&blocked_only=1")
+    assert "BlockedTask" in rb.text
+    assert "Ready1" not in rb.text and "Ready2" not in rb.text
+
+    # Running filter shows the running task
+    rrun = tc.get("/?state=running")
+    assert "RunningOne" in rrun.text
+    assert "VerifiedOne" not in rrun.text
+
+    # All resets the filter and shows every task
+    ra = tc.get("/")
+    for name in ("Ready1", "Ready2", "BlockedTask", "VerifiedOne", "RunningOne"):
+        assert name in ra.text
+
+
+def test_sidebar_marks_active_filter_and_all_link(client):
+    tc, store = client
+    store.add_task("One", "d", None, 0, "verified", "a")
+
+    # no filter -> 'All' is highlighted
+    r = tc.get("/")
+    assert "sw-stat active" in r.text
+    m = re.search(r"<a class='sw-stat active'[^>]*>\s*<span class='sw-stat-label'>All</span>", r.text)
+    assert m
+
+    # a state filter highlights that stat
+    r2 = tc.get("/?state=verified")
+    m = re.search(r"<a class='sw-stat active'[^>]*>\s*<span class='sw-stat-label'>Verified</span>", r2.text)
+    assert m
+
+    # the Ready/Blocked derived filters highlight their own stat
+    r3 = tc.get("/?state=queued&ready_only=1")
+    m = re.search(r"<a class='sw-stat active'[^>]*>\s*<span class='sw-stat-label'>Ready</span>", r3.text)
+    assert m
+    r4 = tc.get("/?state=queued&blocked_only=1")
+    m = re.search(r"<a class='sw-stat active'[^>]*>\s*<span class='sw-stat-label'>Blocked</span>", r4.text)
+    assert m
 
 
 def test_queue_marks_blocked_forever_with_dead_parent(client):

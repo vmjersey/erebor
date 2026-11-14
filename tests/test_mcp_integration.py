@@ -256,7 +256,7 @@ def test_agent_resume_context_builds_hint():
 def test_requeue_running_tasks_mcp(swarm_env):
     store = swarm_env["store"]
     t = store.add_task("T", "desc", None, 0, "queued", "o")
-    g, _ = store.claim_next("agent-1", ttl_seconds=5)
+    g, _ = store.claim_next("agent-1", ttl_seconds=-5)  # lapsed lease -> orphan
     assert store.get_task(t.id).state == "running"
     url = f"http://127.0.0.1:{swarm_env['port']}/mcp"
 
@@ -351,3 +351,74 @@ def test_usage_reporter_persists_to_store(swarm_env):
         time.sleep(0.02)
     assert int(store.get_counters()["tokens_in"]) == 11
     assert int(store.get_counters()["tokens_out"]) == 6
+
+
+@pytest.fixture()
+def swarm_env_no_embedder(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    vectors = VectorStore(tmp_path / "vs")  # no embedder (e.g. no embeddings api_key)
+    server = SwarmServer(store, vectors, Budget())
+    port = _free_port()
+
+    def _serve():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(
+            server.server.run_streamable_http_async(host="127.0.0.1", port=port, streamable_http_path="/mcp", stateless_http=True)
+        )
+
+    threading.Thread(target=_serve, daemon=True).start()
+    for _ in range(50):
+        try:
+            async def _ping():
+                async with SwarmClient(f"http://127.0.0.1:{port}/mcp").connect():
+                    pass
+            asyncio.run(_ping())
+            break
+        except Exception:
+            time.sleep(0.1)
+    yield {"port": port, "store": store}
+
+
+def _submit(url, task_id, result):
+    async def _drive():
+        async with SwarmClient(url).connect() as c:
+            return _loads(await c.tool("submit_result", task_id=task_id, result=result))
+    return asyncio.run(_drive())
+
+
+def test_submit_result_rejected_when_not_running(swarm_env):
+    store = swarm_env["store"]
+    t = store.add_task("T", "desc", None, 0, "queued", "o")  # not running
+    url = f"http://127.0.0.1:{swarm_env['port']}/mcp"
+
+    resp = _submit(url, t.id, "a result")
+    assert resp.get("ok") is False  # graceful, no crash
+    assert "not running" in resp.get("error", "")
+    assert store.get_task(t.id).state == "queued"  # unchanged
+
+
+def test_submit_result_without_embedder_still_completes(swarm_env_no_embedder):
+    store = swarm_env_no_embedder["store"]
+    t = store.add_task("T", "desc", None, 0, "queued", "o")
+    store.claim_next("agent-1", ttl_seconds=300)
+    url = f"http://127.0.0.1:{swarm_env_no_embedder['port']}/mcp"
+
+    resp = _submit(url, t.id, "a real, sufficiently detailed result body.")
+    assert resp.get("ok") is True
+    assert store.get_task(t.id).state == "completed"
+    assert store.get_task(t.id).result  # result saved despite no embedder running
+
+
+def test_mark_failed_tolerant_when_state_moved(swarm_env):
+    store = swarm_env["store"]
+    t = store.add_task("T", "desc", None, 0, "queued", "o")  # not running
+    url = f"http://127.0.0.1:{swarm_env['port']}/mcp"
+
+    async def _drive():
+        async with SwarmClient(url).connect() as c:
+            return _loads(await c.tool("mark_failed", task_id=t.id, detail="boom"))
+
+    resp = asyncio.run(_drive())
+    assert resp.get("ok") is True  # best-effort, no crash
+    assert store.get_task(t.id).state == "queued"

@@ -27,12 +27,14 @@ and `agent.toml` (agents).
 
 - The **queue** is the MCP server. Tasks carry an `ID`, `title`, `description`, `result`,
   `required_agent_type`, `priority`, and a `state` in
-  `proposed → queued → running → completed → verified` (plus `incomplete` — judged finished but
-  not resoluble into a further follow-up — and `failed`, with `removed` used for deletions).
+  `proposed → queued → running → completed → verified` (plus `incomplete` — only a *transient*
+  marker while a completed task waits to be requeued or replaced — and `failed` — the terminal
+  state for an original task that was superseded by follow-up sub-tasks or given up after
+  `max_requeues`; `removed` is used for deletions).
 - **Task dependencies**: the orchestrator decomposes the research question into a dependency
   tree (`depends_on` parents). A task is only claimable once every one of its parents reaches a
-  terminal state (`verified` / `incomplete` / `removed`); until then it stays `queued` but is
-  marked **(blocked)** on the dashboard.
+  terminal state (`verified` / `removed` / `failed` / `incomplete`); until then it stays
+  `queued` but is marked **(blocked)** on the dashboard.
 - The **run** carries a status surfaced by `swarm://run` and the `/run` page:
   `idle` → `running` → `answered` (final report published), or `ended` / `budget_exhausted`.
 - Every proposed task is vetted by the **orchestrator**: it either approves it to `queued` or
@@ -94,8 +96,10 @@ question = "Is GNN the right tool for tabular data?"
 
 Served by the daemon on `[dashboard] host:port` (`http://127.0.0.1:8080`).
 - `/` — Queue: filter by state, edit descriptions, change priority, add tasks (→ `proposed`),
-  and end individual tasks. A `queued` task whose dependencies aren't satisfied yet shows as
-  **(blocked)**.
+  and end individual tasks. The sidebar **Queue summary** cells are clickable links that filter
+  the queue (e.g. click **Verified** to show only verified tasks; **Ready**/**Blocked** split
+  `queued` by whether dependencies are satisfied; **All** clears the filter). A `queued` task
+  whose dependencies aren't satisfied yet shows as **(blocked)**.
 - `/task/{id}` — drill-down page (see *Drilling into a task* below).
 - `/agents`, `/run`, `/usage`, `/report` — monitoring pages (`/health` is the
   health check).
@@ -110,7 +114,7 @@ Tools, grouped by the actor that uses them (any MCP client can call any tool):
   `mark_failed`, `report_usage`, `report_activity`, `report_transcript`, `save_artefact`,
   `search_context`, `register_agent`, `propose_task`.
 - **Orchestrator internals**: `approve_task`, `reject_task`, `verify_task`, `mark_incomplete`,
-  `requeue_task`, `requeue_running_tasks`, `mark_final_retry`, `create_task`,
+  `fail_task`, `requeue_task`, `requeue_running_tasks`, `mark_final_retry`, `create_task`,
   `add_dependencies`, `set_children_generated`, `add_verdict`,
   `publish_report`, `finalize_report`, `end_swarm`.
 - **Dashboard / general**: `propose_task`, `set_priority`, `edit_task_description`,
@@ -132,8 +136,8 @@ Open the queue page and click any task title to open **`/task/{id}`**:
 - **Artefacts** — files the agent produced (after completion) under `artefacts/task-<id>/`:
   `result.md`, any `main.py`, `exec_stdout.txt`, `exec_stderr.txt`. Listed with inline view
   and download links.
-- **Review history** — the orchestrator's verdicts (`verified`, `requeued`, `incomplete`,
-  `failed`, `final retry`) with timestamps and reasons.
+- **Review history** — the orchestrator's verdicts (`verified`, `requeued`, `failed`,
+  `incomplete`, `final retry`) with timestamps and reasons.
 
 Set `artefacts_path` in `swarm.toml` (the per-task directory root) and
 `stream_transcript` in `agent.toml` (default `true`) to capture the raw transcript.
@@ -142,11 +146,13 @@ Task states: `completed` means the **agent** finished the work; `verified` means
 **orchestrator** reviewed it. The orchestrator logs its decisions (vet/verify/requeue/
 follow-up) to each task's live activity, so the drill-down shows the full lifecycle. Tasks
 sitting too long in `completed` are flagged **"awaiting verification"** on the dashboard.
-When the orchestrator judges a completed task incomplete it marks the original task
-`incomplete` and creates a follow-up; the new task appears in the queue with an
+When the orchestrator judges a completed task incomplete it marks the original task `failed`
+(terminal) and creates a follow-up; the new task appears in the queue with an
 **`[incomplete]`** title prefix and a description noting it is the remaining work of the
-original task. A task nested too deep in a follow-up chain (past `max_followup_depth`)
-gets one **final retry** (seeded with its own partial output) before the chain stops.
+original task. `incomplete` itself is only ever a short-lived marker used *while* a task
+waits to be requeued or replaced — a task is not left resting in `incomplete`. A task nested
+too deep in a follow-up chain (past `max_followup_depth`) gets one **final retry** (seeded
+with its own partial output) before the chain stops and the task is marked `failed`.
 
 ## Crash resilience
 
