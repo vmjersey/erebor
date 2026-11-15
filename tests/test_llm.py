@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from swarm.llm import Budget, DEFAULT_PRICING
+import openai
+import pytest
+
+from swarm.config import LLMConfig
+from swarm.llm import Budget, DEFAULT_PRICING, LLMClient, LLMConnectionError
 
 
 def test_on_record_fires_once_per_call_with_deltas():
@@ -55,3 +59,52 @@ def test_explicit_cost_wins_over_pricing():
     b = Budget(pricing={"m": (1.0, 2.0)})
     b.record(1000, 1000, 0.5, "m")
     assert b.cost == 0.5
+
+
+def _fake_llm_client(boom):
+    """LLMClient whose transport create() raises `boom` (an openai error)."""
+    cfg = LLMConfig(api_key="x", base_url="http://llm.test/v1")
+    client = LLMClient(cfg, Budget())
+
+    def _boom(*_a, **_k):
+        raise boom
+
+    client._client = type(
+        "_S",
+        (),
+        {"chat": type("_C", (), {"completions": type("_P", (), {"create": _boom})()})()},
+    )()
+    return client
+
+
+def _fault(kind):
+    """Build an httpx-backed openai exception of the given kind."""
+    import httpx
+
+    req = httpx.Request("POST", "http://llm.test/v1/chat/completions")
+    resp = httpx.Response(500, request=req)
+    if kind is openai.APIConnectionError:
+        return kind(message="connection refused", request=req)
+    if kind is openai.APITimeoutError:
+        return kind(request=req)
+    if kind is openai.APIError:
+        return kind("nope", req, body=None)
+    return kind("nope", response=resp, body=None)
+
+
+@pytest.mark.parametrize("kind", [
+    openai.APIConnectionError,
+    openai.APITimeoutError,
+    openai.AuthenticationError,
+    openai.RateLimitError,
+    openai.APIError,
+    openai.PermissionDeniedError,
+])
+def test_transport_failure_raises_llm_connection_error(kind):
+    cfg = LLMConfig(api_key="x", base_url="http://llm.test/v1")
+    client = _fake_llm_client(_fault(kind))
+
+    with pytest.raises(LLMConnectionError) as ei:
+        client.chat([{"role": "user", "content": "hi"}])
+    assert "http://llm.test/v1" in str(ei.value)
+    assert ei.value.base_url == "http://llm.test/v1"

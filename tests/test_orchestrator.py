@@ -17,6 +17,14 @@ from swarm.store.db import TaskStore
 from swarm.store.vectors import VectorStore
 
 
+def _mk_verify(verdict: str, note: str = "ok"):
+    """Async _verify stand-in matching the orchestrator's awaited judge signature."""
+    async def _verify(task) -> tuple[str, str]:
+        return (verdict, note)
+
+    return _verify
+
+
 class FakeEmbed:
     def embed_query(self, text: str) -> list[float]:
         return [float(len(text))]
@@ -88,7 +96,7 @@ def test_orchestrator_decomposes_question(server_env, tmp_path):
 
 def test_decompose_fallback_no_llm():
     orch = Orchestrator(SwarmConfig())
-    sub = orch._decompose_question("Is GNN the right tool for tabular data?")
+    sub = asyncio.run(orch._decompose_question("Is GNN the right tool for tabular data?"))
     assert len(sub) >= 3
     assert all(len(s) == 4 for s in sub)  # (title, description, agent_type, depends_on_refs)
     assert any("scope" in s[0].lower() for s in sub)
@@ -187,7 +195,7 @@ def test_incomplete_verify_creates_marked_followup(server_env):
     async def _driver():
         orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
         orch.url = url
-        orch._verify = lambda task: ("newtask", "missing the evidence section and a conclusion")
+        orch._verify = _mk_verify("newtask", "missing the evidence section and a conclusion")
         async with SwarmClient(url).connect() as c:
             await orch._tick(c)
 
@@ -222,7 +230,7 @@ def test_followup_chain_capped_with_final_retry(server_env):
     async def _driver():
         orch = Orchestrator(cfg, poll_interval=0.05)
         orch.url = url
-        orch._verify = lambda task: ("newtask", "still missing X")
+        orch._verify = _mk_verify("newtask", "still missing X")
         def _make_running(fu):
             store.claim_next("tester", ttl_seconds=30)
             store.set_result(fu.id, f"partial attempt")
@@ -448,7 +456,7 @@ def test_verify_retries_on_transient_error(server_env):
         orch.url = url
         calls = {"n": 0}
 
-        def flaky_verify(task):
+        async def flaky_verify(task):
             calls["n"] += 1
             if calls["n"] == 1:
                 raise RuntimeError("transient LLM failure")
@@ -486,7 +494,7 @@ def test_requeue_cap_marks_task_failed(server_env):
     async def _driver():
         orch = Orchestrator(cfg, poll_interval=0.05)
         orch.url = url
-        orch._verify = lambda task: ("requeue", "still incorrect")
+        orch._verify = _mk_verify("requeue", "still incorrect")
 
         async with SwarmClient(url).connect() as c:
             # 1st completion: count 0 < 2 -> requeued (count 1)
@@ -576,7 +584,7 @@ def test_requeue_cap_rewrites_and_splits(server_env):
     async def _driver():
         orch = Orchestrator(cfg, poll_interval=0.05)
         orch.url = url
-        orch._verify = lambda task: ("requeue", "still incorrect")
+        orch._verify = _mk_verify("requeue", "still incorrect")
         # simulate the LLM splitting the task into two sequential pieces
         orch._rewrite_task = lambda t, reasons: [
             ("Part A", "Produce part A.", "research", set()),
@@ -620,7 +628,7 @@ def test_requeue_cap_giveup_no_llm_fallback(server_env):
     async def _driver():
         orch = Orchestrator(cfg, poll_interval=0.05)
         orch.url = url
-        orch._verify = lambda task: ("requeue", "still unclear")
+        orch._verify = _mk_verify("requeue", "still unclear")
         # no LLM configured -> _rewrite_task returns [] -> single fallback rewrite
         assert orch.llm is None
         async with SwarmClient(url).connect() as c:
@@ -655,7 +663,7 @@ def test_rewrite_bounded_by_followup_depth(server_env):
     async def _driver():
         orch = Orchestrator(cfg, poll_interval=0.05)
         orch.url = url
-        orch._verify = lambda task: ("requeue", "still incorrect")
+        orch._verify = _mk_verify("requeue", "still incorrect")
         orch._rewrite_task = lambda t, reasons: [("R", "rewrite", "research", set())]
         async with SwarmClient(url).connect() as c:
             await orch._tick(c)  # requeue -> count 1
@@ -703,7 +711,7 @@ def test_orchestrator_heartbeats_while_verifying(server_env):
         orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
         orch.url = url
         orch.agent_uid = uid
-        orch._verify = lambda task: ("verified", "ok")
+        orch._verify = _mk_verify("verified", "ok")
         async with SwarmClient(url).connect() as c:
             await orch._tick(c)
 
@@ -730,7 +738,7 @@ def test_incomplete_followup_rewires_dependents(server_env):
     async def _driver():
         orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
         orch.url = url
-        orch._verify = lambda task: ("newtask", "missing the evidence section and a conclusion")
+        orch._verify = _mk_verify("newtask", "missing the evidence section and a conclusion")
         async with SwarmClient(url).connect() as c:
             await orch._tick(c)
 
@@ -766,7 +774,7 @@ def test_followup_rewires_dependents_even_in_large_queue(server_env):
     async def _driver():
         orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
         orch.url = url
-        orch._verify = lambda task: ("newtask", "incomplete")
+        orch._verify = _mk_verify("newtask", "incomplete")
         async with SwarmClient(url).connect() as c:
             await orch._tick(c)
 
@@ -775,3 +783,53 @@ def test_followup_rewires_dependents_even_in_large_queue(server_env):
     follow = next(x for x in store.get_tasks(["queued"]) if x.followup_of == orig.id)
     assert store.get_dependencies(dep.id) == [follow.id]
     assert not store.unsatisfiable(dep.id)
+
+
+def test_verify_truncates_snippet():
+    orch = Orchestrator(SwarmConfig())
+    captured = {}
+
+    class FakeLLM:
+        def chat(self, messages, **kwargs):
+            captured["prompt"] = messages[1]["content"]
+            return "VERIFIED: ok"
+
+    async def _judge(fn):
+        return fn()
+
+    orch.llm = FakeLLM()  # type: ignore[assignment]
+    orch._judge = _judge  # type: ignore[assignment]
+
+    # small result is shown whole
+    out = asyncio.run(orch._verify({"id": 1, "title": "T", "description": "d", "result": "x" * 1000}))
+    assert out[0] == "verified"
+    assert "RESULT:" in captured["prompt"]
+
+    # long result is truncated well below the old 16k cap
+    out2 = asyncio.run(orch._verify({"id": 2, "title": "T", "description": "d", "result": "y" * 20000}))
+    assert out2[0] == "verified"
+    assert len(captured["prompt"]) < 9000
+
+
+def test_judge_enforces_deadline_returns_requeue():
+    orch = Orchestrator(SwarmConfig())
+    stop = threading.Event()
+
+    class FakeLLM:
+        def chat(self, messages, **kwargs):
+            stop.wait(timeout=10)  # blocks the worker until the test lets it go
+            return "VERIFIED: ok"
+
+    async def _short_judge(fn):
+        return await asyncio.wait_for(asyncio.to_thread(fn), timeout=0.1)
+
+    orch.llm = FakeLLM()  # type: ignore[assignment]
+    real_judge = orch._judge
+    orch._judge = _short_judge  # type: ignore[assignment]
+    try:
+        verdict, note = asyncio.run(orch._verify({"id": 3, "title": "T", "description": "d", "result": "a" * 200}))
+    finally:
+        orch._judge = real_judge
+        stop.set()  # release the leaked worker thread so the process can exit
+    assert verdict == "requeue"
+    assert "timed out" in note

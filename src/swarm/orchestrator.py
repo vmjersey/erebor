@@ -10,7 +10,9 @@ import asyncio
 import json
 import os
 import socket
+import time
 import uuid
+from typing import Any, Callable
 
 from .client import SwarmClient, _loads, UsageReporter
 from .config import AgentType, SwarmConfig
@@ -92,16 +94,49 @@ class Orchestrator:
         except Exception:  # noqa: BLE001
             pass
 
-    def _approve(self, task: dict) -> bool:
+    async def _full(self, c: SwarmClient, task_id: int) -> dict:
+        """Fetch a single task's FULL payload from the daemon.
+
+        `swarm://tasks` now ships a lean view (no `result`/`resume_context` bodies, capped
+        descriptions) so a large queue stays under the MCP SSE size limit. Anywhere the
+        orchestrator needs a task's full description/result (vet, verify, follow-up seeding,
+        expansion, rewrite, report) it fetches the detail on demand via this helper.
+        """
+        info = _loads(await c.tool("get_task_detail", task_id=task_id)) or {}
+        return info.get("task") or {}
+
+    def _judge_timeout(self) -> float:
+        """Hard deadline for a single orchestrator LLM judgement call.
+
+        Keeps a slow/hung model from wedging the whole (single-threaded) tick loop for the
+        full configured timeout + retries; a judgement that exceeds this fails fast and is
+        retried through the normal paths instead of blocking every other task for minutes.
+        """
+        configured = float(self.cfg.llm.timeout or 300.0)
+        return min(configured, 120.0)
+
+    async def _judge(self, fn: Callable[[], Any]) -> Any:
+        """Run a sync LLM judgement `fn` on a worker thread under a hard deadline.
+
+        The OpenAI client, Budget counters, and UsageReporter are all safe to touch from a
+        single worker thread, so this just adds a time-box without changing the blocking
+        character of the call; a hang raises asyncio.TimeoutError for the caller to handle.
+        """
+        return await asyncio.wait_for(asyncio.to_thread(fn), timeout=self._judge_timeout())
+
+    async def _approve(self, task: dict) -> bool:
         """Vet a proposed task; returns True to queue it, False to reject."""
         if not task.get("description") or len(str(task["description"]).strip()) < 10:
             return False
         if self.llm:
-            answer = self.llm.chat(
-                [
-                    {"role": "system", "content": APPROVE_SYSTEM},
-                    {"role": "user", "content": f"Does this sub-task fit a coherent research plan?\n{task['description']}"},
-                ]
+            llm = self.llm
+            answer = await self._judge(
+                lambda: llm.chat(
+                    [
+                        {"role": "system", "content": APPROVE_SYSTEM},
+                        {"role": "user", "content": f"Does this sub-task fit a coherent research plan?\n{task['description']}"},
+                    ]
+                )
             )
             return answer.strip().upper().startswith("APPROVE")
         return True
@@ -138,20 +173,28 @@ class Orchestrator:
         tail = max(limit // 4, 1)
         return result[: limit - tail] + "\n......[truncated; see tail below]......\n" + result[-tail:]
 
-    def _verify(self, task: dict) -> tuple[str, str]:
+    async def _verify(self, task: dict) -> tuple[str, str]:
         """Judge a completed task. Returns (verdict, message) where verdict in verified|requeue|newtask."""
         result = task.get("result") or ""
         if len(result.strip()) < 20:
             return ("requeue", "result is empty/too short; requeue")
         if not self.llm:
             return ("verified", "ok")
-        shown = self._result_snippet(result)
-        answer = self.llm.chat(
-            [
-                {"role": "system", "content": VERIFY_SYSTEM},
-                {"role": "user", "content": f"DESCRIPTION:\n{task['description']}\n\nRESULT:\n{shown}"},
-            ]
-        )
+        shown = self._result_snippet(result, 8000)
+        llm = self.llm
+        try:
+            answer = await self._judge(
+                lambda: llm.chat(
+                    [
+                        {"role": "system", "content": VERIFY_SYSTEM},
+                        {"role": "user", "content": f"DESCRIPTION:\n{task['description']}\n\nRESULT:\n{shown}"},
+                    ]
+                )
+            )
+        except asyncio.TimeoutError:
+            # A hung judge (slow/degraded endpoint) must not wedge the loop: retry via the
+            # normal requeue path so a persistent failure eventually hits max_requeues.
+            return ("requeue", f"verification timed out after {self._judge_timeout():.0f}s; retry")
         verdict, reason = self._parse_verdict(answer)
         if not verdict:
             # unparseable judge output: fall back to a conservative requeue
@@ -189,7 +232,8 @@ class Orchestrator:
         for t in tasks:
             if t["state"] == "proposed" and t["id"] not in self._seen_proposed:
                 try:
-                    approve = self._approve(t)
+                    tf = await self._full(c, t["id"]) or t
+                    approve = await self._approve(tf)
                 except Exception as exc:  # noqa: BLE001
                     console(f"vet #{t['id']}: error {type(exc).__name__}: {exc} (retrying next tick)")
                     continue
@@ -209,8 +253,18 @@ class Orchestrator:
         for t in tasks:
             if t["state"] == "completed" and t["id"] not in self._seen_completed:
                 try:
+                    t = await self._full(c, t["id"]) or t  # lean list -> full result/description for judging
                     await self._hb(c, "verifying", f"verifying task #{t['id']}", t["title"])
-                    verdict, note = self._verify(t)
+                    t0 = time.time()
+                    await self._act(
+                        c, t["id"], "verify_start",
+                        f"verifying via {self.cfg.llm.model} (timeout {self._judge_timeout():.0f}s; can take minutes)",
+                    )
+                    verdict, note = await self._verify(t)
+                    await self._act(
+                        c, t["id"], "verify_done",
+                        f"judged {verdict} in {time.time()-t0:.1f}s: {note[:180]}",
+                    )
                 except Exception as exc:  # noqa: BLE001
                     console(f"verify #{t['id']}: error {type(exc).__name__}: {exc} (retrying next tick)")
                     await self._hb(c, "error", f"verify error on task #{t['id']}: {type(exc).__name__}", str(exc)[:200])
@@ -325,7 +379,7 @@ class Orchestrator:
             else:
                 done = True  # already asked once; auto-publish
             if done:
-                report = self._build_report(tasks)
+                report = await self._build_report(c, tasks)
                 await c.tool("publish_report", markdown=report)
                 for t in tasks:
                     if t["state"].endswith("verified") or t["state"] == "verified":
@@ -366,7 +420,7 @@ class Orchestrator:
             if active:
                 console(f"create-work: skipped (already {len(active)} active task(s))")
                 return  # don't decompose on top of existing work
-            items = self._decompose_question(self.question)
+            items = await self._decompose_question(self.question)
             await self._create_batch(c, items, parent=None)
             self._decomposed_question = self.question
             console(f"create-work: decomposed question into sub-tasks: {self.question}")
@@ -392,7 +446,8 @@ class Orchestrator:
         if not expandable:
             return
         target = expandable[0]
-        items = self._expand_topic(target, per_call)
+        target = await self._full(c, target["id"]) or target  # full description for meaningful expansion
+        items = await self._expand_topic(target, per_call)
         if not items:
             await c.tool("set_children_generated", task_id=target["id"])
             return
@@ -400,19 +455,22 @@ class Orchestrator:
         await c.tool("set_children_generated", task_id=target["id"])
         console(f"create-work: expanded #{target['id']} '{target['title'][:40]}' into {len(items)} sub-task(s)")
 
-    def _expand_topic(self, topic: dict, per_call: int) -> list[tuple[str, str, str, set[int]]]:
+    async def _expand_topic(self, topic: dict, per_call: int) -> list[tuple[str, str, str, set[int]]]:
         if not self.llm:
             return []
-        answer = self.llm.chat(
-            [
-                {"role": "system", "content": EXPAND_SYSTEM},
-                {"role": "user", "content": (
-                    f"Research question: {self.question}\n"
-                    f"Topic to expand: {topic['title']}\n"
-                    f"Existing description: {topic['description']}\n"
-                    f"Produce up to {per_call} dependent sub-tasks in the required format."
-                )},
-            ]
+        llm = self.llm
+        answer = await self._judge(
+            lambda: llm.chat(
+                [
+                    {"role": "system", "content": EXPAND_SYSTEM},
+                    {"role": "user", "content": (
+                        f"Research question: {self.question}\n"
+                        f"Topic to expand: {topic['title']}\n"
+                        f"Existing description: {topic['description']}\n"
+                        f"Produce up to {per_call} dependent sub-tasks in the required format."
+                    )},
+                ]
+            )
         )
         return self._parse_decomposition(answer)[:per_call]
 
@@ -434,14 +492,17 @@ class Orchestrator:
             if parents:
                 await c.tool("add_dependencies", task_id=tid, parent_ids=sorted(parents))
 
-    def _decompose_question(self, question: str) -> list[tuple[str, str, str, set[int]]]:
+    async def _decompose_question(self, question: str) -> list[tuple[str, str, str, set[int]]]:
         """Return a list of (title, description, agent_type, depends_on_refs) sub-tasks."""
         if self.llm:
-            answer = self.llm.chat(
-                [
-                    {"role": "system", "content": DECOMPOSE_SYSTEM},
-                    {"role": "user", "content": f"Research question: {question}"},
-                ]
+            llm = self.llm
+            answer = await self._judge(
+                lambda: llm.chat(
+                    [
+                        {"role": "system", "content": DECOMPOSE_SYSTEM},
+                        {"role": "user", "content": f"Research question: {question}"},
+                    ]
+                )
             )
             parsed = self._parse_decomposition(answer)[: self.cfg.max_decomposition_per_call]
             if parsed:
@@ -494,6 +555,7 @@ class Orchestrator:
             log.warning("rewrite skipped for task %s at follow-up depth %s", t["id"], depth)
             return
 
+        t = await self._full(c, t["id"]) or t  # full description for the rewrite prompt
         reasons = await self._failure_reasons(c, t["id"])
         items = self._rewrite_task(t, reasons)
         if not items:
@@ -614,11 +676,12 @@ class Orchestrator:
         ).strip().upper()
         return answer.startswith("YES")
 
-    def _build_report(self, tasks: list) -> str:
+    async def _build_report(self, c: SwarmClient, tasks: list) -> str:
         verified = [t for t in tasks if t["state"] == "verified"]
         lines = ["# Research Report", "", self._report_intro()]
         for t in sorted(verified, key=lambda x: x["priority"], reverse=True):
-            lines.append(f"\n## {t['title']}\n\n{t['description']}\n\n{t.get('result') or ''}")
+            tf = await self._full(c, t["id"]) or t  # full description/result for the report body
+            lines.append(f"\n## {tf['title']}\n\n{tf['description']}\n\n{tf.get('result') or ''}")
         return "\n".join(lines)
 
     def _report_intro(self) -> str:

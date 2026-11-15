@@ -451,6 +451,77 @@ def test_incomplete_or_removed_parent_never_unblocks(tmp_path):
         assert store.get_task(child.id).state == "queued"
 
 
+def test_recover_blocked_requeues_transient_failures(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    transient = store.add_task("Transient", "desc", None, 0, "failed", "agent")
+    store.incr_requeue_count(transient.id)  # rc=1 < cap 3 -> retry
+    gave_up = store.add_task("GaveUp", "desc", None, 0, "failed", "o")
+    store.incr_requeue_count(gave_up.id)  # rc=1 but superseded by a follow-up below
+    superseded = store.add_task("[incomplete] GaveUp", "desc", None, 0, "queued", "o", followup_of=gave_up.id)
+    assert store.get_followups(gave_up.id) == [superseded.id]
+
+    rec = store.recover_blocked_tasks(max_requeues=3)
+
+    # transient failure (no follow-up, under cap) -> requeued
+    assert transient.id in rec["requeued"]
+    assert store.get_task(transient.id).state == "queued"
+    # superseded original keeps its work in the follow-up -> stays failed
+    assert gave_up.id not in rec["requeued"]
+    assert store.get_task(gave_up.id).state == "failed"
+
+
+def test_recover_blocked_keeps_gave_up_over_cap(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    gave_up = store.add_task("GaveUp", "desc", None, 0, "failed", "o")
+    store.incr_requeue_count(gave_up.id)
+    store.incr_requeue_count(gave_up.id)
+    store.incr_requeue_count(gave_up.id)  # rc=3 >= cap 3 -> genuinely gave up
+    rec = store.recover_blocked_tasks(max_requeues=3)
+    assert gave_up.id not in rec["requeued"]
+    assert store.get_task(gave_up.id).state == "failed"
+
+
+def test_recover_blocked_cascades_unsatisfiable_descendants(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    # a genuinely gave-up parent (over cap) permanently blocks its subtree
+    dead = store.add_task("Dead", "desc", None, 0, "failed", "o")
+    for _ in range(3):
+        store.incr_requeue_count(dead.id)
+    child = store.add_task("Child", "desc", None, 0, "queued", "o")
+    store.add_dependencies(child.id, [dead.id])
+    grandchild = store.add_task("Grandchild", "desc", None, 0, "queued", "o")
+    store.add_dependencies(grandchild.id, [child.id])
+
+    rec = store.recover_blocked_tasks(max_requeues=3)
+
+    # the blocked child and grandchild cascade to failed (fixed point)
+    assert child.id in rec["cascaded"]
+    assert grandchild.id in rec["cascaded"]
+    assert store.get_task(child.id).state == "failed"
+    assert store.get_task(grandchild.id).state == "failed"
+    # the dead root stays failed, and nothing claimable remains in that subtree
+    assert not store.ready_queued()
+
+
+def test_recover_blocked_self_heals_satisfied_subtree(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    # transient parent (rc < cap) is requeued, so a non-dead child becomes claimable, not cascaded
+    transient = store.add_task("Transient", "desc", None, 0, "failed", "agent")
+    store.incr_requeue_count(transient.id)  # rc=1 < cap 3
+    child = store.add_task("Child", "desc", None, 0, "queued", "o")
+    store.add_dependencies(child.id, [transient.id])
+
+    rec = store.recover_blocked_tasks(max_requeues=3)
+
+    assert transient.id in rec["requeued"]
+    assert store.get_task(transient.id).state == "queued"
+    # once requeued, the parent is a live queued task again -> child unblock remains queued (not cascaded)
+    assert child.id not in rec["cascaded"]
+    assert store.get_task(child.id).state == "queued"
+    # the requeued parent is claimable, unblocking the child eventually
+    assert transient.id in {t.id for t in store.ready_queued()}
+
+
 def test_get_followups(tmp_path):
     store = TaskStore(tmp_path / "t.db")
     orig = store.add_task("Orig", "d", None, 0, "failed", "o")

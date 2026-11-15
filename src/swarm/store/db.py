@@ -18,7 +18,7 @@ VALID_TRANSITIONS = {
     "running": {"completed", "failed", "removed"},
     "completed": {"verified", "queued", "incomplete", "failed", "removed"},
     "failed": {"queued", "incomplete", "removed"},
-    "incomplete": {"removed", "failed"},
+    "incomplete": {"removed", "failed", "queued"},
     "verified": {"removed"},
     "removed": set(),
 }
@@ -510,12 +510,12 @@ class TaskStore:
         return len(hits)
 
     def resolve_stale_incomplete(self) -> int:
-        """Convert any lingering ``incomplete`` task to ``failed`` (terminal).
+        """Resolve any lingering ``incomplete`` task back to ``queued``.
 
-        ``incomplete`` is now only a transient marker used while a task waits to be requeued
-        or replaced. A task left in ``incomplete`` (e.g. after a crash between judging a task
-        incomplete and spawning its follow-up) is a superseded/gave-up original and should be
-        terminal ``failed``, exactly as the normal replace path leaves it.
+        ``incomplete`` is only a transient marker used while a task waits to be requeued or
+        replaced. A task left in ``incomplete`` (e.g. after a crash between judging a task
+        incomplete and spawning its follow-up) has unfinished work and should be re-queued so
+        an agent redoes it — NOT failed, which would permanently block its dependents.
         """
         with self._lock:
             ids = [
@@ -528,13 +528,64 @@ class TaskStore:
         with self._lock, self._conn:
             for tid in ids:
                 self._conn.execute(
-                    "UPDATE tasks SET state='failed', updated_at=? WHERE id=?",
+                    "UPDATE tasks SET state='queued', lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
                     (_now(), tid),
                 )
             self._conn.commit()
         for tid in ids:
-            self.audit.record("daemon", tid, "incomplete", "failed", detail="stale incomplete resolved to failed at startup")
+            self.audit.record("daemon", tid, "incomplete", "queued", detail="stale incomplete resolved to queued at startup")
         return len(ids)
+
+    def recover_blocked_tasks(self, max_requeues: int) -> dict[str, list[int]]:
+        """Unblock a deadlocked dependency graph from terminal `failed` parents.
+
+        Two steps, each idempotent and safe to run at daemon startup:
+
+        1. Requeue *transient* failures: any `failed` task that has no follow-up carrying its
+           work and whose requeue tally is under ``max_requeues`` is returned to `queued`
+           (it failed e.g. on an LLM connectivity blip and should be retried). Tasks that were
+           superseded by a follow-up/rewrite (``get_followups`` non-empty) or gave up after
+           the requeue cap stay `failed` — those are genuine dead ends.
+
+        2. Cascade-fail blocked descendants to a fixed point: every `queued` task whose parents
+           can never all be verified (`unsatisfiable`) is marked `failed` recursively, so the
+           work is definitively done and the run can reach a clean terminal state instead of
+           freezing on permanently-blocked tasks.
+        """
+        requeued: list[int] = []
+        cascaded: list[int] = []
+        cap = int(max_requeues or 0)
+        now = _now()
+
+        candidates = [t for t in self.get_tasks(["failed"]) if not self.get_followups(t.id)]
+        with self._lock, self._conn:
+            for t in candidates:
+                if cap and t.requeue_count >= cap:
+                    continue  # genuinely gave up; keep failed
+                self._conn.execute(
+                    "UPDATE tasks SET state='queued', lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
+                    (now, t.id),
+                )
+                requeued.append(t.id)
+            self._conn.commit()
+        for tid in requeued:
+            self.audit.record("daemon", tid, "failed", "queued", detail="recovered transient failure to queue at startup")
+
+        changed = True
+        while changed:
+            changed = False
+            for t in self.get_tasks(["queued"]):
+                if self.unsatisfiable(t.id):
+                    with self._lock, self._conn:
+                        self._conn.execute(
+                            "UPDATE tasks SET state='failed', updated_at=? WHERE id=?",
+                            (_now(), t.id),
+                        )
+                        self._conn.commit()
+                    self.audit.record("daemon", t.id, "queued", "failed", detail="blocked by unsatisfiable parent; cascade-recovered at startup")
+                    cascaded.append(t.id)
+                    changed = True
+        return {"requeued": requeued, "cascaded": cascaded}
 
     # ---- leases (crash recovery / handoff) ----
     @staticmethod

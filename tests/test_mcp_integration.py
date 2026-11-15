@@ -422,3 +422,39 @@ def test_mark_failed_tolerant_when_state_moved(swarm_env):
     resp = asyncio.run(_drive())
     assert resp.get("ok") is True  # best-effort, no crash
     assert store.get_task(t.id).state == "queued"
+
+
+def test_swarm_tasks_lean_list_and_full_detail(swarm_env):
+    """swarm://tasks must stay under the SSE size limit and drop heavy bodies, while
+    get_task_detail still returns the full result/description."""
+    port = swarm_env["port"]
+    store = swarm_env["store"]
+    # seed a large queue with a fat result so a non-lean list would blow the 1 MiB SSE cap
+    completed = None
+    for i in range(1500):
+        t = store.add_task(f"T{i}", "x" * 300, None, 0, "queued", "o")
+        if i == 1400:
+            t = store.add_task("Fat", "d" * 300, None, 0, "completed", "o")
+            store.set_result(t.id, "R" * 60000)
+            completed = t
+    assert completed is not None
+
+    async def _go():
+        async with SwarmClient(f"http://127.0.0.1:{port}/mcp").connect() as c:
+            raw = await c.resource("swarm://tasks")
+            tasks = _loads(raw)
+            # payload is a single SSE event; assert it stays well under 1 MiB
+            assert len(raw) < 1_000_000, f"lean payload {len(raw)} bytes exceeds the SSE cap"
+            # lean: bodies stripped, prose capped
+            fat = next(t for t in tasks if t["id"] == completed.id)
+            assert fat["result"] == ""
+            assert fat["resume_context"] == ""
+            assert fat["has_result"] is True
+            assert len(fat["description"]) <= 120
+            assert len(fat["title"]) <= 60
+            # full detail still available on demand
+            detail = _loads(await c.tool("get_task_detail", task_id=completed.id))["task"]
+            assert detail["result"] == "R" * 60000
+            assert detail["description"] == "d" * 300
+
+    asyncio.run(_go())

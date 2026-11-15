@@ -10,6 +10,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
+import openai
 from openai import OpenAI
 
 from .config import BudgetConfig, EmbeddingsConfig, LLMConfig
@@ -23,6 +24,40 @@ DEFAULT_PRICING: dict[str, tuple[float, float]] = {
     "deepseek/deepseek-flash": (0.06, 0.28),
     "*": (0.15, 0.60),
 }
+
+
+class LLMConnectionError(RuntimeError):
+    """Raised when an LLM request fails before/at the transport layer
+    (DNS, connection refused, timeout, auth, or a bare socket fault).
+
+    Distinct from ordinary task failures so the agent harness can surface an
+    LLM connectivity problem clearly instead of a generic per-task error.
+    """
+
+    def __init__(self, base_url: str, detail: str) -> None:
+        self.base_url = base_url
+        super().__init__(f"cannot reach LLM at {base_url}: {detail}")
+
+
+def _raise_transport_error(exc: BaseException, base_url: str) -> None:
+    """Re-raise openai transport/auth/API faults as LLMConnectionError.
+
+    Any other exception is passed through untouched so programming bugs and a
+    bad prompt aren't mislabelled as connectivity problems.
+    """
+    if isinstance(
+        exc,
+        (
+            openai.APIConnectionError,
+            openai.APITimeoutError,
+            openai.AuthenticationError,
+            openai.PermissionDeniedError,
+            openai.RateLimitError,
+            openai.APIError,
+        ),
+    ):
+        raise LLMConnectionError(base_url, f"{type(exc).__name__}: {exc}") from exc
+    raise exc
 
 
 @dataclass
@@ -145,6 +180,30 @@ class LLMClient:
             kwargs["max_tokens"] = self.config.max_output_tokens
         return kwargs
 
+    def ping(self, timeout: float = 8.0) -> None:
+        """Lightweight connectivity check; raises LLMConnectionError if unreachable.
+
+        Uses a short-lived client with retries disabled and a small timeout so boot
+        isn't held up. Non-fatal at startup: it only reports, the harness still comes up.
+        """
+        if not self.config.api_key:
+            return
+        client = OpenAI(
+            api_key=self.config.api_key,
+            base_url=self.config.base_url,
+            timeout=timeout,
+            max_retries=0,
+        )
+        try:
+            client.chat.completions.create(
+                model=self.config.model,
+                messages=[{"role": "user", "content": "ping"}],
+                max_tokens=1,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _raise_transport_error(exc, self.config.base_url)
+            raise
+
     def chat(
         self,
         messages: list[dict[str, Any]],
@@ -155,7 +214,11 @@ class LLMClient:
             raise RuntimeError("LLMClient has no api_key configured; cannot call LLM")
         kwargs = self._request_kwargs(messages, tools)
         kwargs["temperature"] = temperature
-        resp = self._client.chat.completions.create(**kwargs)
+        try:
+            resp = self._client.chat.completions.create(**kwargs)
+        except Exception as exc:  # noqa: BLE001
+            _raise_transport_error(exc, self.config.base_url)
+            raise
         inp, out, cost = _extract_usage(resp, self.config.model)
         self.budget.record(inp, out, cost, self.config.model)
         choice = resp.choices[0]
@@ -177,7 +240,11 @@ class LLMClient:
             raise RuntimeError("LLMClient has no api_key configured; cannot call LLM")
         kwargs = self._request_kwargs(messages, tools)
         kwargs["temperature"] = temperature
-        resp = self._client.chat.completions.create(**kwargs)
+        try:
+            resp = self._client.chat.completions.create(**kwargs)
+        except Exception as exc:  # noqa: BLE001
+            _raise_transport_error(exc, self.config.base_url)
+            raise
         inp, out, cost = _extract_usage(resp, self.config.model)
         self.budget.record(inp, out, cost, self.config.model)
         choice = resp.choices[0]
@@ -198,31 +265,39 @@ class LLMClient:
         kwargs = self._request_kwargs(messages, tools)
         kwargs["temperature"] = temperature
         kwargs["stream"] = True
-        stream = self._client.chat.completions.create(**kwargs)
+        try:
+            stream = self._client.chat.completions.create(**kwargs)
+        except Exception as exc:  # noqa: BLE001
+            _raise_transport_error(exc, self.config.base_url)
+            raise
         chunks: list[str] = []
         reasoning: list[str] = []
         self.last_finish_reason = ""
-        for ev in stream:
-            reason = None
-            fr = None
-            try:
-                choice = ev.choices[0]
-                delta = choice.delta.content
+        try:
+            for ev in stream:
+                reason = None
+                fr = None
                 try:
-                    reason = choice.delta.reasoning_content
+                    choice = ev.choices[0]
+                    delta = choice.delta.content
+                    try:
+                        reason = choice.delta.reasoning_content
+                    except (IndexError, AttributeError, TypeError):
+                        reason = None
+                    fr = choice.finish_reason
                 except (IndexError, AttributeError, TypeError):
-                    reason = None
-                fr = choice.finish_reason
-            except (IndexError, AttributeError, TypeError):
-                delta = None
-            if delta:
-                chunks.append(delta)
-                if on_delta:
-                    on_delta(delta)
-            elif reason:
-                reasoning.append(reason)
-            if fr:
-                self.last_finish_reason = str(fr)
+                    delta = None
+                if delta:
+                    chunks.append(delta)
+                    if on_delta:
+                        on_delta(delta)
+                elif reason:
+                    reasoning.append(reason)
+                if fr:
+                    self.last_finish_reason = str(fr)
+        except Exception as exc:  # noqa: BLE001
+            _raise_transport_error(exc, self.config.base_url)
+            raise
         full = "".join(chunks)
         if not full:
             # Some reasoning models only stream chain-of-thought; fall back so the

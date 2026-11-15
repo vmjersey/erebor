@@ -34,13 +34,19 @@ def _content_text(result: Any) -> Any:
 class SwarmClient:
     """Async MCP client; use `async with SwarmClient(url) as c:`."""
 
-    def __init__(self, url: str) -> None:
+    # Server-sent events cap in the MCP streamable-http transport (default 1 MiB). Raises the
+    # ceiling well above the default so a large queue listing can't break the transport; the
+    # lean `swarm://tasks` view keeps real events small regardless.
+    MAX_SSE_EVENT_SIZE = 8 * 1024 * 1024
+
+    def __init__(self, url: str, max_sse_event_size: int | None = MAX_SSE_EVENT_SIZE) -> None:
         self.url = url
+        self.max_sse_event_size = max_sse_event_size
         self.session: ClientSession | None = None
 
     @asynccontextmanager
     async def connect(self) -> AsyncIterator["SwarmClient"]:
-        async with streamable_http_client(self.url) as streams:
+        async with streamable_http_client(self.url, max_sse_event_size=self.max_sse_event_size) as streams:
             async with ClientSession(streams[0], streams[1]) as session:
                 await session.initialize()
                 self.session = session

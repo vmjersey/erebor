@@ -107,17 +107,31 @@ class Daemon:
         uvicorn.run(app, host=self.cfg.dashboard.host, port=self.cfg.dashboard.port, log_level="warning")
 
     def _sweep_over_requeued(self) -> int:
-        """Give up on tasks whose requeue tally exceeds max_requeues, at startup; also resolve
-        any stale `incomplete` marker left behind by a crash back to the terminal `failed`."""
+        """Startup recovery of the queue before any agent can claim work.
+
+        - Give up on tasks whose requeue tally exceeds max_requeues.
+        - Re-queue any stale `incomplete` marker left by a crash (their work is unfinished;
+          failing them would poison their dependents).
+        - Requeue transient failed tasks (e.g. LLM-connectivity blips) and cascade-fail any
+          queued task that is now permanently blocked by a truly gave-up parent, so a
+          deadlocked graph can finish instead of freezing.
+        """
         n = self.store.give_up_requeued_over_cap(int(self.cfg.max_requeues or 0))
         if n:
             console(f"swarm-daemon: gave up on {n} task(s) over the requeue cap ({self.cfg.max_requeues})")
             log.warning("startup sweep: %s queued task(s) over requeue cap marked failed", n)
         resolved = self.store.resolve_stale_incomplete()
         if resolved:
-            console(f"swarm-daemon: resolved {resolved} stale incomplete task(s) to failed")
-            log.warning("startup sweep: %s stale incomplete task(s) marked failed", resolved)
-        return n + resolved
+            console(f"swarm-daemon: requeued {resolved} stale incomplete task(s)")
+            log.warning("startup sweep: %s stale incomplete task(s) requeued", resolved)
+        rec = self.store.recover_blocked_tasks(int(self.cfg.max_requeues or 0))
+        if rec["requeued"]:
+            console(f"swarm-daemon: requeued {len(rec['requeued'])} transient failed task(s)")
+            log.warning("startup sweep: requeued %s transiently-failed tasks", len(rec["requeued"]))
+        if rec["cascaded"]:
+            console(f"swarm-daemon: cascade-failed {len(rec['cascaded'])} task(s) blocked behind a dead parent")
+            log.warning("startup sweep: cascade-failed %s blocked tasks", len(rec["cascaded"]))
+        return n + resolved + len(rec["requeued"]) + len(rec["cascaded"])
 
     def run(self) -> None:
         # Give up on over-requeued queued tasks before anything can claim them.

@@ -18,7 +18,7 @@ import uuid
 from .client import SwarmClient, _loads, UsageReporter, call_tool_sync
 from .agents import spec_for
 from .config import AgentConfig, PodmanConfig
-from .llm import Budget, LLMClient
+from .llm import Budget, LLMClient, LLMConnectionError
 from .logging import console, get_logger
 from .podman_runner import PodmanRunner
 from .prompts import AGENT_SYSTEM
@@ -79,6 +79,27 @@ class AgentHarness:
             return fresh
         except Exception:  # noqa: BLE001 - never block startup on identity persistence
             return str(uuid.uuid4())
+
+    def _ping_llm(self) -> None:
+        """Report LLM reachability once at startup (non-fatal)."""
+        if not self.cfg.llm.api_key:
+            console(
+                f"swarm-agent {self.name}: no LLM api_key configured ({self.cfg.llm.base_url}); "
+                "using placeholder results (set api_key for real research)"
+            )
+            return
+        try:
+            self.llm.ping(timeout=min(8.0, max(3.0, self.cfg.llm.timeout / 4)))
+            console(f"swarm-agent {self.name}: LLM reachable at {self.cfg.llm.base_url} ({self.cfg.llm.model})")
+        except LLMConnectionError as exc:
+            console(
+                f"swarm-agent {self.name}: WARNING — cannot reach LLM at {exc.base_url}; "
+                "agents will fail tasks until it is back up"
+            )
+            log.warning("agent %s could not reach LLM at startup: %s", self.name, exc)
+        except Exception as exc:  # noqa: BLE001
+            console(f"swarm-agent {self.name}: WARNING — LLM ping failed ({type(exc).__name__}: {exc})")
+            log.warning("agent %s LLM ping failed: %s", self.name, exc)
 
     def stop(self) -> None:
         self._stop = True
@@ -189,6 +210,10 @@ class AgentHarness:
                 submitted = True
                 console(f"swarm-agent {self.name}: completed #{tid} in {elapsed:.1f}s")
                 log.info("agent %s completed task %s", self.name, tid)
+        except LLMConnectionError as exc:
+            console(f"swarm-agent {self.name}: LLM COMMUNICATION FAILED — cannot reach {exc.base_url}: {exc}")
+            log.warning("agent %s could not reach LLM for task %s: %s", self.name, tid, exc)
+            await self._act(c, tid, "error", f"LLM unreachable: {exc}")
         except Exception as exc:  # noqa: BLE001
             console(f"swarm-agent {self.name}: FAILED #{tid}: {type(exc).__name__}: {exc}")
             log.warning("agent %s failed task %s: %s", self.name, tid, exc)
@@ -303,9 +328,12 @@ class AgentHarness:
                     messages.append(
                         {"role": "user", "content": f"Code exit={run.exit_code}\nstdout:\n{run.stdout[:3000]}\nstderr:\n{run.stderr[:2000]}\nIntegrate results and give the final written result."}
                     )
+            await self._act(c, tid, "llm_start", f"checking task completion via {self.cfg.llm.model} (this call can take minutes)")
+            t_gate = time.time()
             done = self.llm.chat(
                 messages + [{"role": "user", "content": "Is the task complete? Reply YES or NO."}]
             ).strip().upper()
+            await self._act(c, tid, "llm_done", f"completion check: '{done}' in {time.time()-t_gate:.1f}s")
             if done.startswith("YES"):
                 break
         result = result or ""
@@ -314,7 +342,10 @@ class AgentHarness:
         if self._stop:
             # Shutdown observed: return partial work now; _run_once releases the task.
             return result or ""
+        await self._act(c, tid, "llm_start", f"writing final result via {self.cfg.llm.model} (this call can take minutes)")
+        t_fin = time.time()
         final = self.llm.chat(messages + [{"role": "user", "content": "Final written result now (no preamble)."}])
+        await self._act(c, tid, "llm_done", f"final result: {len(final)} chars in {time.time()-t_fin:.1f}s")
         return final or result
 
     async def _run_llm_tool(self, c: SwarmClient, tid: int, task: dict, name: str, args: dict) -> str:
@@ -425,6 +456,7 @@ class AgentHarness:
 
     async def run_forever(self) -> None:
         self._install_signal_handlers()
+        self._ping_llm()
         async with SwarmClient(self.url).connect() as c:
             reg = _loads(await c.tool(
                 "register_agent",

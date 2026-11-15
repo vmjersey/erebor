@@ -19,7 +19,7 @@ from .store.vectors import VectorStore
 log = get_logger()
 
 
-def _task_dict(t: Task, store: TaskStore | None = None) -> dict[str, Any]:
+def _task_dict(t: Task, store: TaskStore | None = None, lean: bool = False) -> dict[str, Any]:
     d: dict[str, Any] = {
         "id": t.id,
         "title": t.title,
@@ -38,6 +38,16 @@ def _task_dict(t: Task, store: TaskStore | None = None) -> dict[str, Any]:
         "resume_context": t.resume_context,
         "children_generated": t.children_generated,
     }
+    if lean:
+        # Bulk/list view: keep every lightweight field plus the dependency flags the
+        # orchestrator uses to manage the queue, but drop the heavy bodies (result,
+        # resume_context) and cap the prose so a large queue stays far under the MCP
+        # SSE event size limit. Consumers that need full bodies fetch `get_task_detail`.
+        d["has_result"] = bool(t.result)
+        d["title"] = (d["title"] or "")[:60]
+        d["description"] = (d["description"] or "")[:120]
+        d["result"] = ""
+        d["resume_context"] = ""
     if store is not None:
         d["dependencies"] = store.get_dependencies(t.id)
         d["ready"] = store.dependencies_satisfied(t.id)
@@ -84,11 +94,11 @@ class SwarmServer:
         self._register_resources()
 
     # ---------------------------------------------------------- helpers
-    def _task_json(self, states: list[str] | None = None, limit: int = 500) -> str:
+    def _task_json(self, states: list[str] | None = None, limit: int | None = None, lean: bool = False) -> str:
         tasks = self.store.get_tasks(states)
         if limit:
             tasks = tasks[:limit]
-        return json.dumps([_task_dict(t, self.store) for t in tasks])
+        return json.dumps([_task_dict(t, self.store, lean=lean) for t in tasks])
 
     # ---------------------------------------------------------- tools
     def _register_tools(self) -> None:
@@ -372,7 +382,7 @@ class SwarmServer:
 
         @s.resource("swarm://tasks", name="tasks", description="All tasks in the queue.", mime_type="application/json")
         def tasks() -> str:
-            return self._task_json()
+            return self._task_json(lean=True)
 
         @s.resource("swarm://agents", name="agents", description="Registered agent harnesses.", mime_type="application/json")
         def agents() -> str:
