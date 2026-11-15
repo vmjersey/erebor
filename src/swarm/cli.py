@@ -16,13 +16,27 @@ from .config import load_agent_config, load_swarm_config
 from .daemon import Daemon
 
 
+def default_log_file(role: str, name: str = "", uid: str = "") -> str:
+    """Default per-process log filename (in the process working directory).
+
+    daemon -> daemon.log; orchestrator -> orchestrator.log; each agent gets a unique
+    `agent-<name>-<uid8>.log` so distinct agent processes sharing a directory don't collide.
+    """
+    if role == "agent":
+        return f"agent-{name}-{uid[:8]}.log"
+    return f"{role}.log"
+
+
 def daemon_main(argv: list[str] | None = None) -> None:
-    """swarm daemon [--config swarm.toml] [--problem problem.toml]"""
+    """swarm daemon [--config swarm.toml] [--problem problem.toml] [--log-file PATH]"""
     p = argparse.ArgumentParser(prog="swarm daemon", description="Run the Swarm MCP server, queue, and dashboard.")
     p.add_argument("--config", default=os.environ.get("SWARM_CONFIG", "swarm.toml"))
     p.add_argument("--problem", help="problem.toml with the research question to arm the run.")
+    p.add_argument("--log-file", default="", help="path to this daemon's log file (default: [logging].file or daemon.log in the working directory)")
     args = p.parse_args(argv)
     cfg = load_swarm_config(args.config)
+    # --log-file overrides the config file path; otherwise fall back to config or a local default.
+    cfg.logging.file = args.log_file or cfg.logging.file or default_log_file("daemon")
     daemon = Daemon(cfg)
     if args.problem:
         daemon.load_problem(args.problem)
@@ -34,21 +48,26 @@ def agent_main(argv: list[str] | None = None) -> None:
     p.add_argument("--config", default=os.environ.get("SWARM_AGENT_CONFIG", "agent.toml"))
     p.add_argument("--name", default="agent")
     p.add_argument("--workdir", default="", help="run/identity directory (default: config workdir or process cwd)")
+    p.add_argument("--log-file", default="", help="path to this agent's log file (default: agent-<name>-<uid8>.log in the working directory)")
     args = p.parse_args(argv)
     cfg = load_agent_config(args.config)
     harness = AgentHarness(cfg, name=args.name, workdir=args.workdir or cfg.workdir or None)
+    from .logging import setup_logging
+
+    setup_logging(args.log_file or default_log_file("agent", harness.name, harness.agent_uid), "INFO")
     asyncio.run(harness.run_forever())
 
 
 def orchestrator_main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="swarm orchestrator", description="Run the orchestrator as a standalone MCP client.")
     p.add_argument("--config", default=os.environ.get("SWARM_CONFIG", "swarm.toml"))
+    p.add_argument("--log-file", default="", help="path to the orchestrator's log file (default: orchestrator.log in the working directory)")
     args = p.parse_args(argv)
     cfg = load_swarm_config(args.config)
     from .logging import setup_logging
     from .orchestrator import Orchestrator
 
-    setup_logging(cfg.logging.file, cfg.logging.level)
+    setup_logging(args.log_file or default_log_file("orchestrator"), cfg.logging.level)
     asyncio.run(Orchestrator(cfg).run_forever())
 
 

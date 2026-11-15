@@ -8,11 +8,27 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+# The log file the current process writes its console() lines to. Set up by setup_logging();
+# None before/without configuration means console() only goes to the terminal.
+_LOG_FILE: Path | None = None
+_lock = threading.Lock()
+
 
 def console(msg: str) -> None:
-    """Unconditional terminal progress line (stderr), never suppressed by log levels."""
+    """Unconditional terminal progress line (stderr), never suppressed by log levels.
+
+    Also mirrored into the process's configured log file so the file carries the full story.
+    """
     ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
-    print(f"[{ts}] {msg}", file=sys.stderr, flush=True)
+    line = f"[{ts}] {msg}"
+    print(line, file=sys.stderr, flush=True)
+    if _LOG_FILE is not None:
+        try:
+            with _lock:
+                with open(_LOG_FILE, "a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+        except OSError:  # never let a log write take the process down
+            pass
 
 
 class AuditLog:
@@ -39,6 +55,11 @@ def setup_logging(file: str | None, level: str = "INFO") -> logging.Logger:
     logger = logging.getLogger("swarm")
     logger.setLevel(level.upper())
     formatter = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    global _LOG_FILE
+    if file:
+        if not Path(file).is_absolute():
+            file = str(Path.cwd() / file)
+        _LOG_FILE = Path(file)
 
     if logger.handlers:
         return logger
