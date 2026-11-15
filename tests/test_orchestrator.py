@@ -887,3 +887,31 @@ def test_verify_prompt_contract_parses_exact_format():
     )
     assert Orchestrator._parse_verdict("VERIFIED") == ("verified", "ok")
     assert Orchestrator._parse_verdict("INCORRECT: fabricated sources") == ("requeue", "fabricated sources")
+
+
+def test_tick_line_deduped_and_question_announced_once(server_env, capsys):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    # one active task -> decomposition is skipped (stable), no state churn between ticks
+    task = store.add_task("T", "desc", None, 0, "queued", "o")
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        async with SwarmClient(url).connect() as c:
+            await c.tool("start_run", question="Resolve the VHC")
+            await orch._tick(c)
+            await orch._tick(c)               # unchanged -> no second tick line
+            store.transition(task.id, "running", "agent")
+            await orch._tick(c)               # changed -> prints again
+
+    capsys.readouterr()  # clear anything before the capture
+    asyncio.run(_driver())
+    err = capsys.readouterr().err
+    tick_lines = [l for l in err.splitlines() if "tick:" in l]
+    q_lines = [l for l in err.splitlines() if "research question:" in l]
+    # deduped: unchanged tick prints once, state-change prints once; question prints once
+    assert len(tick_lines) == 2, tick_lines
+    assert len(q_lines) == 1, q_lines
+    assert all("q=" not in l for l in tick_lines)

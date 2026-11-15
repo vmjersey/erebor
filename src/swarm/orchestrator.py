@@ -30,6 +30,11 @@ from .prompts import (
 
 log = get_logger()
 
+# Only re-print the (unchanged) per-tick status line at most this often; it is otherwise
+# printed only when the queue-state summary actually changes, so the console/log isn't a
+# one-line-per-second wall.
+_LIVENESS_SECONDS = 30.0
+
 
 class Orchestrator:
     def __init__(
@@ -53,6 +58,10 @@ class Orchestrator:
         self.question = ""
         self._warned_no_agents = False
         self._completion_asked = False
+        self._last_tick = ""
+        self._last_tick_ts = 0.0
+        self._announced_question = ""
+        self._warned_skip = False
         self.workdir = str(os.getcwd()).rstrip(os.sep) or os.sep
         self.agent_uid = self._load_or_create_identity()
 
@@ -209,10 +218,18 @@ class Orchestrator:
         counts = {}
         for t in tasks:
             counts[t["state"]] = counts.get(t["state"], 0) + 1
-        console(
-            f"tick: run={run.get('status')!r} tasks={ {k: counts[k] for k in sorted(counts)} or 0 }"
-            f" q={self.question or '(none)'}"
-        )
+        # Only reprint the tick summary when it changed or ~30s has passed (liveness), so the
+        # console/log doesn't become one identical line per second.
+        summary = f"run={run.get('status')!r} tasks={ {k: counts[k] for k in sorted(counts)} or 0 }"
+        now = time.time()
+        if summary != self._last_tick or now - self._last_tick_ts >= _LIVENESS_SECONDS:
+            console(f"tick: {summary}")
+            self._last_tick = summary
+            self._last_tick_ts = now
+        # Announce the research question once, only when it changes (never on every tick).
+        if self.question and self.question != self._announced_question:
+            console(f"research question: {self.question}")
+            self._announced_question = self.question
 
         # End conditions
         if run.get("status") in ("answered", "ended", "budget_exhausted"):
@@ -386,8 +403,11 @@ class Orchestrator:
         if self._decomposed_question != self.question:
             active = [t for t in tasks if t["state"] in ("proposed", "queued", "running", "failed", "completed", "incomplete")]
             if active:
-                console(f"create-work: skipped (already {len(active)} active task(s))")
+                if not self._warned_skip:
+                    console(f"create-work: skipped (already {len(active)} active task(s))")
+                    self._warned_skip = True
                 return  # don't decompose on top of existing work
+            self._warned_skip = False
             items = await self._decompose_question(self.question)
             await self._create_batch(c, items, parent=None)
             self._decomposed_question = self.question
