@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from .store.db import Task
-
 TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "search_context": {
         "type": "function",
@@ -43,10 +41,3 @@ def spec_for(agent_type, tool_configs=None) -> list[dict[str, Any]]:
     return out
 
 
-def task_prompt(task: Task, agent_types) -> str:
-    types = "\n".join(f"- {t.id}: {t.description}" for t in agent_types)
-    return (
-        f"Research task #{task.id}: {task.title}\n\nDescription:\n{task.description}\n\n"
-        f"Available agent types:\n{types}\n\n"
-        "Complete the task and write your final answer as the result."
-    )

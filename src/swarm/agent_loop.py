@@ -242,13 +242,17 @@ class AgentHarness:
             c, tid, "llm_start",
             f"calling model {self.cfg.llm.model} (base={self.cfg.llm.base_url}, timeout={self.cfg.llm.timeout}s)",
         )
+        atype_cfg = self.agent_types_by_id.get(task.get("required_agent_type") or "")
+        system = AGENT_SYSTEM
+        if atype_cfg and atype_cfg.system_prompt.strip():
+            # Compose the universal output rules with the type-specific role/instructions.
+            system = f"{AGENT_SYSTEM}\n\n{atype_cfg.system_prompt.strip()}"
         messages: list[dict] = [
-            {"role": "system", "content": AGENT_SYSTEM},
+            {"role": "system", "content": system},
             {"role": "user", "content": f"TASK: {task['title']}\n\n{task['description']}\n\nPrior context:\n{json.dumps(context, indent=2)[:4000]}\n\n{resume}\n\nWrite the finished result for this task."},
         ]
         # Tool schemas available to this task's agent type (config + registry).
-        atype = self.agent_types_by_id.get(task.get("required_agent_type") or "")
-        tools = spec_for(atype, self.cfg.tools) if atype else []
+        tools = spec_for(atype_cfg, self.cfg.tools) if atype_cfg else []
         use_tools = bool(tools)
         if use_tools:
             console(f"  -> tool-capable turn ({len(tools)} schema(s): {[s['function']['name'] for s in tools]})")

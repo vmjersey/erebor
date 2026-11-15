@@ -277,59 +277,27 @@ class Orchestrator:
                     await c.tool("add_verdict", task_id=t["id"], decision="verified", note=note)
                     await self._act(c, t["id"], "verify", "verified by orchestrator", note)
                     log.info("verified task %s (%s)", t["id"], note)
-                elif verdict == "requeue":
+                else:
+                    # A verification failure: both INCORRECT ('requeue') and INCOMPLETE
+                    # ('newtask') count toward the requeue cap. The first N-1 failures requeue
+                    # the SAME task with a clarified description; only once the task has been
+                    # requeued `max_requeues` times is it marked failed (terminal) and replaced
+                    # with differently-scoped rewrite task(s).
                     n = int(t.get("requeue_count", 0) or 0)
                     max_requeues = int(self.cfg.max_requeues or 0)
                     if max_requeues and n >= max_requeues:
-                        # Requeued too many times: give up (terminal failed), never re-claimed.
+                        # Failed verification too many times: terminal failed, never re-claimed.
                         await c.tool("fail_task", task_id=t["id"])
-                        await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"requeued {n} times (max {max_requeues}); gave up: {note}")
-                        await self._act(c, t["id"], "verify", f"gave up after {n} requeues (max {max_requeues})", note)
-                        log.warning("gave up on task %s after %s requeues (max %s)", t["id"], n, max_requeues)
+                        await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"failed verification {n + 1} times (max {max_requeues} requeues); gave up: {note}")
+                        await self._act(c, t["id"], "verify", f"gave up after {n} requeues (max {max_requeues}); replacing task", note)
+                        log.warning("gave up on task %s after %s requeues (max %s); replacing", t["id"], n, max_requeues)
                         await self._replace_failed_task(c, t)
                     else:
                         await c.tool("requeue_task", task_id=t["id"], clear_result=True, new_description=self._clarified(t, note))
                         self._seen_completed.discard(t["id"])  # it will be re-verified when completed again
                         await c.tool("add_verdict", task_id=t["id"], decision="requeued", note=note)
-                        await self._act(c, t["id"], "verify", "requeued by orchestrator", note)
+                        await self._act(c, t["id"], "verify", f"requeued by orchestrator (verification failure {n + 1})", note)
                         log.warning("requeued task %s (%s)", t["id"], note)
-                else:  # newtask
-                    depth = int(t.get("followup_depth", 0) or 0)
-                    max_depth = int(self.cfg.max_followup_depth or 0)
-                    if t.get("final_retry"):
-                        # Already had its final retry; stop the follow-up chain here.
-                        await c.tool("fail_task", task_id=t["id"])
-                        await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"gave up after final retry (max follow-up depth {max_depth} reached): {note}")
-                        await self._act(c, t["id"], "verify", f"stopped after final retry (max follow-up depth {max_depth})", note)
-                        log.warning("stopped task %s after final retry (depth %s)", t["id"], depth)
-                    elif depth < max_depth:
-                        prior = (t.get("result") or "").strip()
-                        new_desc = (
-                            f"REMAINING WORK on task #{t['id']} ('{t['title']}'). The original was judged incomplete.\n"
-                            f"Reason: {note}\n"
-                            f"\nPrior partial result from the last agent:\n{prior[-4000:] or '(none)'}\n"
-                            f"\nOriginal description:\n{t['description']}"
-                        )
-                        await c.tool("mark_incomplete", task_id=t["id"])
-                        res = await c.tool(
-                            "create_task", title=f"[incomplete] {t['title']}", description=new_desc,
-                            priority=t["priority"], followup_of=t["id"],
-                        )
-                        info = _loads(res) or {}
-                        followup_id = (info.get("task") or {}).get("id")
-                        await c.tool("fail_task", task_id=t["id"])
-                        await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"judged incomplete; follow-up #{followup_id} created: {note}")
-                        await self._act(c, t["id"], "verify", "marked failed and created follow-up task (orchestrator)", note)
-                        log.warning("marked task %s failed and created follow-up (depth %s of %s)", t["id"], depth, max_depth)
-                        if followup_id:
-                            await self._rewire_dependents(c, t["id"], [followup_id])
-                    else:
-                        # At max depth, not yet final-retried: one last requeue of the same task.
-                        await c.tool("mark_final_retry", task_id=t["id"], new_description=self._clarified(t, note))
-                        self._seen_completed.discard(t["id"])  # it will be re-verified on its final retry
-                        await c.tool("add_verdict", task_id=t["id"], decision="incomplete", note=f"final retry (max follow-up depth {max_depth} reached): {note}")
-                        await self._act(c, t["id"], "verify", "final retry at max follow-up depth", note)
-                        log.warning("final retry given to task %s at max depth %s (%s)", t["id"], max_depth, note)
 
         # 3. Failure handling
         for t in tasks:

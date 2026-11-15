@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+import asyncio
+import json
+
+from swarm.agent_loop import AgentHarness
+from swarm.config import AgentConfig, LLMConfig
+from swarm.llm import LLMConnectionError
+
+
+class _FakeClient:
+    """Minimal async MCP client stub returning JSON strings, like the real tool()."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    async def tool(self, name: str, **kwargs: object) -> str:
+        self.calls.append((name, kwargs))
+        if name == "claim_task":
+            return json.dumps(
+                {
+                    "claimed": True,
+                    "task": {"id": 1, "title": "T", "description": "d", "required_agent_type": ""},
+                    "workdir": "/tmp/w",
+                    "lease_ttl": 240000.0,
+                }
+            )
+        if name in ("search_context", "submit_result"):
+            return "[]" if name == "search_context" else json.dumps({"ok": True})
+        return "{}"
+
+
+def _bool(name: str, calls: list["tuple[str, dict]"]) -> bool:
+    return any(c[0] == name for c in calls)
+
+
+async def _run_once(bomb: type[BaseException]) -> list["tuple[str, dict]"]:
+    cfg = AgentConfig(llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"))
+    harness = AgentHarness(cfg, name="test", workdir="/tmp/opencode")
+
+    async def _boom(self, c, task, tid, context, resume=""):
+        if bomb is LLMConnectionError:
+            raise LLMConnectionError("http://llm.test/v1", "APIConnectionError: no reply")
+        raise bomb("boom")
+
+    harness._work = _boom  # type: ignore[method-assign]
+    client = _FakeClient()
+    try:
+        await harness._run_once(client)
+    finally:
+        harness.shutdown()
+    return client.calls
+
+
+def test_llm_connection_error_releases_not_fails():
+    calls = asyncio.run(_run_once(LLMConnectionError))
+    # task is returned to the queue for retry, NOT marked failed and NOT submitted
+    assert _bool("release_task", calls)
+    assert not _bool("mark_failed", calls)
+    assert not _bool("submit_result", calls)
+
+
+def test_generic_task_error_still_marks_failed():
+    calls = asyncio.run(_run_once(RuntimeError))
+    assert _bool("mark_failed", calls)
+    assert not _bool("submit_result", calls)
+def test_work_uses_per_type_system_prompt():
+    from swarm.config import AgentType
+    from swarm.prompts import AGENT_SYSTEM
+
+    cfg = AgentConfig(llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"))
+    cfg.agent_types = [AgentType(id="research", name="Research", description="d",
+                                 system_prompt="TYPE_SPECIFIC: be thorough and cite sources.")]
+    harness = AgentHarness(cfg, name="test", workdir="/tmp/opencode")
+
+    from swarm.llm import ChatResult
+
+    captured = {}
+
+    def fake_chat_tools(messages, tools, **kw):
+        captured["system"] = messages[0]["content"]
+        return ChatResult(content="stub result", tool_calls=[])
+
+    harness.llm.chat_tools = fake_chat_tools  # type: ignore[assignment]
+    harness.llm.chat = lambda *a, **k: "YES"  # completion gate + final result
+
+    class FakeCL:
+        async def tool(self, *a, **k):
+            return "{}"
+
+    async def _go():
+        await harness._work(FakeCL(), {"id": 1, "title": "T", "description": "work",
+                                      "required_agent_type": "research"}, 1, [])
+
+    asyncio.run(_go())
+    harness.shutdown()
+    assert "TYPE_SPECIFIC: be thorough" in captured["system"]
+    assert AGENT_SYSTEM.splitlines()[0] in captured["system"]  # universal rules still present

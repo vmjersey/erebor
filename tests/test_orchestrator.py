@@ -186,76 +186,73 @@ def _make_completed(store, title="done"):
     return t
 
 
-def test_incomplete_verify_creates_marked_followup(server_env):
+def test_incomplete_verify_requeues_same_task_below_cap(server_env):
     port = server_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
     store = server_env["store"]
     t = _make_completed(store, title="Original incomplete task")
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)  # max_requeues default 3
         orch.url = url
         orch._verify = _mk_verify("newtask", "missing the evidence section and a conclusion")
         async with SwarmClient(url).connect() as c:
             await orch._tick(c)
 
     asyncio.run(_driver())
+    # an INCOMPLETE verdict below the requeue cap requeues the SAME task; no follow-up yet
     queued = [x for x in store.get_tasks(["queued"])]
     assert len(queued) == 1
-    follow = queued[0]
-    assert follow.title.startswith("[incomplete]")
-    assert "Original incomplete task" in follow.title
-    assert "REMAINING WORK" in follow.description
-    # the actual reason is posted to the follow-up description so the next agent can continue
-    assert "missing the evidence section and a conclusion" in follow.description
-    # the prior agent's partial result is embedded too
-    assert "sufficiently detailed result body" in follow.description
-    # the original task is marked failed (terminal, superseded) in the queue, not left completed
+    assert queued[0].id == t.id
     orig = store.get_task(t.id)
-    assert orig.state == "failed"
-    # the incompleteness reason is recorded in the original task's verdict history
+    assert orig.state == "queued"
+    assert orig.requeue_count == 1
+    assert not orig.title.startswith("[incomplete]")
+    # the judge's reason is carried in the clarified description for the next attempt
+    assert "missing the evidence section and a conclusion" in orig.description
+    # the reason is recorded as a requeued verdict, not a failure
     verdicts = store.get_verdicts(t.id)
-    assert any(v["decision"] == "failed" and "missing the evidence" in v["note"] for v in verdicts)
+    assert any(v["decision"] == "requeued" and "missing the evidence" in v["note"] for v in verdicts)
 
 
-def test_followup_chain_capped_with_final_retry(server_env):
+def test_incomplete_verdicts_requeue_then_fail_and_replace(server_env):
     port = server_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
     store = server_env["store"]
     orig = _make_completed(store, title="Original task")
 
     cfg = SwarmConfig()
-    cfg.max_followup_depth = 2
+    cfg.max_requeues = 2  # -> requeue twice, then fail + replace on the 3rd verification failure
 
     async def _driver():
         orch = Orchestrator(cfg, poll_interval=0.05)
         orch.url = url
         orch._verify = _mk_verify("newtask", "still missing X")
-        def _make_running(fu):
-            store.claim_next("tester", ttl_seconds=30)
-            store.set_result(fu.id, f"partial attempt")
-            store.transition(fu.id, "completed", "agent")
+
+        def _complete_again():
+            store.set_result(orig.id, "partial attempt")
+            store.transition(orig.id, "running", "tester")
+            store.transition(orig.id, "completed", "agent")
 
         async with SwarmClient(url).connect() as c:
-            await orch._tick(c)  # orig -> follow-up A (depth 1), orig failed
-            for _ in range(6):  # complete + re-verify each follow-up until the chain stops
-                queued = store.get_tasks(["queued"])
-                if not queued:
-                    break
-                _make_running(queued[0])
+            # failures 1 & 2 requeue the same task; failure 3 hits the cap (fail + replace)
+            for _ in range(3):
                 await orch._tick(c)
+                if store.get_task(orig.id).state == "queued":
+                    _complete_again()
+            await orch._tick(c)
 
     asyncio.run(_driver())
-    all_tasks = store.get_tasks()
-    # exactly original + A + B = 3 tasks; the chain does NOT grow without bound
-    assert len(all_tasks) == 3, f"expected chain to stop at 3, got {len(all_tasks)}"
-    a = next(t for t in all_tasks if t.followup_of == orig.id)
-    b = next(t for t in all_tasks if t.followup_of == a.id)
-    assert a.state == "failed"   # superseded by its follow-up B
-    assert b.state == "failed"   # final retry exhausted -> terminal failed
-    assert b.final_retry == 1  # it got the one final retry, then stopped
-    # the follow-up was seeded with the parent's partial result
-    assert "A real, sufficiently detailed result body" in a.resume_context
+    real_orig = store.get_task(orig.id)
+    assert real_orig.state == "failed"          # replaced only after hitting the requeue cap
+    assert real_orig.requeue_count == 2         # requeued exactly twice
+    # a replacement task was created "in a different way" (rewrite/split), wired as its follow-up
+    rewrites = [x for x in store.get_tasks(["queued"]) if x.followup_of == orig.id]
+    assert rewrites, "expected a replacement task after the requeue cap"
+    # two requeue verdicts, then a final failed verdict
+    verdicts = store.get_verdicts(orig.id)
+    assert sum(1 for v in verdicts if v["decision"] == "requeued") == 2
+    assert any(v["decision"] == "failed" for v in verdicts)
 
 
 def _arm_running(store, question="Q?"):
@@ -397,7 +394,8 @@ def test_verify_records_reason_history(server_env):
 
     asyncio.run(_driver())
     verdicts = store.get_verdicts(t.id)
-    assert verdicts and verdicts[0]["decision"] == "failed"
+    # first INCOMPLETE verdict requeues the task (not failed), recording the judge's reason
+    assert verdicts and verdicts[0]["decision"] == "requeued"
     assert "missing citations to back the claim" in verdicts[0]["note"]
 
 
@@ -723,7 +721,7 @@ def test_orchestrator_heartbeats_while_verifying(server_env):
     assert "verifying task #1" in messages
 
 
-def test_incomplete_followup_rewires_dependents(server_env):
+def test_incomplete_verify_fails_then_rewires_dependents(server_env):
     port = server_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
     store = server_env["store"]
@@ -735,24 +733,34 @@ def test_incomplete_followup_rewires_dependents(server_env):
     dep2 = store.add_task("Dependent2", "depends on both", None, 0, "queued", "o")
     store.add_dependencies(dep2.id, [orig.id, other.id])
 
+    cfg = SwarmConfig()
+    cfg.max_requeues = 2  # -> 3rd INCOMPLETE verdict fails the task and rewires its dependents
+
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(cfg, poll_interval=0.05)
         orch.url = url
         orch._verify = _mk_verify("newtask", "missing the evidence section and a conclusion")
         async with SwarmClient(url).connect() as c:
+            for _ in range(3):
+                await orch._tick(c)
+                cur = store.get_task(orig.id)
+                if cur and cur.state == "queued":
+                    store.set_result(orig.id, "partial attempt")
+                    store.transition(orig.id, "running", "tester")
+                    store.transition(orig.id, "completed", "agent")
             await orch._tick(c)
 
     asyncio.run(_driver())
     assert store.get_task(orig.id).state == "failed"
     follow = next(x for x in store.get_tasks(["queued"]) if x.followup_of == orig.id)
 
-    # dependents now point at the follow-up (not the dead original) and are no longer
-    # unsatisfiable; they wait for the follow-up to be verified before running.
+    # dependents now point at the replacement (not the dead original) and are no longer
+    # unsatisfiable; they wait for the replacement to be verified before running.
     assert store.get_dependencies(dep.id) == [follow.id]
     assert not store.unsatisfiable(dep.id)
     assert dep.id not in {x.id for x in store.ready_queued()}
 
-    # dep2 keeps its other parent and gains the follow-up
+    # dep2 keeps its other parent and gains the replacement
     assert set(store.get_dependencies(dep2.id)) == {other.id, follow.id}
     assert not store.unsatisfiable(dep2.id)
 
@@ -771,11 +779,21 @@ def test_followup_rewires_dependents_even_in_large_queue(server_env):
     store.add_dependencies(dep.id, [orig.id])
     assert dep.id > 500
 
+    cfg = SwarmConfig()
+    cfg.max_requeues = 2  # -> 3rd INCOMPLETE verdict fails the task and rewires dependents
+
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(cfg, poll_interval=0.05)
         orch.url = url
         orch._verify = _mk_verify("newtask", "incomplete")
         async with SwarmClient(url).connect() as c:
+            for _ in range(3):
+                await orch._tick(c)
+                cur = store.get_task(orig.id)
+                if cur and cur.state == "queued":
+                    store.set_result(orig.id, "partial attempt")
+                    store.transition(orig.id, "running", "tester")
+                    store.transition(orig.id, "completed", "agent")
             await orch._tick(c)
 
     asyncio.run(_driver())
@@ -833,3 +851,39 @@ def test_judge_enforces_deadline_returns_requeue():
         stop.set()  # release the leaked worker thread so the process can exit
     assert verdict == "requeue"
     assert "timed out" in note
+
+def test_decompose_prompt_types_strict_and_valid():
+    from swarm.prompts.orchestrator import DECOMPOSE_SYSTEM, EXPAND_SYSTEM, REWRITE_SYSTEM, DIRECTOR_TYPES
+    allowed = Orchestrator._ALLOWED_AGENT_TYPES
+    # director may emit only a subset of the allowed types (never synthesis)
+    for t in ["research", "code", "planner", "extraction", "reviewer", "editor"]:
+        assert t in allowed
+    assert "synthesis" not in DIRECTOR_TYPES
+    for sys in (DECOMPOSE_SYSTEM, EXPAND_SYSTEM, REWRITE_SYSTEM):
+        assert "depends_on: #k" in sys          # documented parseable format
+        assert "machine-parsed" in sys.lower() or "parse" in sys.lower()
+    # concrete sampled reply in the strict format survives the real parser, and noise lines drop
+    reply = (
+        "```\n"
+        "research | Survey GNN methods | List GNN approaches for tabular data with sources. Success: annotated table. | depends_on: #0\n"
+        "code | Baseline script | Write a runnable baseline classifier. Success: prints accuracy. | depends_on: #1\n"
+        "reviewer | Check survey | Verify each cited result is real and labelled. Success: corrected list. | depends_on: #1\n"
+        "some stray prose that is not a task\n"
+        "```"
+    )
+    parsed = Orchestrator._parse_decomposition(reply)
+    assert len(parsed) >= 3
+    assert {p[2] for p in parsed} <= allowed
+    titles = [p[0] for p in parsed]
+    assert "Survey GNN methods" in titles and "Baseline script" in titles
+
+
+def test_verify_prompt_contract_parses_exact_format():
+    from swarm.prompts.orchestrator import VERIFY_SYSTEM
+    assert "VERIFIED" in VERIFY_SYSTEM and "INCOMPLETE" in VERIFY_SYSTEM and "INCORRECT" in VERIFY_SYSTEM
+    # the documented example line parses as newtask with the reason
+    assert Orchestrator._parse_verdict("INCOMPLETE: the evidence section is missing") == (
+        "newtask", "the evidence section is missing"
+    )
+    assert Orchestrator._parse_verdict("VERIFIED") == ("verified", "ok")
+    assert Orchestrator._parse_verdict("INCORRECT: fabricated sources") == ("requeue", "fabricated sources")
