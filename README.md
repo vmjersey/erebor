@@ -14,14 +14,14 @@ and `agent.toml` (agents).
 ```
                      swarm daemon (long-running server process)
    ┌────────────────────────────────────────────────────────────────┐
-   │  SQLite store (tasks/agents/run/counters)                         │
+   │  SQLite store (tasks/agents/run/counters/task_usage)           │
    │  ChromaDB (semantic search over completed task context)        │
    │  Budget (token/money counters + pricing table)                 │
    │  MCP server (Streamable HTTP)   ── on 127.0.0.1:8000/mcp      │
    │  Dashboard (FastAPI)            ── on 127.0.0.1:8080           │
    └──────────▲────────────────▲────────────────────▲───────────────┘
               │                │                    │
-      swarm-orchestrator   swarm-agent      `swarm status|budget|agents|end` / web UI
+      swarm-orchestrator   swarm-agent      `swarm status|budget|agents|publish|end` / web UI
       (MCP client)         (MCP client)                     (MCP client)
 ```
 
@@ -32,9 +32,10 @@ and `agent.toml` (agents).
   state for an original task that was superseded by follow-up sub-tasks or given up after
   `max_requeues`; `removed` is used for deletions).
 - **Task dependencies**: the orchestrator decomposes the research question into a dependency
-  tree (`depends_on` parents). A task is only claimable once every one of its parents reaches a
-  terminal state (`verified` / `removed` / `failed` / `incomplete`); until then it stays
-  `queued` but is marked **(blocked)** on the dashboard.
+  tree (`depends_on` parents). A task is only claimable once every one of its parents reaches
+  `verified`; until then it stays `queued` but is marked **(blocked)** on the dashboard (or
+  **(never runs)** if a parent is permanently dead in `failed`/`removed`/`incomplete` without
+  replacements).
 - The **run** carries a status surfaced by `swarm://run` and the `/run` page:
   `idle` → `running` → `answered` (final report published), or `ended` / `budget_exhausted`.
 - Every proposed task is vetted by the **orchestrator**: it either approves it to `queued` or
@@ -67,24 +68,28 @@ swarm agent --config agent.toml
 swarm status
 swarm budget
 swarm agents
+swarm publish
 swarm end
 open http://127.0.0.1:8080
 ```
 
 ## CLI
 
-One binary `swarm` with subcommands; `swarm-orchestrator` / `swarm-agent` also exist standalone.
+One binary `swarm` with subcommands (also usable via `python -m swarm.cli <subcommand>`); `swarm-orchestrator` and `swarm-agent` also exist as standalone entrypoints.
 
 | Command | Purpose |
 | --- | --- |
-| `swarm daemon --config swarm.toml [--problem problem.toml]` | Run the MCP server + queue + dashboard. With `--problem`, arm the run (folded "submit"). Server-only: it does not run the orchestrator. |
-| `swarm orchestrator --config swarm.toml` | Run the orchestrator as a standalone MCP client. It only manages the queue (vet/verify/create/final report); it never spawns agents. |
-| `swarm agent --config agent.toml` | Launch an agent harness client (one task at a time). |
+| `swarm daemon [--config swarm.toml] [--problem problem.toml] [--log-file PATH]` | Run the MCP server + queue + dashboard. With `--problem`, arm the run (folded "submit"). Server-only: it does not run the orchestrator. |
+| `swarm orchestrator [--config swarm.toml] [--log-file PATH]` | Run the orchestrator as a standalone MCP client. It only manages the queue (vet/verify/create/final report); it never spawns agents. |
+| `swarm agent [--config agent.toml] [--name NAME] [--workdir DIR] [--log-file PATH]` | Launch an agent harness client (one task at a time). |
 | `swarm status [--daemon-config swarm.toml]` | Show queue, run status, budget. |
 | `swarm budget [--daemon-config swarm.toml]` | Show token and cost usage. |
 | `swarm agents [--daemon-config swarm.toml]` | List registered agent harnesses. |
 | `swarm publish [--daemon-config swarm.toml]` | Build the final report from verified tasks and mark the run answered (manual override). |
 | `swarm end [--reason ...] [--daemon-config swarm.toml]` | End the swarm. |
+
+- **Environment overrides:** `SWARM_CONFIG` overrides `--config` / `--daemon-config` (default `swarm.toml`); `SWARM_AGENT_CONFIG` overrides `--config` for `swarm agent` (default `agent.toml`).
+- **Per-process log files:** each process writes to its own log by default (`daemon.log`, `orchestrator.log`, and `agent-<name>-<uid8>.log` in the agent's working directory), or to `--log-file PATH` when specified. Terminal status lines (`console()`) are written to both `stderr` and the active process log file.
 
 `problem.toml` is a per-run question file:
 
@@ -95,16 +100,16 @@ question = "Is GNN the right tool for tabular data?"
 ## Dashboard
 
 Served by the daemon on `[dashboard] host:port` (`http://127.0.0.1:8080`).
-- `/` — Queue: filter by state, edit descriptions, change priority, add tasks (→ `proposed`),
-  and end individual tasks. The sidebar **Queue summary** cells are clickable links that filter
-  the queue (e.g. click **Verified** to show only verified tasks; **Ready**/**Blocked** split
-  `queued` by whether dependencies are satisfied; **All** clears the filter). A `queued` task
-  whose dependencies aren't satisfied yet shows as **(blocked)**.
+- `/` — Queue: filter by state, sort by state/agent type/priority/ID (asc/desc), inspect blocking parent tasks (`Blocked by` column) and retry counts (`Requeues` column), change priority, add tasks (→ `proposed`), and end individual tasks. The sidebar **Queue summary** cells are clickable links that filter the queue (e.g. click **Verified** to show only verified tasks; **Ready**/**Blocked** split `queued` by whether dependencies are satisfied; **All** clears the filter). A `queued` task whose dependencies aren't satisfied yet shows as **(blocked)** (or **(never runs)** if a dependency is permanently dead).
 - `/task/{id}` — drill-down page (see *Drilling into a task* below).
-- `/agents`, `/run`, `/usage`, `/report` — monitoring pages (`/health` is the
-  health check).
+- `/agents` — registered agent harnesses, their status (`running` / `idle`), current task, PID, host, working directory, and last heartbeat age.
+- `/orchestrator` — orchestrator liveness (`active` vs `stuck` based on `orchestrator_stale_seconds`), current action, last heartbeat age, PID/host/UID/workdir, and a live-updating activity log (`/orchestrator/api`).
+- `/run` — current question, run status, final report preview, and controls to start a new run, force **Publish report**, or **End run**.
+- `/usage` — global token/cost totals vs budget caps, **By model** token/cost breakdown, and **By task** token/cost breakdown.
+- `/report` — full rendered final report (`swarm_report.md` download at `/report.md`).
+- `/health` — JSON health check (`{"status": "ok"}`).
 - When every active task is verified/terminal the orchestrator asks the completion judge once, then auto-publishes the final report (so it can't spin in "more work needed"). A human can force it via **`swarm publish`** or the **Publish report** button on `/run`.
-- **End** buttons let you end individual tasks or the whole swarm.
+- **End** buttons let you remove individual tasks (on `/`) or end the whole swarm (via **End run** on `/run`).
 
 ## MCP interface (daemon = server, Streamable HTTP at `[mcp] host:port/mcp`)
 
@@ -115,12 +120,12 @@ Tools, grouped by the actor that uses them (any MCP client can call any tool):
   `search_context`, `register_agent`, `propose_task`.
 - **Orchestrator internals**: `approve_task`, `reject_task`, `verify_task`, `mark_incomplete`,
   `fail_task`, `requeue_task`, `requeue_running_tasks`, `mark_final_retry`, `create_task`,
-  `add_dependencies`, `set_children_generated`, `add_verdict`,
-  `publish_report`, `finalize_report`, `end_swarm`.
+  `get_dependents`, `add_dependencies`, `replace_dependencies`, `set_children_generated`,
+  `add_verdict`, `orchestrator_heartbeat`, `publish_report`, `finalize_report`, `end_swarm`.
 - **Dashboard / general**: `propose_task`, `set_priority`, `edit_task_description`,
   `start_run`, `end_swarm`, `search_context`, `get_task_detail`.
 
-Resources: `swarm://tasks`, `swarm://agents`, `swarm://run`,
+Resources: `swarm://tasks`, `swarm://agents`, `swarm://orchestrator`, `swarm://run`,
 `swarm://usage`. Any MCP-compatible client can connect; a Python harness is shipped in
 `src/swarm/client.py`.
 
@@ -128,14 +133,11 @@ Resources: `swarm://tasks`, `swarm://agents`, `swarm://run`,
 
 Open the queue page and click any task title to open **`/task/{id}`**:
 
-- **Activity** — a live timeline (via Server-Sent Events) of what the agent is doing right
-  now: `claim` → `search` → `llm_start`/`llm_done` → `exec` → `result`. The orchestrator's
-  verification steps are shown too.
-- **Raw transcript** — the LLM's actual streamed token output for that task (toggle),
-  updated live.
-- **Artefacts** — files the agent produced (after completion) under `artefacts/task-<id>/`:
-  `result.md`, any `main.py`, `exec_stdout.txt`, `exec_stderr.txt`. Listed with inline view
-  and download links.
+- **Activity** — a live timeline (via Server-Sent Events at `/task/{id}/events`) of what the agent and orchestrator are doing right now: `claim` → `search` → `llm_start`/`llm_done` → `tool` → `exec` → `result`, plus orchestrator verification stages (`verify_start`, `verify_done`, `verify`, `report`).
+- **Raw transcript** — the LLM's actual streamed token output for that task (via `/task/{id}/transcript`), updated live.
+- **Usage** — per-task token (`in`/`out`) and USD cost breakdown by model.
+- **Artefacts** — files the agent produced (after completion or partial release) under `artefacts/task-<id>/`:
+  `result.md`, `partial_result.md`, any `main.py`, `exec_stdout.txt`, `exec_stderr.txt`. Listed with inline view and download links.
 - **Review history** — the orchestrator's verdicts (`verified`, `requeued`, `failed`,
   `incomplete`, `final retry`) with timestamps and reasons.
 
@@ -146,13 +148,13 @@ Task states: `completed` means the **agent** finished the work; `verified` means
 **orchestrator** reviewed it. The orchestrator logs its decisions (vet/verify/requeue/
 follow-up) to each task's live activity, so the drill-down shows the full lifecycle. Tasks
 sitting too long in `completed` are flagged **"awaiting verification"** on the dashboard.
-When the orchestrator judges a completed task incomplete it marks the original task `failed`
-(terminal) and creates a follow-up; the new task appears in the queue with an
-**`[incomplete]`** title prefix and a description noting it is the remaining work of the
-original task. `incomplete` itself is only ever a short-lived marker used *while* a task
-waits to be requeued or replaced — a task is not left resting in `incomplete`. A task nested
-too deep in a follow-up chain (past `max_followup_depth`) gets one **final retry** (seeded
-with its own partial output) before the chain stops and the task is marked `failed`.
+When the orchestrator judges a completed task `INCORRECT` or `INCOMPLETE` below `max_requeues`,
+it requeues the same task with a clarified description carrying the judge's reason. Once a task
+hits `max_requeues`, the orchestrator marks the original task `failed` (terminal), spawns
+numbered replacement/rewrite sub-task(s) (`<id>.01 <title>`, bounded by `max_followup_depth`),
+and re-wires any dependent tasks onto the replacements. `incomplete` itself is only ever a
+short-lived marker used *while* a task waits to be requeued or replaced — a task is not left
+resting in `incomplete`.
 
 ## Crash resilience
 
@@ -168,6 +170,15 @@ only ever freed if the agent actually stops heartbeating.
   task), resumes from the saved `partial_result.md`/transcript/artefacts, and continues.
 - A new agent that adopts a recovered task prints `recovered #N ... resuming prior work` and
   seeds the prior agent's work into its prompt.
+- **Persistent process identities:** `swarm agent` persists its UUID in `<workdir>/.swarm_agent_id`
+  and `swarm orchestrator` persists its UUID in `.swarm_orchestrator_id`, so restarting either
+  process in the same directory reuses its identity instead of leaving duplicate registrations.
+- **Orchestrator & daemon startup sweeps:** on startup, the orchestrator resets only orphaned
+  `running` tasks whose lease is missing or expired (preserving tasks held by a live agent lease).
+  When the daemon starts against an existing database, it automatically fails non-terminal tasks
+  whose `requeue_count > max_requeues`, returns any lingering `incomplete` tasks to `queued`,
+  requeues transient `failed` tasks that have no follow-ups and are still below `max_requeues`,
+  and cascade-fails `queued` tasks whose parent dependencies are permanently unsatisfiable.
 
 ## Agent tools
 
@@ -180,19 +191,20 @@ is always available to every agent.
 Two kinds of tool definitions:
 
 - **Built-in** — `type = "builtin"` (the default). The schema and implementation live in
-  code (`src/swarm/tools/`). Rusty built-ins: `arxiv_search` (arXiv API), `web_search`
-  (DuckDuckGo), `read` / `write` (task-workdir-scoped files), `execute` (Podman container).
+  code (`src/swarm/tools/`). Built-ins: `arxiv_search` (arXiv API), `web_search`
+  (DuckDuckGo with Bing fallback), `read` / `write` (task-workdir-scoped files), `execute` (Podman container).
 - **Config-driven HTTP** — `type = "http"` lets you add a repository/search endpoint
-  without touching code. The tool sends the request and returns the response text.
+  without touching code. The tool sends the request (`in = "query"|"path"|"header"`, plus optional static `headers`) and returns the response text (capped at 2 MiB raw read, truncated to 12 KB for the model).
 
 ```toml
 [tools.arxiv_search]
 type = "builtin"          # schema + impl from src/swarm/tools
 
 [tools.crossref_search]
-type = "http"             # any query-parameter endpoint
+type = "http"             # any query/path/header endpoint
 description = "Search CrossRef for scholarly works."
 url = "https://api.crossref.org/works"
+headers = { Accept = "application/json" }
 params = [
   { name = "query", in = "query", required = true },
   { name = "rows",  in = "query", default = 5 },
@@ -206,37 +218,39 @@ system_prompt = "You are a research agent that finds and summarizes accurate inf
 tools = ["web_search", "arxiv_search", "read", "write"]   # plus crossref_search if listed here
 ```
 
-`params[].in` is `query` (appended to the URL). Tool results (up to 12 KB) are fed back
+`params[].in` is `query` (appended to the URL), `path` (URL-encoded and substituted into `{name}` in the URL),
+or `header` (sent as an HTTP request header). Tool results (up to 12 KB) are fed back
 into the conversation and recorded on the task's activity timeline as `tool` events. A
 runaway model that keeps calling tools is capped after `max(3, max_loop_iterations*3)`
 tool turns.
 
 ## Configuration
 
-- `swarm.toml` — LLM + embeddings, SQLite path, vector-store path, artefacts path, Podman
-  images/flags, budgets, pricing table, orchestrator agent max, `lease_ttl_seconds` (task
+- `swarm.toml` — LLM + embeddings, SQLite path (`sqlite_path`), vector-store path (`vector_db.path`), artefacts path (`artefacts_path`), Podman
+  images/flags (`[podman]`), budgets (`[budget]`), pricing table (`[pricing.<model>]`), orchestrator agent max, `lease_ttl_seconds` (task
   lease timeout, default 240s), decomposition knobs (`max_decomposition_tasks`,
   `max_decomposition_per_call`, `max_decomposition_depth`), `max_followup_depth` (follow-up
-  chain cap), logging/audit, dashboard + MCP endpoints.
-- `agent.toml` — agent LLM settings, `max_loop_iterations`, `stream_transcript` (default
-  `true`), `workdir` (optional explicit run/identity directory), `daemon_endpoint`, the
-  `[tools.<name>]` tool definitions, and agent-type definitions (`research`, `code`,
-  `planner`, `reviewer`, `synthesis`, `extraction`, `editor`).
+  chain cap), `max_requeues` (retry cap per task), `orchestrator_stale_seconds`, logging/audit (`[logging]`),
+  dashboard (`[dashboard]`) + MCP (`[mcp]`) endpoints.
+- `agent.toml` — agent LLM settings (`[llm]`), `max_loop_iterations`, `stream_transcript` (default
+  `true`), `workdir` (optional explicit run/identity directory), `daemon_endpoint` (default `"http://127.0.0.1:8000/mcp"`), optional
+  `[podman]` and `[pricing.<model>]` overrides, `[logging]`, the `[tools.<name>]` tool definitions, and `[[agent_types]]` definitions
+  (`research`, `code`, `planner`, `reviewer`, `synthesis`, `extraction`, `editor`).
 
 > Note: root-level scalar keys in both files must appear **above** any `[section]` headers
 > (standard TOML table scoping).
 
 ## Costs & budgets
 
-- Every LLM request updates cumulative token and money counters.
-- Cost is taken from the API when provided; otherwise it is estimated from the `[pricing]`
-  table (USD per 1M tokens).
-- `[budget] max_tokens` / `max_money` are global caps; hitting one ends the run.
+- Every LLM request (in both the orchestrator and agents, via `UsageReporter`) reports token usage and cost to the daemon, updating global, per-model, and per-task counters persisted in SQLite (`counters` and `task_usage` tables).
+- Cost is taken from the API response when provided; otherwise it is estimated from the `[pricing]`
+  table in config (USD per 1M input/output tokens), falling back to built-in default pricing (`gpt-4o-mini`, `deepseek/deepseek-flash`, or `"*"` wildcard).
+- `[budget] max_tokens` / `max_money` are global caps; hitting either cap automatically marks the run `budget_exhausted` and stops further work.
 
 ## Containerization
 
 Any code the LLM produces is executed inside a **Podman** container (never on the host) via
-`src/swarm/podman_runner.py`. Images and run flags are configured in `swarm.toml [podman]`.
+`src/swarm/podman_runner.py`. Images (keyed by agent type with a `default` fallback) and extra `run_flags` are configured in `[podman]` in `swarm.toml` or `agent.toml`.
 
 ## Running the tests
 
@@ -249,20 +263,20 @@ pytest
 ```
 src/swarm/
   config.py         TOML loaders + dataclass models
-  logging.py        app logger + JSON audit log
+  logging.py        app logger + console tee + JSON audit log
   llm.py            LLM/embedding clients + Budget (tokens/cost/caps)
-  store/db.py       SQLite schema + task state machine + dependencies + agents
+  store/db.py       SQLite schema + task state machine + dependencies + agents + usage
   store/vectors.py  ChromaDB semantic search
   mcp_server.py     MCP tools + resources
-  client.py         Python MCP client wrapper (async + sync helpers)
+  client.py         Python MCP client wrapper (async + sync helpers + UsageReporter)
   agents.py         agent-type definitions + LLM tool schemas
   agent_loop.py     agent harness (claim → search → tool-call loop → submit)
   tools/            agent tool registry + implementations (arxiv, web_search,
                     http, read/write, execute)
   podman_runner.py  containerized code execution
   orchestrator.py   vet/verify/decompose/expand/complete loop + final report
-  daemon.py         process wiring (MCP server + dashboard)
+  daemon.py         process wiring + startup recovery sweep (MCP server + dashboard)
   dashboard/app.py  FastAPI dashboard
-  cli.py            `swarm` (daemon/orchestrator/agent/status/budget/agents/end/publish)
+  cli.py            `swarm` (daemon/orchestrator/agent/status/budget/agents/publish/end)
   prompts/          curated LLM system prompts (agent.py, orchestrator.py)
 ```

@@ -458,3 +458,38 @@ def test_swarm_tasks_lean_list_and_full_detail(swarm_env):
             assert detail["description"] == "d" * 300
 
     asyncio.run(_go())
+
+
+def test_report_usage_triggers_budget_exhausted_on_daemon(tmp_path):
+    from swarm.config import BudgetConfig
+    from swarm.store.db import RunState
+
+    store = TaskStore(tmp_path / "t.db")
+    store.set_run(RunState(question="Q?", status="running"))
+    vectors = VectorStore(tmp_path / "vs", embedder=FakeEmbed())
+    budget = Budget(caps=BudgetConfig(max_tokens=100))
+    server = SwarmServer(store, vectors, budget)
+    port = _free_port()
+
+    def _serve():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(
+            server.server.run_streamable_http_async(host="127.0.0.1", port=port, streamable_http_path="/mcp", stateless_http=True)
+        )
+
+    threading.Thread(target=_serve, daemon=True).start()
+    for _ in range(50):
+        try:
+            asyncio.run(connect_and_ping(port))
+            break
+        except Exception:
+            time.sleep(0.1)
+
+    async def _drive():
+        async with SwarmClient(f"http://127.0.0.1:{port}/mcp").connect() as c:
+            await c.tool("report_usage", input_tokens=60, output_tokens=50, model="m")
+
+    asyncio.run(_drive())
+    assert store.get_run().status == "budget_exhausted"
+

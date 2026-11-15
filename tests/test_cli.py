@@ -27,7 +27,14 @@ def test_orchestrator_importable_and_parse():
 def test_subcommand_parse_help(capsys):
     import swarm.cli as cli
 
-    for args in (["daemon", "--help"], ["status", "--help"], ["budget", "--help"]):
+    for args in (
+        ["daemon", "--help"],
+        ["daemon", "--log-file", "d.log", "--help"],
+        ["orchestrator", "--log-file", "o.log", "--help"],
+        ["agent", "--log-file", "a.log", "--help"],
+        ["status", "--help"],
+        ["budget", "--help"],
+    ):
         capsys.readouterr()
         try:
             cli.swarm_main(args)

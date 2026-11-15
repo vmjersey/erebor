@@ -273,10 +273,23 @@ class LLMClient:
         chunks: list[str] = []
         reasoning: list[str] = []
         self.last_finish_reason = ""
+        inp, out, cost = 0, 0, None
         try:
             for ev in stream:
                 reason = None
                 fr = None
+                try:
+                    u = getattr(ev, "usage", None)
+                    if u is not None:
+                        inp = int(getattr(u, "prompt_tokens", 0) or 0)
+                        out = int(getattr(u, "completion_tokens", 0) or 0)
+                        try:
+                            if getattr(u, "total_cost", None) is not None:
+                                cost = float(u.total_cost)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
                 try:
                     choice = ev.choices[0]
                     delta = choice.delta.content
@@ -303,14 +316,14 @@ class LLMClient:
             # Some reasoning models only stream chain-of-thought; fall back so the
             # call isn't silently empty / flagged as a 0-char result.
             full = "".join(reasoning)
-        # usage may come on the final chunk
-        inp, out, cost = 0, 0, None
-        try:
-            u = stream.usage
-            inp = int(u.prompt_tokens)
-            out = int(u.completion_tokens)
-        except Exception:
-            pass
+        # usage may also be attached to the stream object itself
+        if not inp and not out:
+            try:
+                u = stream.usage
+                inp = int(u.prompt_tokens)
+                out = int(u.completion_tokens)
+            except Exception:
+                pass
         self.budget.record(inp, out, cost, self.config.model)
         return full
 

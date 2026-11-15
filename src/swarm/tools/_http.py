@@ -6,17 +6,26 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_TIMEOUT = 30
+MAX_READ_BYTES = 2 * 1024 * 1024
 
 # Some search engines (e.g. DuckDuckGo) return a challenge page for non-browser
 # user agents; send a realistic one while still marking the request as ours.
 BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0 swarm-research/0.1"
 
 
-def http_get(url: str, timeout: int = DEFAULT_TIMEOUT, user_agent: str | None = None) -> tuple[int, str, str]:
+def http_get(
+    url: str,
+    timeout: int = DEFAULT_TIMEOUT,
+    user_agent: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
     """Return (status, text, content_type) for a plain GET."""
-    req = urllib.request.Request(url, headers={"User-Agent": user_agent or BROWSER_UA})
+    hdrs = {"User-Agent": user_agent or BROWSER_UA}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - arbitrary research endpoints
-        raw = resp.read()
+        raw = resp.read(MAX_READ_BYTES)
         ctype = (resp.headers.get("Content-Type") or "").split(";")[0]
         return resp.status, raw.decode("utf-8", errors="replace"), ctype
 

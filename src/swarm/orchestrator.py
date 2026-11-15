@@ -7,6 +7,7 @@ publishes the final report. Agents are launched independently via `swarm agent`.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import socket
@@ -215,6 +216,11 @@ class Orchestrator:
         run = _loads(await c.resource("swarm://run")) or {}
         self.question = run.get("question", self.question)
 
+        # Keep _seen_proposed / _seen_completed bounded to tasks still in those states,
+        # so an externally requeued task is verified again when it completes.
+        self._seen_proposed &= {t["id"] for t in tasks if t["state"] == "proposed"}
+        self._seen_completed &= {t["id"] for t in tasks if t["state"] == "completed"}
+
         counts = {}
         for t in tasks:
             counts[t["state"]] = counts.get(t["state"], 0) + 1
@@ -238,6 +244,14 @@ class Orchestrator:
             self._stop = True
             return
         exhausted = self.budget.exhausted()
+        if not exhausted and (self.cfg.budget.max_tokens or self.cfg.budget.max_money):
+            usage = _loads(await c.resource("swarm://usage")) or {}
+            tot_tok = int(usage.get("tokens_in", 0) or 0) + int(usage.get("tokens_out", 0) or 0)
+            tot_cost = float(usage.get("cost", 0.0) or 0.0)
+            if (self.cfg.budget.max_tokens and tot_tok >= self.cfg.budget.max_tokens) or (
+                self.cfg.budget.max_money and tot_cost >= self.cfg.budget.max_money
+            ):
+                exhausted = "budget_exhausted"
         if exhausted:
             await c.tool("end_swarm", reason=exhausted)
             return
@@ -357,8 +371,10 @@ class Orchestrator:
         if terminal and run.get("status") == "running":
             # Ask the completion judge once per terminal phase, then finalize regardless.
             if not self._completion_asked:
-                self._completion_asked = True
                 done = self._decide_complete()
+                if inspect.isawaitable(done):
+                    done = await done
+                self._completion_asked = True
                 console(f"all active tasks are done ({sorted(states)}); completion decision: {'done' if done else 'more work needed'}")
                 log.info("completion decision for run: %s", "done" if done else "more-work-needed; will finalize next tick")
             else:
@@ -546,6 +562,8 @@ class Orchestrator:
         t = await self._full(c, t["id"]) or t  # full description for the rewrite prompt
         reasons = await self._failure_reasons(c, t["id"])
         items = self._rewrite_task(t, reasons)
+        if inspect.isawaitable(items):
+            items = await items
         if not items:
             items = self._fallback_rewrite(t, reasons)
         if not items:
@@ -565,21 +583,24 @@ class Orchestrator:
         ]
         return notes[-8:]  # the most recent attempts are the most relevant
 
-    def _rewrite_task(self, t: dict, reasons: list[str]) -> list[tuple[str, str, str, set[int]]]:
+    async def _rewrite_task(self, t: dict, reasons: list[str]) -> list[tuple[str, str, str, set[int]]]:
         """Ask the LLM to clarify or split the failed task. Returns parsed sub-tasks."""
         if not self.llm:
             return []
+        llm = self.llm
         reasons_text = "\n".join(f"- {r[:200]}" for r in reasons) or "(no prior failure notes)"
         try:
-            answer = self.llm.chat(
-                [
-                    {"role": "system", "content": REWRITE_SYSTEM},
-                    {"role": "user", "content": (
-                        f"Original task #{t['id']}: {t['title']}\n"
-                        f"Original description:\n{t['description']}\n\n"
-                        f"Failure reasons from previous attempts:\n{reasons_text}"
-                    )},
-                ]
+            answer = await self._judge(
+                lambda: llm.chat(
+                    [
+                        {"role": "system", "content": REWRITE_SYSTEM},
+                        {"role": "user", "content": (
+                            f"Original task #{t['id']}: {t['title']}\n"
+                            f"Original description:\n{t['description']}\n\n"
+                            f"Failure reasons from previous attempts:\n{reasons_text}"
+                        )},
+                    ]
+                )
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("rewrite LLM call failed for task %s: %s", t["id"], exc)
@@ -655,29 +676,41 @@ class Orchestrator:
             console(f"re-wired {len(dependents)} dependent(s) of #{old_task_id} onto replacement(s) {new_ids}")
             log.info("re-wired dependents of task %s onto replacements %s", old_task_id, new_ids)
 
-    def _decide_complete(self) -> bool:
+    async def _decide_complete(self) -> bool:
         if not self.llm:
             return True
-        answer = self.llm.chat(
-            [{"role": "system", "content": DECIDE_COMPLETE_SYSTEM},
-             {"role": "user", "content": f"Question: {self.question}\nIs the body of verified findings enough to answer? Reply YES or NO."}]
-        ).strip().upper()
-        return answer.startswith("YES")
+        llm = self.llm
+        answer = await self._judge(
+            lambda: llm.chat(
+                [{"role": "system", "content": DECIDE_COMPLETE_SYSTEM},
+                 {"role": "user", "content": f"Question: {self.question}\nIs the body of verified findings enough to answer? Reply YES or NO."}]
+            )
+        )
+        return answer.strip().upper().startswith("YES")
 
     async def _build_report(self, c: SwarmClient, tasks: list) -> str:
         verified = [t for t in tasks if t["state"] == "verified"]
-        lines = ["# Research Report", "", self._report_intro()]
+        intro = self._report_intro()
+        if inspect.isawaitable(intro):
+            intro = await intro
+        lines = ["# Research Report", "", intro]
         for t in sorted(verified, key=lambda x: x["priority"], reverse=True):
             tf = await self._full(c, t["id"]) or t  # full description/result for the report body
             lines.append(f"\n## {tf['title']}\n\n{tf['description']}\n\n{tf.get('result') or ''}")
         return "\n".join(lines)
 
-    def _report_intro(self) -> str:
+    async def _report_intro(self) -> str:
         if self.llm:
-            return self.llm.chat(
-                [{"role": "system", "content": REPORT_INTRO_SYSTEM},
-                 {"role": "user", "content": f"Question: {self.question}. Summarize the findings."}]
-            )
+            llm = self.llm
+            try:
+                return await self._judge(
+                    lambda: llm.chat(
+                        [{"role": "system", "content": REPORT_INTRO_SYSTEM},
+                         {"role": "user", "content": f"Question: {self.question}. Summarize the findings."}]
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("report intro LLM call failed: %s", exc)
         return self.question or ""
 
     async def run_forever(self) -> None:

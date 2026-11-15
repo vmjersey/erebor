@@ -87,3 +87,52 @@ def test_spec_for_wires_registry_and_config():
     schemas = spec_for(at, tools)
     names = [s["function"]["name"] for s in schemas]
     assert names == ["search_context", "arxiv_search", "doi_lookup", "read"]
+
+
+def test_web_search_bing_challenge_regex(monkeypatch):
+    from swarm.tools import web_search
+
+    monkeypatch.setattr(web_search, "_try_ddg", lambda q, limit: None)
+    monkeypatch.setattr(
+        web_search,
+        "http_get",
+        lambda url, user_agent=None: (200, "<html>Please verify you are a human (captcha)</html>", "text/html"),
+    )
+    out = web_search.run_web_search(ToolContext(), {"query": "test query"})
+    assert "challenge page" in out
+
+    monkeypatch.setattr(
+        web_search,
+        "http_get",
+        lambda url, user_agent=None: (200, "<html>nothing matching</html>", "text/html"),
+    )
+    out2 = web_search.run_web_search(ToolContext(), {"query": "test query"})
+    assert "No web results" in out2
+
+
+def test_run_http_supports_path_header_and_query_params(monkeypatch):
+    from swarm.tools import http as http_mod
+
+    captured = {}
+
+    def fake_http_get(url, timeout=30, user_agent=None, headers=None):
+        captured["url"] = url
+        captured["headers"] = headers
+        return 200, '{"ok": true}', "application/json"
+
+    monkeypatch.setattr(http_mod, "http_get", fake_http_get)
+    tc = ToolConfig(
+        name="repo_lookup",
+        type="http",
+        url="https://api.example.com/items/{item_id}",
+        headers={"Accept": "application/json"},
+        params=[
+            ToolParam(name="item_id", kind="path", required=True),
+            ToolParam(name="q", kind="query", required=True),
+            ToolParam(name="X-Token", kind="header", default="secret"),
+        ],
+    )
+    out = run_tool(tc, ToolContext(), {"item_id": "a/b", "q": "hello world"})
+    assert '"ok": true' in out
+    assert captured["url"] == "https://api.example.com/items/a%2Fb?q=hello%20world"
+    assert captured["headers"] == {"Accept": "application/json", "X-Token": "secret"}

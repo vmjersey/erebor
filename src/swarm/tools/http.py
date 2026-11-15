@@ -13,17 +13,23 @@ def run_http(tc: ToolConfig, args: dict) -> str:
     if not tc.url:
         return f"ERROR: http tool '{tc.name}' has no url configured."
     url = tc.url
+    headers = dict(tc.headers or {})
     for p in tc.params:
-        if p.kind != "query":
-            continue
         val = args.get(p.name, p.default)
         if val is None:
             if p.required:
                 return f"ERROR: missing required parameter '{p.name}' for tool '{tc.name}'."
             continue
-        sep = "&" if "?" in url else "?"
-        url += f"{sep}{urllib.parse.quote(str(p.name))}={urllib.parse.quote(str(val))}"
-    status, body, ctype = http_get(url)
+        if p.kind == "path":
+            placeholder = f"{{{p.name}}}"
+            if placeholder in url:
+                url = url.replace(placeholder, urllib.parse.quote(str(val), safe=""))
+        elif p.kind == "header":
+            headers[str(p.name)] = str(val)
+        else:
+            sep = "&" if "?" in url else "?"
+            url += f"{sep}{urllib.parse.quote(str(p.name))}={urllib.parse.quote(str(val))}"
+    status, body, ctype = http_get(url, headers=headers)
     if status >= 400:
         return f"ERROR: {tc.name} returned HTTP {status}: {body[:2000]}"
     return as_text(status, body, ctype)

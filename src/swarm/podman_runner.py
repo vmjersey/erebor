@@ -5,6 +5,7 @@ executed in a container using the configured image + run flags.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -34,6 +35,7 @@ class PodmanRunner:
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
             fh.write(code)
             tmp = Path(fh.name)
+        os.chmod(tmp, 0o644)
         try:
             cmd = ["podman", "run", "--rm", "-v", f"{tmp}:/work/script.py:z"]
             cmd += self.config.run_flags

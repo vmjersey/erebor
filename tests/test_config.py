@@ -102,3 +102,30 @@ def test_load_problem_empty(tmp_path):
     p.write_text("[unused]\n")
     prob = load_problem(p)
     assert prob.question == ""
+
+
+def test_parse_llm_and_embeddings_preserve_defaults(tmp_path):
+    p = tmp_path / "swarm.toml"
+    p.write_text("[llm]\napi_key = \"sk-only\"\n\n[embeddings]\napi_key = \"sk-emb\"\n")
+    cfg = load_swarm_config(p)
+    assert cfg.llm.api_key == "sk-only"
+    assert cfg.llm.base_url == "https://api.openai.com/v1"
+    assert cfg.llm.model == "gpt-4o-mini"
+    assert cfg.llm.max_output_tokens == 8192
+    assert cfg.embeddings.api_key == "sk-emb"
+    assert cfg.embeddings.base_url == "https://api.openai.com/v1"
+    assert cfg.embeddings.model_name == "text-embedding-3-small"
+
+
+def test_agent_config_defaults_and_podman(tmp_path):
+    p = tmp_path / "agent.toml"
+    p.write_text(
+        "[llm]\napi_key = \"sk-a\"\n\n"
+        "[podman]\nrun_flags = [\"--network=none\"]\n\n"
+        "[podman.images]\ncode = \"python:3.12-alpine\"\n"
+    )
+    cfg = load_agent_config(p)
+    assert cfg.daemon_endpoint == "http://127.0.0.1:8000/mcp"
+    assert cfg.llm.max_output_tokens == 8192
+    assert cfg.podman.run_flags == ["--network=none"]
+    assert cfg.podman.images["code"] == "python:3.12-alpine"

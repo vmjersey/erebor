@@ -36,7 +36,7 @@ class AgentHarness:
         self.usage = UsageReporter(cfg.daemon_endpoint)
         self.budget.on_record = lambda inp, out, cost, model: self.usage.push(inp, out, cost, model, self._current_tid)
         self.llm = LLMClient(cfg.llm, self.budget)
-        self.podman = PodmanRunner(PodmanConfig())
+        self.podman = PodmanRunner(cfg.podman)
         self.url = cfg.daemon_endpoint
         self._stop = False
         self._abort = False
@@ -54,8 +54,9 @@ class AgentHarness:
         if agent_id is None:
             return
         try:
-            with open(self._identity_path(), "a", encoding="utf-8") as fh:
-                fh.write(f"\nagent_id={int(agent_id)}\n")
+            path = self._identity_path()
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(f"{self.agent_uid}\nagent_id={int(agent_id)}\n")
         except Exception:  # noqa: BLE001
             pass
 
@@ -69,9 +70,10 @@ class AgentHarness:
         try:
             if os.path.exists(path):
                 with open(path, "r", encoding="utf-8") as fh:
-                    existing = fh.read().strip()
-                if existing:
-                    return existing
+                    for line in fh:
+                        line = line.strip()
+                        if line and not line.startswith("agent_id="):
+                            return line
             os.makedirs(os.path.dirname(path), exist_ok=True) if os.path.dirname(path) else None
             fresh = str(uuid.uuid4())
             with open(path, "w", encoding="utf-8") as fh:
@@ -272,7 +274,7 @@ class AgentHarness:
             tool_calls: list = []
             if use_tools:
                 # Native tool-calling turn (non-streaming so tool_calls are clean).
-                cr = self.llm.chat_tools(messages, tools)
+                cr = await asyncio.to_thread(self.llm.chat_tools, messages, tools)
                 result = cr.content or ""
                 tool_calls = cr.tool_calls or []
                 if not result.strip() and not tool_calls:
@@ -286,7 +288,7 @@ class AgentHarness:
                 if self.cfg.stream_transcript:
                     result = await self._llm_stream(c, tid, messages)
                 else:
-                    result = self.llm.chat(messages)
+                    result = await asyncio.to_thread(self.llm.chat, messages)
                 fin = getattr(self.llm, "last_finish_reason", "") or ""
                 await self._act(c, tid, "llm_done", f"got {len(result)} chars in {time.time()-t0:.1f}s (finish={fin})")
                 if not (result or "").strip():
@@ -324,7 +326,7 @@ class AgentHarness:
                 code = self._extract_code(result)
                 if code:
                     await self._save(c, tid, "main.py", code, "code")
-                    run = self.podman.run_script(code, task.get("required_agent_type"))
+                    run = await asyncio.to_thread(self.podman.run_script, code, task.get("required_agent_type"))
                     await self._save(c, tid, "exec_stdout.txt", run.stdout or "(no stdout)", "log")
                     await self._save(c, tid, "exec_stderr.txt", run.stderr or "(no stderr)", "log")
                     await self._act(c, tid, "exec", f"code exit={run.exit_code}", "")
@@ -334,9 +336,11 @@ class AgentHarness:
                     )
             await self._act(c, tid, "llm_start", f"checking task completion via {self.cfg.llm.model} (this call can take minutes)")
             t_gate = time.time()
-            done = self.llm.chat(
-                messages + [{"role": "user", "content": "Is the task complete? Reply YES or NO."}]
-            ).strip().upper()
+            done_resp = await asyncio.to_thread(
+                self.llm.chat,
+                messages + [{"role": "user", "content": "Is the task complete? Reply YES or NO."}],
+            )
+            done = done_resp.strip().upper()
             await self._act(c, tid, "llm_done", f"completion check: '{done}' in {time.time()-t_gate:.1f}s")
             if done.startswith("YES"):
                 break
@@ -348,7 +352,10 @@ class AgentHarness:
             return result or ""
         await self._act(c, tid, "llm_start", f"writing final result via {self.cfg.llm.model} (this call can take minutes)")
         t_fin = time.time()
-        final = self.llm.chat(messages + [{"role": "user", "content": "Final written result now (no preamble)."}])
+        final = await asyncio.to_thread(
+            self.llm.chat,
+            messages + [{"role": "user", "content": "Final written result now (no preamble)."}],
+        )
         await self._act(c, tid, "llm_done", f"final result: {len(final)} chars in {time.time()-t_fin:.1f}s")
         return final or result
 
@@ -369,7 +376,7 @@ class AgentHarness:
             runner=self.podman,
         )
         try:
-            return run_tool(tc, ctx, args)
+            return await asyncio.to_thread(run_tool, tc, ctx, args)
         except Exception as exc:  # noqa: BLE001
             return f"ERROR ({name}): {type(exc).__name__}: {exc}"
 

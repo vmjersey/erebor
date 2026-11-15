@@ -261,3 +261,24 @@ def test_orchestrator_page_stale_when_heartbeat_old(client):
     assert r.status_code == 200
     assert "stuck" in r.text
     assert tc.get("/orchestrator/api").json()["agent"]["status"] == "stale"
+
+
+def test_end_task_button_removes_task_without_ending_run(client):
+    tc, store = client
+    from swarm.store.db import RunState
+
+    store.set_run(RunState(question="Q?", status="running"))
+    t1 = store.add_task("T1", "desc", None, 0, "queued", "o")
+    t2 = store.add_task("T2", "desc", None, 0, "queued", "o")
+
+    r = tc.post("/end", data={"id": str(t1.id)}, follow_redirects=False)
+    assert r.status_code == 303
+    assert store.get_task(t1.id).state == "removed"
+    assert store.get_task(t2.id).state == "queued"
+    assert store.get_run().status == "running"
+
+    # Posting to /end without a task id ends the run itself
+    r2 = tc.post("/end", data={}, follow_redirects=False)
+    assert r2.status_code == 303
+    assert store.get_run().status == "ended"
+

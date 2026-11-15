@@ -1,5 +1,5 @@
 """Entry points. A single `swarm` binary with subcommands:
-  daemon, orchestrator, agent, status, budget, agents, end.
+  daemon, orchestrator, agent, status, budget, agents, publish, end.
 Also available as separate scripts: swarm-orchestrator, swarm-agent.
 Module use: `python -m swarm.cli <subcommand>`.
 """
@@ -130,14 +130,17 @@ def swarm_main(argv: list[str] | None = None) -> None:
     _d = sub.add_parser("daemon", help="Run the MCP server, queue, and dashboard.")
     _d.add_argument("--config", default=os.environ.get("SWARM_CONFIG", "swarm.toml"))
     _d.add_argument("--problem", help="problem.toml with the research question to arm the run.")
+    _d.add_argument("--log-file", default="", help="path to this daemon's log file (default: [logging].file or daemon.log in the working directory)")
 
     _o = sub.add_parser("orchestrator", help="Run the orchestrator as a standalone MCP client.")
     _o.add_argument("--config", default=os.environ.get("SWARM_CONFIG", "swarm.toml"))
+    _o.add_argument("--log-file", default="", help="path to the orchestrator's log file (default: orchestrator.log in the working directory)")
 
     _a = sub.add_parser("agent", help="Launch an agent harness client process.")
     _a.add_argument("--config", default=os.environ.get("SWARM_AGENT_CONFIG", "agent.toml"))
     _a.add_argument("--name", default="agent")
     _a.add_argument("--workdir", default="", help="run/identity directory (default: config workdir or process cwd)")
+    _a.add_argument("--log-file", default="", help="path to this agent's log file (default: agent-<name>-<uid8>.log in the working directory)")
 
     sub.add_parser("status", help="Show queue, run, and budget.", parents=[_add_daemon_config()]).set_defaults(func=ctl_status)
     sub.add_parser("budget", help="Show token and cost usage.", parents=[_add_daemon_config()]).set_defaults(func=ctl_budget)

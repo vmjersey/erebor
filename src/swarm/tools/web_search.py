@@ -86,7 +86,7 @@ def _run_bing(query: str, limit: int) -> str:
     results = _parse_bing_results(body, limit)
     if not results:
         # Could be a challenge/captcha page: say so instead of claiming no results.
-        if re.search(r"(captcha|unusual traffic|verify you", body, re.IGNORECASE):
+        if re.search(r"(captcha|unusual traffic|verify you)", body, re.IGNORECASE):
             return f"ERROR: search engine served a challenge page for query {query!r}; try again later or narrow the query."
         return f"No web results for the query {query!r}."
     return _render(query, results)

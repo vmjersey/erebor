@@ -1,6 +1,7 @@
 """FastAPI dashboard for monitoring and user intervention, served inside the daemon process."""
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import time
@@ -375,6 +376,9 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             f"<div id='arch-log' class='view' style='max-height:480px'>{log_rows}</div></div>"
         ) + _end_html() + """
         <script>
+        function esc(s) {
+          return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#x27;');
+        }
         function refresh() {
           fetch('/orchestrator/api').then(r=>r.json()).then(d=>{
             var a = d.agent;
@@ -385,8 +389,8 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             document.querySelector('h1') && (document.querySelector('h1').outerHTML =
               '<h1>Orchestrator ' + (st?'<span class="pill ok">active</span>':'<span class="pill bad">stuck</span>') + '</h1>');
             var rows = (d.activity||[]).map(function(r){
-              return '<div class="line"><code>'+r.ts.slice(11,19)+'</code> '+
-                (r.message||'') + (r.detail?' <span class="dim">'+(r.detail||'').slice(0,120)+'</span>':'') + '</div>';
+              return '<div class="line"><code>'+esc((r.ts||'').slice(11,19))+'</code> '+
+                esc(r.message||'') + (r.detail?' <span class="dim">'+esc((r.detail||'').slice(0,120))+'</span>':'') + '</div>';
             }).join('') || '<div class="sw-empty">no activity yet</div>';
             if (log) log.innerHTML = rows;
             if (tag) tag.textContent = (a.status_message||'');
@@ -410,6 +414,9 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
         publish = "" if rs.status == "answered" else (
             "<form class='sw-form' method='post' action='/publish-report'><button class='sw-btn sw-btn-primary'>Publish report</button></form>"
         )
+        end_run = "" if rs.status in ("answered", "ended", "budget_exhausted") else (
+            " <form class='sw-form' method='post' action='/end'><button class='sw-btn'>End run</button></form>"
+        )
         status = _pill(rs.status)
         report_ctl = (
             f" <a href='/report' class='sw-btn'>View report</a>"
@@ -420,7 +427,7 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             f"<div class='sw-card'><h1>Run {status}</h1>"
             f"<p><b>Question:</b> {_escape(rs.question or '-')}</p>"
             f"<p><b>Started:</b> {_escape(rs.started_at or '-')}</p>"
-            f"<p>{publish}{report_ctl}</p></div>"
+            f"<p>{publish}{end_run}{report_ctl}</p></div>"
         ) + _end_html()
 
     @app.post("/publish-report")
@@ -520,11 +527,19 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
         return RedirectResponse("/", status_code=303)
 
     @app.post("/end")
-    def end(id: int = Form(...)) -> RedirectResponse:
+    def end(id: int | None = Form(None)) -> RedirectResponse:
+        if id is not None:
+            t = store.get_task(id)
+            if t and t.state != "removed":
+                try:
+                    store.transition(id, "removed", actor="dashboard", detail="ended from dashboard")
+                except ValueError:
+                    pass
+            return RedirectResponse("/", status_code=303)
         rs = store.get_run()
         rs.status = "ended"
         store.set_run(rs)
-        return RedirectResponse("/", status_code=303)
+        return RedirectResponse("/run", status_code=303)
 
     @app.get("/task/{task_id}", response_class=HTMLResponse)
     def task_detail(request: Request, task_id: int) -> str:
@@ -622,7 +637,7 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
         }};
         evs.transcript.onmessage = function(e) {{
           var el = document.getElementById('transcript');
-          el.textContent += e.data;
+          try {{ el.textContent += JSON.parse(e.data); }} catch (_) {{ el.textContent += e.data; }}
           if (document.getElementById('scroll').checked) el.scrollTop = 1e9;
         }};
         function switchTab(which) {{
@@ -637,11 +652,13 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
         return body
 
     @app.get("/task/{task_id}/stream")
-    def task_stream(task_id: int, kind: str = "activity", after: int = 0) -> StreamingResponse:
-        def gen():
+    async def task_stream(request: Request, task_id: int, kind: str = "activity", after: int = 0) -> StreamingResponse:
+        async def gen():
             after_id = after
             last_heartbeat = time.time()
             while True:
+                if await request.is_disconnected():
+                    break
                 if kind == "activity":
                     rows = store.get_activity(task_id, after_id)
                     for r in rows:
@@ -655,7 +672,7 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
                 if time.time() - last_heartbeat > 15:
                     yield ": keepalive\n\n"
                     last_heartbeat = time.time()
-                time.sleep(1)
+                await asyncio.sleep(1)
 
         return StreamingResponse(gen(), media_type="text/event-stream")
 

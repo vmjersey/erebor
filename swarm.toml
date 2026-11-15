@@ -22,7 +22,7 @@ orchestrator_stale_seconds = 60
 max_followup_depth = 5
 
 # Max times a task may be requeued (retried) before the orchestrator gives up on it
-# and marks it incomplete. 0 = unlimited.
+# and marks it failed (spawning rewrite sub-tasks if within max_followup_depth). 0 = unlimited.
 max_requeues = 3
 
 # Decomposition: grow the research question into a dependency tree toward this ceiling,
@@ -61,7 +61,7 @@ input = 0.15
 output = 0.60
 
 [logging]
-file = "swarm.log"
+file = "daemon.log"
 level = "INFO"
 audit_path = "audit.jsonl"
 

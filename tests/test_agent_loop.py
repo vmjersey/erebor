@@ -96,3 +96,21 @@ def test_work_uses_per_type_system_prompt():
     harness.shutdown()
     assert "TYPE_SPECIFIC: be thorough" in captured["system"]
     assert AGENT_SYSTEM.splitlines()[0] in captured["system"]  # universal rules still present
+
+
+def test_agent_identity_not_corrupted_by_persist_agent_id(tmp_path):
+    cfg = AgentConfig()
+    h1 = AgentHarness(cfg, name="test", workdir=str(tmp_path))
+    uid1 = h1.agent_uid
+    h1._persist_agent_id(42)
+    h1.shutdown()
+
+    # Restarting in the same workdir must load the clean UUID without the agent_id=... line
+    h2 = AgentHarness(cfg, name="test", workdir=str(tmp_path))
+    try:
+        assert h2.agent_uid == uid1
+        assert "agent_id=" not in h2.agent_uid
+        assert "\n" not in h2.agent_uid
+    finally:
+        h2.shutdown()
+

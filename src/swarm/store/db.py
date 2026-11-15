@@ -706,46 +706,51 @@ class TaskStore:
         """Claim the highest-priority task an agent can work:
         a dependency-ready `queued` task, or a `running` task whose lease has lapsed
         (crash recovery/adoption). Returns (task, prior_state)."""
-        queued = self.ready_queued()
-        expired = [t for t in self.get_tasks(["running"]) if self.lease_expired(t.lease_until)]
-        candidates = queued + expired
-        if not candidates:
-            return None
-        candidates.sort(key=lambda t: (-t.priority, t.id))
-        t = candidates[0]
-        prior = t.state
-        now = _now()
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE tasks SET state='running', lease_until=?, lease_owner=?, updated_at=? WHERE id=?",
-                (self._lease_expiry(ttl_seconds), agent_id, now, t.id),
-            )
-            self._conn.commit()
+        with self._lock:
+            queued = self.ready_queued()
+            expired = [t for t in self.get_tasks(["running"]) if self.lease_expired(t.lease_until)]
+            candidates = queued + expired
+            if not candidates:
+                return None
+            candidates.sort(key=lambda t: (-t.priority, t.id))
+            t = candidates[0]
+            prior = t.state
+            now = _now()
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE tasks SET state='running', lease_until=?, lease_owner=?, updated_at=? WHERE id=?",
+                    (self._lease_expiry(ttl_seconds), agent_id, now, t.id),
+                )
+                self._conn.commit()
+            claimed = self.get_task(t.id)
         self.audit.record(agent_id, t.id, prior, "running", detail="claimed")
-        return self.get_task(t.id), prior
+        return claimed, prior
 
     def renew_lease(self, task_id: int, agent_id: str, ttl_seconds: float) -> bool:
-        t = self.get_task(task_id)
-        if not t or t.state != "running" or (t.lease_owner is not None and t.lease_owner != agent_id):
-            return False
-        with self._lock, self._conn:
-            self._conn.execute("UPDATE tasks SET lease_until=? WHERE id=?", (self._lease_expiry(ttl_seconds), task_id))
-            self._conn.commit()
-        return True
+        with self._lock:
+            t = self.get_task(task_id)
+            if not t or t.state != "running" or (t.lease_owner is not None and t.lease_owner != agent_id):
+                return False
+            with self._conn:
+                self._conn.execute("UPDATE tasks SET lease_until=? WHERE id=?", (self._lease_expiry(ttl_seconds), task_id))
+                self._conn.commit()
+            return True
 
     def release_task(self, task_id: int, actor: str = "agent") -> Task | None:
         """Return a `running` task to `queued` and clear its lease (agent closed/crashed with unsubmitted work)."""
-        t = self.get_task(task_id)
-        if not t or t.state != "running":
-            return t
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE tasks SET state='queued', lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
-                (_now(), task_id),
-            )
-            self._conn.commit()
+        with self._lock:
+            t = self.get_task(task_id)
+            if not t or t.state != "running":
+                return t
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE tasks SET state='queued', lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
+                    (_now(), task_id),
+                )
+                self._conn.commit()
+            released = self.get_task(task_id)
         self.audit.record(actor, task_id, "running", "queued", detail="released")
-        return self.get_task(task_id)
+        return released
 
     def find_expired_running(self) -> list[Task]:
         return [t for t in self.get_tasks(["running"]) if self.lease_expired(t.lease_until)]
@@ -806,26 +811,28 @@ class TaskStore:
         """Give a completed task one last requeue: clear its result, seed its own partial
         output as resume context, mark it as final-retried, and send it back to queued.
         Only valid from `completed`."""
-        t = self.get_task(task_id)
-        if not t or t.state != "completed":
-            return t
-        resume = (t.result or "")[-4000:]
-        with self._lock, self._conn:
-            if new_description:
-                self._conn.execute(
-                    "UPDATE tasks SET result='', final_retry=1, requeue_count=requeue_count+1, resume_context=?, description=?, state='queued', "
-                    "lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
-                    (resume, new_description, _now(), task_id),
-                )
-            else:
-                self._conn.execute(
-                    "UPDATE tasks SET result='', final_retry=1, requeue_count=requeue_count+1, resume_context=?, state='queued', "
-                    "lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
-                    (resume, _now(), task_id),
-                )
-            self._conn.commit()
+        with self._lock:
+            t = self.get_task(task_id)
+            if not t or t.state != "completed":
+                return t
+            resume = (t.result or "")[-4000:]
+            with self._conn:
+                if new_description:
+                    self._conn.execute(
+                        "UPDATE tasks SET result='', final_retry=1, requeue_count=requeue_count+1, resume_context=?, description=?, state='queued', "
+                        "lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
+                        (resume, new_description, _now(), task_id),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE tasks SET result='', final_retry=1, requeue_count=requeue_count+1, resume_context=?, state='queued', "
+                        "lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
+                        (resume, _now(), task_id),
+                    )
+                self._conn.commit()
+            retried = self.get_task(task_id)
         self.audit.record("orchestrator", task_id, "completed", "queued", detail="final retry")
-        return self.get_task(task_id)
+        return retried
 
     def delete_task(self, task_id: int) -> None:
         with self._lock, self._conn:
@@ -834,6 +841,8 @@ class TaskStore:
             self._conn.execute("DELETE FROM task_transcript WHERE task_id=?", (task_id,))
             self._conn.execute("DELETE FROM artefacts WHERE task_id=?", (task_id,))
             self._conn.execute("DELETE FROM task_verdicts WHERE task_id=?", (task_id,))
+            self._conn.execute("DELETE FROM task_usage WHERE task_id=?", (task_id,))
+            self._conn.execute("DELETE FROM task_dependencies WHERE task_id=?", (task_id,))
             self._conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
             self._conn.commit()
 

@@ -621,3 +621,19 @@ def test_orchestrator_heartbeat_and_activity_dedupe(tmp_path):
     assert stale["status"] == "stale"
     # a generous threshold keeps it active again
     assert store.get_orchestrator(stale_seconds=300)["status"] == "active"
+
+
+def test_delete_task_cleans_up_usage_and_dependencies(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    p = store.add_task("Parent", "d", None, 0, "queued", "o")
+    c = store.add_task("Child", "d", None, 0, "queued", "o")
+    store.add_dependencies(c.id, [p.id])
+    store.record_task_usage(c.id, "m", 10, 5, 0.01)
+
+    assert store.get_dependencies(c.id) == [p.id]
+    assert len(store.get_task_usage(c.id)) == 1
+
+    store.delete_task(c.id)
+    assert store.get_dependencies(c.id) == []
+    assert store.get_task_usage(c.id) == []
+

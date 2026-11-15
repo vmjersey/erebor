@@ -209,6 +209,12 @@ class SwarmServer:
             self.budget.record(input_tokens, output_tokens, cost, model)
             if task_id is not None:
                 self.store.record_task_usage(int(task_id), model, input_tokens, output_tokens, cost)
+            exhausted = self.budget.exhausted()
+            if exhausted:
+                rs = self.store.get_run()
+                if rs.status == "running":
+                    rs.status = exhausted
+                    self.store.set_run(rs)
             return json.dumps({"total_tokens": self.budget.total_tokens, "cost": self.budget.cost})
 
         @s.tool(name="search_context", description="Semantic search over previously completed task context.")
@@ -248,7 +254,7 @@ class SwarmServer:
         @s.tool(name="end_swarm", description="End the swarm run.")
         def end_swarm(reason: str = "ended") -> str:
             rs = self.store.get_run()
-            rs.status = "ended"
+            rs.status = "budget_exhausted" if reason == "budget_exhausted" else "ended"
             self.store.set_run(rs)
             return json.dumps({"ok": True})
 

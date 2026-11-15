@@ -108,3 +108,33 @@ def test_transport_failure_raises_llm_connection_error(kind):
         client.chat([{"role": "user", "content": "hi"}])
     assert "http://llm.test/v1" in str(ei.value)
     assert ei.value.base_url == "http://llm.test/v1"
+
+
+def test_chat_stream_records_chunk_usage():
+    cfg = LLMConfig(api_key="x", base_url="http://llm.test/v1", model="gpt-4o-mini")
+    b = Budget()
+    client = LLMClient(cfg, b)
+
+    class _Chunk:
+        def __init__(self, content=None, finish_reason=None, usage=None):
+            self.choices = (
+                [type("_Ch", (), {"delta": type("_D", (), {"content": content, "reasoning_content": None})(), "finish_reason": finish_reason})()]
+                if content is not None or finish_reason is not None
+                else []
+            )
+            self.usage = usage
+
+    usage_obj = type("_U", (), {"prompt_tokens": 120, "completion_tokens": 30, "total_cost": None})()
+    chunks = [_Chunk(content="Hello "), _Chunk(content="world", finish_reason="stop"), _Chunk(usage=usage_obj)]
+    client._client = type(
+        "_S",
+        (),
+        {"chat": type("_C", (), {"completions": type("_P", (), {"create": lambda *_a, **_k: iter(chunks)})()})()},
+    )()
+    deltas = []
+    text = client.chat_stream([{"role": "user", "content": "hi"}], on_delta=deltas.append)
+    assert text == "Hello world"
+    assert "".join(deltas) == "Hello world"
+    assert b.tokens_in == 120
+    assert b.tokens_out == 30
+    assert b.cost > 0

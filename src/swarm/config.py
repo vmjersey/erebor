@@ -123,11 +123,12 @@ class AgentType:
 @dataclass
 class AgentConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
+    podman: PodmanConfig = field(default_factory=PodmanConfig)
     agent_types: list[AgentType] = field(default_factory=list)
     max_loop_iterations: int = 5
     stream_transcript: bool = True
     tools: dict[str, ToolConfig] = field(default_factory=dict)  # name -> tool definition
-    daemon_endpoint: str = "http://127.0.0.1:8000"
+    daemon_endpoint: str = "http://127.0.0.1:8000/mcp"
     workdir: str = ""  # optional explicit run directory (defaults to the process cwd)
     pricing: dict[str, tuple[float, float]] = field(default_factory=dict)  # model -> (in,out) per 1M tokens
 
@@ -166,7 +167,9 @@ def load_swarm_config(path: str | Path) -> SwarmConfig:
     if "embeddings" in data:
         e = data["embeddings"]
         cfg.embeddings = EmbeddingsConfig(
-            api_key=e.get("api_key", ""), base_url=e.get("base_url", ""), model_name=e.get("model_name", "")
+            api_key=e.get("api_key", cfg.embeddings.api_key),
+            base_url=e.get("base_url", cfg.embeddings.base_url),
+            model_name=e.get("model_name", cfg.embeddings.model_name),
         )
 
     if "podman" in data:
@@ -208,13 +211,14 @@ def load_swarm_config(path: str | Path) -> SwarmConfig:
 
 
 def parse_llm(raw: dict[str, Any]) -> LLMConfig:
+    defaults = LLMConfig()
     return LLMConfig(
-        api_key=raw.get("api_key", ""),
-        base_url=raw.get("base_url", ""),
-        model=raw.get("model", ""),
-        timeout=float(raw.get("timeout", 60.0)),
-        max_retries=int(raw.get("max_retries", 1)),
-        max_output_tokens=int(raw.get("max_output_tokens", 0)),
+        api_key=raw.get("api_key", defaults.api_key),
+        base_url=raw.get("base_url", defaults.base_url),
+        model=raw.get("model", defaults.model),
+        timeout=float(raw.get("timeout", defaults.timeout)),
+        max_retries=int(raw.get("max_retries", defaults.max_retries)),
+        max_output_tokens=int(raw.get("max_output_tokens", defaults.max_output_tokens)),
     )
 
 
@@ -229,6 +233,10 @@ def load_agent_config(path: str | Path) -> AgentConfig:
 
     if "llm" in data:
         cfg.llm = parse_llm(data["llm"])
+
+    if "podman" in data:
+        p = data["podman"]
+        cfg.podman = PodmanConfig(images=p.get("images", {}), run_flags=list(p.get("run_flags", [])))
 
     for raw in data.get("agent_types", []):
         cfg.agent_types.append(

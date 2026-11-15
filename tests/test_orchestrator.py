@@ -915,3 +915,29 @@ def test_tick_line_deduped_and_question_announced_once(server_env, capsys):
     assert len(tick_lines) == 2, tick_lines
     assert len(q_lines) == 1, q_lines
     assert all("q=" not in l for l in tick_lines)
+
+
+def test_externally_requeued_task_reverified_when_completed_again(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t = _make_completed(store, title="ReverifyMe")
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        orch._verify = _mk_verify("verified", "ok")
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+            assert store.get_task(t.id).state == "verified"
+            # Externally move back to queued -> running -> completed and tick between transitions
+            store._conn.execute("UPDATE tasks SET state='queued' WHERE id=?", (t.id,))
+            store._conn.commit()
+            await orch._tick(c)  # prunes _seen_completed while task is not completed
+            store.transition(t.id, "running", "agent")
+            store.transition(t.id, "completed", "agent")
+            await orch._tick(c)
+
+    asyncio.run(_driver())
+    assert store.get_task(t.id).state == "verified"
+
