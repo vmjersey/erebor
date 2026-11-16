@@ -493,3 +493,33 @@ def test_report_usage_triggers_budget_exhausted_on_daemon(tmp_path):
     asyncio.run(_drive())
     assert store.get_run().status == "budget_exhausted"
 
+
+def test_claim_task_injects_verified_parent_results(swarm_env):
+    from swarm.agent_loop import AgentHarness
+    from swarm.config import AgentConfig
+
+    port = swarm_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = swarm_env["store"]
+
+    parent = store.add_task("Survey papers", "Find papers.", "research", 10, "verified", "o")
+    store.set_result(parent.id, "Parent result: Paper A (2024) and Paper B (2025) establish X.")
+    child = store.add_task("Extract metrics", "Pull metrics from survey.", "extraction", 5, "queued", "o")
+    store.add_dependencies(child.id, [parent.id])
+
+    async def _drive():
+        async with SwarmClient(url).connect() as c:
+            return _loads(await c.tool("claim_task", agent_id="agent-1"))
+
+    claimed = asyncio.run(_drive())
+    assert claimed["claimed"] is True
+    assert claimed["task"]["id"] == child.id
+    assert len(claimed["parent_results"]) == 1
+    assert claimed["parent_results"][0]["id"] == parent.id
+    assert "Paper A (2024)" in claimed["parent_results"][0]["result"]
+
+    hint = AgentHarness._resume_context(claimed)
+    assert f"Parent Task #{parent.id}: Survey papers" in hint
+    assert "Paper A (2024) and Paper B (2025) establish X." in hint
+
+

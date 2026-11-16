@@ -78,7 +78,7 @@ id = "reviewer"
 name = "Reviewer/QA"
 description = "Critically reviews results for accuracy and completeness."
 system_prompt = "You are a reviewer that critically checks results for accuracy and thoroughness."
-tools = ["read", "write"]
+tools = ["web_search", "arxiv_search", "read", "write"]
 
 [[agent_types]]
 id = "synthesis"
@@ -92,7 +92,7 @@ id = "extraction"
 name = "Data/Extraction"
 description = "Pulls structured facts and citations out of raw research."
 system_prompt = "You are an extraction agent that pulls structured facts and citations."
-tools = ["read", "write"]
+tools = ["web_search", "arxiv_search", "read", "write"]
 
 [[agent_types]]
 id = "editor"

@@ -140,3 +140,14 @@ def test_task_state_and_run_status_enums():
     assert parse_podman({"run_flags": ["--rm"], "images": {"default": "img"}}).images["default"] == "img"
     assert parse_pricing({"m": {"input": 0.5, "output": 1.5}}) == {"m": (0.5, 1.5)}
 
+
+def test_repo_agent_toml_grants_search_tools_to_reviewer_and_extraction():
+    from pathlib import Path
+
+    cfg = load_agent_config(Path(__file__).resolve().parent.parent / "agent.toml")
+    by_id = {t.id: t for t in cfg.agent_types}
+    for role in ("research", "reviewer", "extraction"):
+        assert "web_search" in by_id[role].tools
+        assert "arxiv_search" in by_id[role].tools
+
+

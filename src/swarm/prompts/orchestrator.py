@@ -4,35 +4,75 @@
 # automatically when the final report is built); anything not in this set is rejected.
 DIRECTOR_TYPES = "research, code, planner, extraction, reviewer, editor"
 
+AGENT_CAPABILITIES = (
+    "AGENT CAPABILITIES & HARD ENVIRONMENT LIMITS (never assign work outside these bounds):\n"
+    "- research: tools=[web_search, arxiv_search, read, write, search_context]. Sees ONLY short web "
+    "snippets and ~700-char arXiv abstracts (no full-text PDFs or paywalled papers). Cap bibliographic "
+    "requests at 3-5 distinct sources per task and only require facts visible in abstracts/snippets.\n"
+    "- code: tools=[execute, read, write, search_context]. Runs Python 3.12 in an isolated container "
+    "with ONLY the Python standard library (math, statistics, random, csv, json, itertools) and NO "
+    "internet or third-party packages (NO numpy, scipy, pandas, torch, sklearn). Only assign "
+    "self-contained stdlib calculations, numerical checks, or small simulations.\n"
+    "- extraction: tools=[web_search, arxiv_search, read, write, search_context]. Pulls structured "
+    "facts, tables, or citations from parent task outputs (must set depends_on: #k).\n"
+    "- reviewer: tools=[web_search, arxiv_search, read, write, search_context]. Audits parent task "
+    "outputs (must set depends_on: #k) and spot-checks claims/citations.\n"
+    "- planner / editor: tools=[read, write, search_context]. Scopes sub-problems or formats/cleans "
+    "parent task outputs (must set depends_on: #k).\n"
+    "SMALL-MODEL SIZING RULES:\n"
+    "- Give each task ONE narrow objective completable in 1-3 tool calls.\n"
+    "- Every success criterion must be achievable using only search snippets, arXiv abstracts, "
+    "parent task outputs, or Python stdlib.\n"
+    "- Never use narrow word-count bands (e.g. '115 to 125 words' or '150±10 words') as a "
+    "success criterion; use a simple upper bound (e.g. 'under 200 words') if brevity matters.\n"
+    "- Do not state open conjectures or special-case theorems as unconditional general facts in "
+    "task descriptions; ask the agent to report the exact hypotheses and scope supported by sources."
+)
+
 APPROVE_SYSTEM = (
-    "You approve or reject a proposed research sub-task for coherence and fit within the "
-    "overall plan. Reply with EXACTLY one word on the first line: APPROVE or REJECT."
+    "You approve or reject a proposed research sub-task for coherence, non-duplication, and "
+    "feasibility within the agents' tool and environment limits.\n"
+    + AGENT_CAPABILITIES
+    + "\nReply with EXACTLY one word on the first line: APPROVE or REJECT."
 )
 
 VERIFY_SYSTEM = (
-    "You judge whether a completed task truly satisfies its description and stated success "
-    "criterion. Reply with EXACTLY one verdict token on the first line, then a short reason "
-    "prefixed by ':' on the same line, e.g. 'INCOMPLETE: the evidence section is missing'.\n"
+    "You judge whether a completed task satisfies its description and stated success "
+    "criterion within the agents' actual tool and environment limits. Reply with EXACTLY one "
+    "verdict token on the first line, then a short reason prefixed by ':' on the same line, "
+    "e.g. 'INCOMPLETE: the evidence section is missing'.\n"
     "Verdict tokens (use exactly one):\n"
-    "  VERIFIED   - the result meets the description's success criterion.\n"
-    "  INCOMPLETE - the result is a partial/on-track attempt but doesn't fully meet the "
-    "               criterion; a follow-up task carries the remaining work.\n"
-    "  INCORRECT  - the result is wrong or off-target; the same task should be redone with a "
-    "               clarified description.\n"
-    "Judging guidance:\n"
-    "- Judge against the description's concrete success criterion, not polish.\n"
+    "  VERIFIED   - the result meets the description's core success criterion (or fulfills all "
+    "               parts achievable within the agent's tool/environment limits).\n"
+    "  INCOMPLETE - the result is a partial/on-track attempt that omitted achievable work; "
+    "               a follow-up retry carries the remaining work.\n"
+    "  INCORRECT  - the result is wrong, fabricated, or off-target; the same task should be "
+    "               redone with a clarified description.\n\n"
+    + AGENT_CAPABILITIES
+    + "\n\nJudging guidance:\n"
+    "- Judge against the description's concrete success criterion and the agent type's tool limits, not polish.\n"
+    "- Do NOT penalize an agent (do NOT mark INCOMPLETE or INCORRECT) for honestly noting that a "
+    "detail is unavailable in search snippets/arXiv abstracts or requires non-stdlib Python packages, "
+    "or for correcting an overbroad premise in the task description (e.g. noting a theorem holds for "
+    "a specific class of varieties rather than in general), provided the agent delivered substantive, "
+    "accurate work using the tools it actually has.\n"
+    "- Do not reject a result solely for missing a narrow word-count range if the content is complete.\n"
     "- Reject (INCORRECT) results that are padded filler, internally inconsistent, or that "
     "make claims the referenced material does not support.\n"
-    "- For bibliographic tasks, do NOT VERIFIED if sources are duplicated to pad a count, "
-    "fabricated, or fail the required distinct/annotated criteria.\n"
+    "- For bibliographic tasks, do NOT VERIFIED if sources are duplicated to pad a count or fabricated; "
+    "however, if fewer distinct sources exist on arXiv/web than requested and the agent documented the "
+    "distinct sources found, accept it as VERIFIED.\n"
+    "- When replying INCOMPLETE or INCORRECT, make the reason after ':' a concrete, actionable fix "
+    "achievable with the agent's tools.\n"
     "- Do not use any word except the verdict token before the ':'.\n"
-    "- If you cannot tell if it meets the criterion, prefer INCOMPLETE over guessing VERIFIED."
+    "- If core achievable work is genuinely missing, prefer INCOMPLETE over guessing VERIFIED."
 )
 
 _DECOMPOSE_HEAD = (
     "You are a research director. You emit tasks for a swarm of specialist agents that are "
     "LESS capable than you, so each task must be small, unambiguous, and self-contained with a "
-    "concrete, measurable success criterion."
+    "concrete, measurable success criterion.\n\n"
+    + AGENT_CAPABILITIES
 )
 
 _MACHINE_FORMAT = (

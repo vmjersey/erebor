@@ -114,3 +114,48 @@ def test_agent_identity_not_corrupted_by_persist_agent_id(tmp_path):
     finally:
         h2.shutdown()
 
+
+def test_work_appends_assistant_result_and_preserves_long_draft():
+    from swarm.config import AgentType
+    from swarm.llm import ChatResult
+
+    cfg = AgentConfig(llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"))
+    cfg.agent_types = [AgentType(id="research", name="Research", description="d", system_prompt="")]
+    harness = AgentHarness(cfg, name="test", workdir="/tmp/opencode")
+
+    long_draft = "Detailed research findings with citations and full analysis. " * 6  # > 200 chars
+    seen_completion_messages: list[dict] = []
+
+    def fake_chat_tools(messages, tools, **kw):
+        return ChatResult(content=long_draft, tool_calls=[])
+
+    def fake_chat(messages, **kw):
+        tail = messages[-1]["content"]
+        if tail.startswith("Is the task complete?"):
+            seen_completion_messages.extend(messages)
+            return "YES"
+        return "See above."  # short meta-reply that must not clobber long_draft
+
+    harness.llm.chat_tools = fake_chat_tools  # type: ignore[assignment]
+    harness.llm.chat = fake_chat  # type: ignore[assignment]
+
+    class FakeCL:
+        async def tool(self, *a, **k):
+            return "{}"
+
+    async def _go():
+        return await harness._work(
+            FakeCL(),
+            {"id": 1, "title": "T", "description": "work", "required_agent_type": "research"},
+            1,
+            [],
+        )
+
+    out = asyncio.run(_go())
+    harness.shutdown()
+    # The assistant's draft was present in `messages` when the completion check was asked
+    assert any(m.get("role") == "assistant" and m.get("content") == long_draft for m in seen_completion_messages)
+    # The full draft was preserved instead of being overwritten by the short "See above." reply
+    assert out == long_draft
+
+

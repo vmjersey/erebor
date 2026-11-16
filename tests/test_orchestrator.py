@@ -853,7 +853,14 @@ def test_judge_enforces_deadline_returns_requeue():
     assert "timed out" in note
 
 def test_decompose_prompt_types_strict_and_valid():
-    from swarm.prompts.orchestrator import DECOMPOSE_SYSTEM, EXPAND_SYSTEM, REWRITE_SYSTEM, DIRECTOR_TYPES
+    from swarm.prompts.orchestrator import (
+        AGENT_CAPABILITIES,
+        APPROVE_SYSTEM,
+        DECOMPOSE_SYSTEM,
+        DIRECTOR_TYPES,
+        EXPAND_SYSTEM,
+        REWRITE_SYSTEM,
+    )
     allowed = Orchestrator._ALLOWED_AGENT_TYPES
     # director may emit only a subset of the allowed types (never synthesis)
     for t in ["research", "code", "planner", "extraction", "reviewer", "editor"]:
@@ -862,6 +869,9 @@ def test_decompose_prompt_types_strict_and_valid():
     for sys in (DECOMPOSE_SYSTEM, EXPAND_SYSTEM, REWRITE_SYSTEM):
         assert "depends_on: #k" in sys          # documented parseable format
         assert "machine-parsed" in sys.lower() or "parse" in sys.lower()
+        assert AGENT_CAPABILITIES in sys
+        assert "standard library" in sys
+    assert AGENT_CAPABILITIES in APPROVE_SYSTEM
     # concrete sampled reply in the strict format survives the real parser, and noise lines drop
     reply = (
         "```\n"
@@ -879,14 +889,49 @@ def test_decompose_prompt_types_strict_and_valid():
 
 
 def test_verify_prompt_contract_parses_exact_format():
-    from swarm.prompts.orchestrator import VERIFY_SYSTEM
+    from swarm.prompts.orchestrator import AGENT_CAPABILITIES, VERIFY_SYSTEM
     assert "VERIFIED" in VERIFY_SYSTEM and "INCOMPLETE" in VERIFY_SYSTEM and "INCORRECT" in VERIFY_SYSTEM
+    assert AGENT_CAPABILITIES in VERIFY_SYSTEM
+    assert "Do NOT penalize an agent" in VERIFY_SYSTEM
     # the documented example line parses as newtask with the reason
     assert Orchestrator._parse_verdict("INCOMPLETE: the evidence section is missing") == (
         "newtask", "the evidence section is missing"
     )
     assert Orchestrator._parse_verdict("VERIFIED") == ("verified", "ok")
     assert Orchestrator._parse_verdict("INCORRECT: fabricated sources") == ("requeue", "fabricated sources")
+
+
+def test_verify_includes_agent_type_and_clarified_distinguishes_verdicts():
+    orch = Orchestrator(SwarmConfig())
+    captured = {}
+
+    class _FakeLLM:
+        def chat(self, messages, **_kw):
+            captured["user"] = messages[1]["content"]
+            return "VERIFIED: ok"
+
+    orch.llm = _FakeLLM()  # type: ignore[assignment]
+    task = {
+        "id": 7,
+        "title": "Run simulation",
+        "description": "Compute Monte Carlo estimate.",
+        "required_agent_type": "code",
+        "requeue_count": 2,
+        "result": "Simulation completed with stdlib random: mean=0.501.",
+    }
+    verdict, _note = asyncio.run(orch._verify(task))
+    assert verdict == "verified"
+    assert "AGENT TYPE: code (attempt #3)" in captured["user"]
+
+    c_inc = orch._clarified(task, "missing confidence interval", verdict="newtask")
+    assert "Previous attempt was incomplete: missing confidence interval" in c_inc
+    assert "Build on your prior partial output" in c_inc
+
+    # Re-clarifying replaces the previous [orchestrator note: ...] rather than stacking
+    c_re = orch._clarified({"description": c_inc}, "wrong formula", verdict="requeue")
+    assert c_re.count("[orchestrator note:") == 1
+    assert "Previous attempt was rejected: wrong formula" in c_re
+    assert "missing confidence interval" not in c_re
 
 
 def test_tick_line_deduped_and_question_announced_once(server_env, capsys):
@@ -1062,5 +1107,38 @@ def test_approve_rejects_exact_duplicate_and_passes_context():
     assert ok is True
     assert "Survey GNN methods" in captured["user"]
     assert "Prior finding about GNNs" in captured["user"]
+
+
+def test_parse_decomposition_strips_trailing_pipe_and_create_batch_rewrites_refs(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+
+    raw = (
+        "research | Cattani-Deligne | Retrieve theorem. | depends_on: #0\n"
+        "research | Voisin locus | Retrieve Voisin statement. | depends_on: #0\n"
+        "extraction | Compare #1 and #2 | From tasks #1 and #2 (and #1-#2), build a table. | depends_on: #1,#2\n"
+    )
+    parsed = Orchestrator._parse_decomposition(raw)
+    assert len(parsed) == 3
+    assert all(not p[1].endswith("|") for p in parsed)
+
+    # Seed 30 dummy tasks so the new batch gets IDs 31, 32, 33
+    for i in range(30):
+        store.add_task(f"Seed {i}", "seed", None, 0, "queued", "o")
+
+    orch = Orchestrator(SwarmConfig())
+    orch.url = url
+
+    async def _driver():
+        async with SwarmClient(url).connect() as c:
+            await orch._create_batch(c, parsed, parent=3)
+
+    asyncio.run(_driver())
+    t33 = store.get_task(33)
+    assert t33 is not None
+    assert "From tasks #31 and #32 (and #31-#32), build a table." == t33.description
+    assert set(store.get_dependencies(33)) == {3, 31, 32}
+
 
 

@@ -207,13 +207,22 @@ class Orchestrator:
         if not self.llm:
             return ("verified", "ok")
         shown = self._result_snippet(result, 8000)
+        atype = task.get("required_agent_type") or "research"
+        attempt = int(task.get("requeue_count", 0) or 0) + 1
         llm = self.llm
         try:
             answer = await self._judge(
                 lambda: llm.chat(
                     [
                         {"role": "system", "content": VERIFY_SYSTEM},
-                        {"role": "user", "content": f"DESCRIPTION:\n{task['description']}\n\nRESULT:\n{shown}"},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"AGENT TYPE: {atype} (attempt #{attempt})\n"
+                                f"DESCRIPTION:\n{task['description']}\n\n"
+                                f"RESULT:\n{shown}"
+                            ),
+                        },
                     ]
                 )
             )
@@ -369,7 +378,7 @@ class Orchestrator:
                         "requeue_task",
                         task_id=t["id"],
                         clear_result=True,
-                        new_description=self._clarified(t, note),
+                        new_description=self._clarified(t, note, verdict=verdict),
                         seed_resume=(verdict == "newtask"),
                     )
                     self._seen_completed.discard(t["id"])  # it will be re-verified when completed again
@@ -598,14 +607,31 @@ class Orchestrator:
         )
         return self._parse_decomposition(answer)[:per_call]
 
+    @staticmethod
+    def _rewrite_batch_refs(desc: str, created: list[int | None]) -> str:
+        """Replace 1-based intra-batch `#k` references in `desc` with their created task IDs."""
+        if not desc or not created:
+            return desc
+
+        def _sub(m: re.Match) -> str:
+            k = int(m.group(1))
+            if 1 <= k <= len(created) and created[k - 1] is not None:
+                return f"#{created[k - 1]}"
+            return m.group(0)
+
+        return re.sub(r"#(\d+)\b", _sub, desc)
+
     async def _wire_batch_dependencies(
         self, c: SwarmClient, created: list[int | None], items: list, extra_parent: int | None = None
     ) -> None:
         """Wire intra-batch `#k` 1-based references and an optional shared `extra_parent`."""
-        for i, (_t, _d, _a, refs) in enumerate(items):
+        for i, (_t, desc, _a, refs) in enumerate(items):
             tid = created[i]
             if tid is None:
                 continue
+            rewritten = self._rewrite_batch_refs(desc, created)
+            if rewritten != desc:
+                await c.tool("edit_task_description", task_id=tid, description=rewritten)
             parents = {
                 p
                 for k in refs
@@ -661,8 +687,8 @@ class Orchestrator:
             m = re.search(r"depends_on\s*:\s*#?[0-9][0-9#,\s]*", line, re.IGNORECASE)
             if m:
                 refs = {int(x) for x in re.findall(r"#?(\d+)", m.group(0))}
-                line = line[: m.start()].rstrip()
-            parts = [p.strip() for p in line.split("|")]
+                line = line[: m.start()].rstrip().rstrip("|").rstrip()
+            parts = [p.strip() for p in line.split("|") if p.strip()]
             if len(parts) < 3:
                 continue
             title = parts[1]
@@ -671,9 +697,21 @@ class Orchestrator:
             out.append((title[:120], desc[:500], atype, refs))
         return out
 
-    def _clarified(self, task: dict, note: str) -> str:
+    def _clarified(self, task: dict, note: str, verdict: str = "requeue") -> str:
         base = re.sub(r"\n\[orchestrator note:.*\]\s*$", "", str(task.get("description") or ""), flags=re.DOTALL)
-        return f"{base}\n[orchestrator note: {note}]"
+        if verdict == "newtask":
+            guidance = (
+                f"Previous attempt was incomplete: {note}. "
+                "Build on your prior partial output and complete the missing part using your available tools; "
+                "if a requested detail is not accessible in search snippets/abstracts or stdlib Python, "
+                "provide the closest verifiable evidence and explicitly state the tool limit."
+            )
+        else:
+            guidance = (
+                f"Previous attempt was rejected: {note}. "
+                "Redo the task using only verifiable evidence from your available tools."
+            )
+        return f"{base}\n[orchestrator note: {guidance}]"
 
     async def _replace_failed_task(self, c: SwarmClient, t: dict) -> None:
         """After giving up on a task at the requeue cap, spawn rewritten / split
@@ -753,9 +791,10 @@ class Orchestrator:
         """Create rewrite sub-tasks (queued, followup_of=orig), wire intra-batch deps,
         then re-wire the failed task's dependents to the replacements."""
         created: list[int | None] = []
+        prefix = f"REPLACES failed task #{orig['id']} ('{orig['title']}').\n"
         for i, (title, desc, agent_type, _refs) in enumerate(items, start=1):
             numbered = f"{orig['id']}.{i:02d} {title}"
-            body = f"REPLACES failed task #{orig['id']} ('{orig['title']}').\n{desc}"
+            body = prefix + desc
             res = await c.tool(
                 "create_task", title=numbered, description=body,
                 required_agent_type=agent_type, priority=int(orig.get("priority", 0)),
@@ -766,7 +805,17 @@ class Orchestrator:
         new_ids = [tid for tid in created if tid is not None]
         if not new_ids:
             return
-        await self._wire_batch_dependencies(c, created, items)
+        prefixed_items = [
+            (title, prefix + self._rewrite_batch_refs(desc, created), agent_type, refs)
+            for title, desc, agent_type, refs in items
+        ]
+        for i, (_t, new_body, _a, _refs) in enumerate(prefixed_items):
+            tid = created[i]
+            if tid is not None and new_body != prefix + items[i][1]:
+                await c.tool("edit_task_description", task_id=tid, description=new_body)
+        await self._wire_batch_dependencies(
+            c, created, [(t, d, a, r) for (t, d, a, r) in zip([x[0] for x in items], [""] * len(items), [x[2] for x in items], [x[3] for x in items])]
+        )
         # re-wire dependents of the failed task onto the replacements
         await self._rewire_dependents(c, orig["id"], new_ids)
 

@@ -133,12 +133,24 @@ class AgentHarness:
 
     @staticmethod
     def _resume_context(claimed: dict) -> str:
-        """Build a resume hint so the agent continues prior work instead of restarting.
+        """Build a resume/dependency hint so the agent builds on prior or parent work.
 
-        Used for a task adopted from a crashed agent (recovered) or a follow-up task whose
-        parent's partial result was seeded via `resume_context`.
+        Includes verified parent task outputs (`parent_results`), recovered partial output from
+        a crashed agent (`recovered`), or prior attempt output seeded via `resume_context`.
         """
         parts: list[str] = []
+        parents = claimed.get("parent_results") or []
+        if parents:
+            p_blocks = [
+                f"### Parent Task #{p.get('id')}: {p.get('title') or ''}\n{(p.get('result') or '').strip()[-RESUME_CONTEXT_CHARS:]}"
+                for p in parents
+                if (p.get("result") or "").strip()
+            ]
+            if p_blocks:
+                parts.append(
+                    "Verified findings from parent dependency task(s) (use these directly to complete this task):\n"
+                    + "\n\n".join(p_blocks)
+                )
         if claimed.get("recovered"):
             prior_text = "".join(claimed.get("prior_transcript") or [])
             prior_arts = ", ".join(claimed.get("prior_artefacts") or [])
@@ -257,10 +269,10 @@ class AgentHarness:
 
     async def _maybe_run_inline_code(
         self, c: SwarmClient, tid: int, task: dict, result: str, messages: list[dict]
-    ) -> None:
+    ) -> bool:
         code = self._extract_code(result)
         if not code:
-            return
+            return False
         await self._save(c, tid, "main.py", code, "code")
         run = await asyncio.to_thread(self.podman.run_script, code, task.get("required_agent_type"))
         await self._save(c, tid, "exec_stdout.txt", run.stdout or "(no stdout)", "log")
@@ -270,6 +282,7 @@ class AgentHarness:
         messages.append(
             {"role": "user", "content": f"Code exit={run.exit_code}\nstdout:\n{run.stdout[:3000]}\nstderr:\n{run.stderr[:2000]}\nIntegrate results and give the final written result."}
         )
+        return True
 
     async def _work(self, c: SwarmClient, task: dict, tid: int, context: list, resume: str = "") -> str:
         """Ask the LLM to perform the task. Produced code is executed in a podman container.
@@ -333,8 +346,11 @@ class AgentHarness:
                 continue  # another model turn with tool results folded in
 
             iters += 1
+            ran_inline = False
             if not use_tools and "write code" in task.get("description", "").lower():
-                await self._maybe_run_inline_code(c, tid, task, result, messages)
+                ran_inline = await self._maybe_run_inline_code(c, tid, task, result, messages)
+            if not ran_inline:
+                messages.append({"role": "assistant", "content": result})
             await self._act(c, tid, "llm_start", f"checking task completion via {self.cfg.llm.model} (this call can take minutes)")
             t_gate = time.time()
             done_resp = await asyncio.to_thread(
@@ -345,6 +361,13 @@ class AgentHarness:
             await self._act(c, tid, "llm_done", f"completion check: '{done}' in {time.time()-t_gate:.1f}s")
             if done.startswith("YES"):
                 break
+            if not ran_inline:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "Continue working on the task and complete all remaining requirements in the description.",
+                    }
+                )
         result = result or ""
         if tool_turns >= max_tool_turns:
             await self._act(c, tid, "tool", f"hit tool-call cap ({max_tool_turns}); finalizing with what we have", "")
@@ -355,9 +378,11 @@ class AgentHarness:
         t_fin = time.time()
         final = await asyncio.to_thread(
             self.llm.chat,
-            messages + [{"role": "user", "content": "Final written result now (no preamble)."}],
+            messages + [{"role": "user", "content": "Final written result now (no preamble). Output the complete, self-contained deliverable."}],
         )
         await self._act(c, tid, "llm_done", f"final result: {len(final)} chars in {time.time()-t_fin:.1f}s")
+        if len(result.strip()) >= 200 and len((final or "").strip()) < len(result.strip()) // 2:
+            return result
         return final or result
 
     async def _run_llm_tool(self, c: SwarmClient, tid: int, task: dict, name: str, args: dict) -> str:

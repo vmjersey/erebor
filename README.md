@@ -33,9 +33,11 @@ and `agent.toml` (agents).
   `max_requeues`; `removed` is used for deletions).
 - **Task dependencies**: the orchestrator decomposes the research question into a dependency
   tree (`depends_on` parents). A task is only claimable once every one of its parents reaches
-  `verified`; until then it stays `queued` but is marked **(blocked)** on the dashboard (or
-  **(never runs)** if a parent is permanently dead in `failed`/`removed`/`incomplete` without
-  replacements).
+  `verified`; when claimed, the verified outputs of its `depends_on` parents are automatically
+  injected into the agent's prompt (`parent_results`) so downstream tasks build directly on
+  parent findings. Until all parents are `verified`, a task stays `queued` and is marked
+  **(blocked)** on the dashboard (or **(never runs)** if a parent is permanently dead in
+  `failed`/`removed`/`incomplete` without replacements).
 - The **run** carries a status surfaced by `swarm://run` and the `/run` page:
   `idle` → `running` → `answered` (final report published), or `ended` / `budget_exhausted`.
 - Every proposed task is vetted by the **orchestrator**: it either approves it to `queued` or

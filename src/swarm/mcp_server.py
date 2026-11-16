@@ -99,17 +99,29 @@ class SwarmServer:
             workdir = os.path.join(self.artefacts_path, f"task-{task.id}")
             os.makedirs(workdir, exist_ok=True)
             detail = self.store.task_detail(task.id)
+            parent_results = []
+            for pid in self.store.get_dependencies(task.id):
+                pt = self.store.get_task(pid)
+                if pt and (pt.result or "").strip():
+                    parent_results.append(
+                        {
+                            "id": pt.id,
+                            "title": pt.title,
+                            "result": (pt.result or "")[:RESUME_CONTEXT_CHARS],
+                        }
+                    )
             return json.dumps(
                 {
                     "claimed": True,
                     "recovered": recovered,
                     "workdir": workdir,
                     "lease_ttl": self.lease_ttl_seconds,
-                    "task": _task_dict(task),
+                    "task": _task_dict(task, self.store),
                     "prior_activity": detail["activity"] if detail else [],
                     "prior_transcript": [t["delta"] for t in (detail["transcript"] if detail else [])],
                     "prior_artefacts": [a["name"] for a in (detail["artefacts"] if detail else [])],
                     "resume_context": task.resume_context or "",
+                    "parent_results": parent_results,
                 }
             )
 
