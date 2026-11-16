@@ -93,9 +93,10 @@ DECOMPOSE_SYSTEM = (
     + "\n\nDecompose the research question into up to 15 atomic sub-tasks for a dependency "
     "DAG, one per line.\n\n"
     + _MACHINE_FORMAT.format(types=DIRECTOR_TYPES)
-    + "\n\nParallelize aggressively: add a dependency only where one task genuinely requires "
-    "another's output. Break large/general tasks into smaller portions so a lower-ability "
-    "agent can finish each one."
+    + "\n\nParallelize independent research/code tasks (`depends_on: #0`), but any extraction, "
+    "reviewer, editor, or planner task that summarizes, audits, or tabulates upstream findings "
+    "MUST list those upstream sibling line numbers in `depends_on: #1,#2,...` (never `#0`). "
+    "Break large/general tasks into smaller portions so a lower-ability agent can finish each one."
 ) + "\n"
 
 EXPAND_SYSTEM = (

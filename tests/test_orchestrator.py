@@ -1141,4 +1141,22 @@ def test_parse_decomposition_strips_trailing_pipe_and_create_batch_rewrites_refs
     assert set(store.get_dependencies(33)) == {3, 31, 32}
 
 
+def test_parse_decomposition_infers_upstream_deps_for_extraction_and_ranges():
+    raw = (
+        "research | Task 1 | Gather sources A. | depends_on: #0\n"
+        "research | Task 2 | Gather sources B. | depends_on: #0\n"
+        "planner | Logic map | Combine #1-#2 into a map. | depends_on: #0\n"
+        "extraction | Claim table | From parent outputs, extract a table. | depends_on: #0\n"
+    )
+    parsed = Orchestrator._parse_decomposition(raw)
+    assert len(parsed) == 4
+    assert parsed[0][3] == set()
+    assert parsed[1][3] == set()
+    # Planner task mentioning #1-#2 in description gets {1, 2}
+    assert parsed[2][3] == {1, 2}
+    # Extraction task with depends_on: #0 after upstream tasks auto-wires to {1, 2, 3}
+    assert parsed[3][3] == {1, 2, 3}
+
+
+
 

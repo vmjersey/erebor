@@ -677,6 +677,20 @@ class Orchestrator:
         ]
 
     @staticmethod
+    def _extract_refs(text: str) -> set[int]:
+        """Extract positive 1-based `#k` and `#a-#b` sibling references from `text`."""
+        refs: set[int] = set()
+        for a, b in re.findall(r"#(\d+)\s*[-–—]\s*#?(\d+)", text):
+            lo, hi = int(a), int(b)
+            if 1 <= lo <= hi <= 100:
+                refs.update(range(lo, hi + 1))
+        for x in re.findall(r"#(\d+)\b", text):
+            val = int(x)
+            if val > 0:
+                refs.add(val)
+        return refs
+
+    @staticmethod
     def _parse_decomposition(answer: str) -> list[tuple[str, str, str, set[int]]]:
         out: list[tuple[str, str, str, set[int]]] = []
         for raw in (answer or "").splitlines():
@@ -684,9 +698,9 @@ class Orchestrator:
             if not line:
                 continue
             refs: set[int] = set()
-            m = re.search(r"depends_on\s*:\s*#?[0-9][0-9#,\s]*", line, re.IGNORECASE)
+            m = re.search(r"depends_on\s*:\s*#?[0-9][0-9#,\s\-–—]*", line, re.IGNORECASE)
             if m:
-                refs = {int(x) for x in re.findall(r"#?(\d+)", m.group(0))}
+                refs = Orchestrator._extract_refs(m.group(0))
                 line = line[: m.start()].rstrip().rstrip("|").rstrip()
             parts = [p.strip() for p in line.split("|") if p.strip()]
             if len(parts) < 3:
@@ -694,6 +708,9 @@ class Orchestrator:
             title = parts[1]
             desc = " | ".join(parts[2:]) or title
             atype = Orchestrator._map_agent_type(parts[0])
+            refs |= Orchestrator._extract_refs(desc)
+            if not refs and out and (atype in ("extraction", "reviewer", "editor") or "parent output" in desc.lower()):
+                refs = set(range(1, len(out) + 1))
             out.append((title[:120], desc[:500], atype, refs))
         return out
 
