@@ -6,8 +6,9 @@ read or overwrite the host or other tasks' files.
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
+
+from ._http import MAX_TOOL_OUTPUT_CHARS
 
 
 def _resolve_base(ctx) -> Path:
@@ -37,7 +38,7 @@ def run_read(ctx, args: dict) -> str:
         except OSError as exc:  # noqa: BLE001
             return f"ERROR: cannot list directory: {exc}"
     content = p.read_text(encoding="utf-8", errors="replace")
-    return content[:12000]
+    return content[:MAX_TOOL_OUTPUT_CHARS]
 
 
 def run_write(ctx, args: dict) -> str:

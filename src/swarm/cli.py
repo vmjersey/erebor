@@ -27,12 +27,30 @@ def default_log_file(role: str, name: str = "", uid: str = "") -> str:
     return f"{role}.log"
 
 
-def daemon_main(argv: list[str] | None = None) -> None:
-    """swarm daemon [--config swarm.toml] [--problem problem.toml] [--log-file PATH]"""
-    p = argparse.ArgumentParser(prog="swarm daemon", description="Run the Swarm MCP server, queue, and dashboard.")
+def _add_daemon_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
     p.add_argument("--config", default=os.environ.get("SWARM_CONFIG", "swarm.toml"))
     p.add_argument("--problem", help="problem.toml with the research question to arm the run.")
     p.add_argument("--log-file", default="", help="path to this daemon's log file (default: [logging].file or daemon.log in the working directory)")
+    return p
+
+
+def _add_orchestrator_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    p.add_argument("--config", default=os.environ.get("SWARM_CONFIG", "swarm.toml"))
+    p.add_argument("--log-file", default="", help="path to the orchestrator's log file (default: orchestrator.log in the working directory)")
+    return p
+
+
+def _add_agent_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    p.add_argument("--config", default=os.environ.get("SWARM_AGENT_CONFIG", "agent.toml"))
+    p.add_argument("--name", default="agent")
+    p.add_argument("--workdir", default="", help="run/identity directory (default: config workdir or process cwd)")
+    p.add_argument("--log-file", default="", help="path to this agent's log file (default: agent-<name>-<uid8>.log in the working directory)")
+    return p
+
+
+def daemon_main(argv: list[str] | None = None) -> None:
+    """swarm daemon [--config swarm.toml] [--problem problem.toml] [--log-file PATH]"""
+    p = _add_daemon_args(argparse.ArgumentParser(prog="swarm daemon", description="Run the Swarm MCP server, queue, and dashboard."))
     args = p.parse_args(argv)
     cfg = load_swarm_config(args.config)
     # --log-file overrides the config file path; otherwise fall back to config or a local default.
@@ -44,11 +62,7 @@ def daemon_main(argv: list[str] | None = None) -> None:
 
 
 def agent_main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(prog="swarm agent", description="Launch an agent harness client process.")
-    p.add_argument("--config", default=os.environ.get("SWARM_AGENT_CONFIG", "agent.toml"))
-    p.add_argument("--name", default="agent")
-    p.add_argument("--workdir", default="", help="run/identity directory (default: config workdir or process cwd)")
-    p.add_argument("--log-file", default="", help="path to this agent's log file (default: agent-<name>-<uid8>.log in the working directory)")
+    p = _add_agent_args(argparse.ArgumentParser(prog="swarm agent", description="Launch an agent harness client process."))
     args = p.parse_args(argv)
     cfg = load_agent_config(args.config)
     harness = AgentHarness(cfg, name=args.name, workdir=args.workdir or cfg.workdir or None)
@@ -59,9 +73,7 @@ def agent_main(argv: list[str] | None = None) -> None:
 
 
 def orchestrator_main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(prog="swarm orchestrator", description="Run the orchestrator as a standalone MCP client.")
-    p.add_argument("--config", default=os.environ.get("SWARM_CONFIG", "swarm.toml"))
-    p.add_argument("--log-file", default="", help="path to the orchestrator's log file (default: orchestrator.log in the working directory)")
+    p = _add_orchestrator_args(argparse.ArgumentParser(prog="swarm orchestrator", description="Run the orchestrator as a standalone MCP client."))
     args = p.parse_args(argv)
     cfg = load_swarm_config(args.config)
     from .logging import setup_logging
@@ -76,15 +88,19 @@ def _endpoint(cfg_path: str) -> str:
     return f"http://{cfg.mcp.host}:{cfg.mcp.port}/mcp"
 
 
+def _print_usage(usage: dict, prefix: str = "", indent: str = "  ") -> None:
+    print(f"{prefix}tokens_in={usage.get('tokens_in')} tokens_out={usage.get('tokens_out')} cost={usage.get('cost'):.4f}")
+    for m in usage.get("by_model") or []:
+        print(f"{indent}{m.get('model')}: in={m.get('tokens_in')} out={m.get('tokens_out')} cost={m.get('cost'):.4f}")
+
+
 def ctl_status(args) -> None:
     ep = _endpoint(args.daemon_config)
     tasks = _loads(read_resource_sync(ep, "swarm://tasks")) or []
     run = _loads(read_resource_sync(ep, "swarm://run")) or {}
     usage = _loads(read_resource_sync(ep, "swarm://usage")) or {}
     print(f"Run: status={run.get('status')} question={run.get('question')!r}")
-    print(f"Usage: tokens_in={usage.get('tokens_in')} tokens_out={usage.get('tokens_out')} cost={usage.get('cost'):.4f}")
-    for m in usage.get("by_model") or []:
-        print(f"    {m.get('model')}: in={m.get('tokens_in')} out={m.get('tokens_out')} cost={m.get('cost'):.4f}")
+    _print_usage(usage, prefix="Usage: ", indent="    ")
     print(f"Tasks: {len(tasks)}")
     for t in tasks:
         print(f"  #{t['id']} [{t['state']}] p={t['priority']} {t['title']}")
@@ -93,9 +109,7 @@ def ctl_status(args) -> None:
 def ctl_budget(args) -> None:
     ep = _endpoint(args.daemon_config)
     usage = _loads(read_resource_sync(ep, "swarm://usage")) or {}
-    print(f"tokens_in={usage.get('tokens_in')} tokens_out={usage.get('tokens_out')} cost={usage.get('cost'):.4f}")
-    for m in usage.get("by_model") or []:
-        print(f"  {m.get('model')}: in={m.get('tokens_in')} out={m.get('tokens_out')} cost={m.get('cost'):.4f}")
+    _print_usage(usage, prefix="", indent="  ")
 
 
 def ctl_agents(args) -> None:
@@ -127,20 +141,9 @@ def swarm_main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="swarm", description="Swarm Automated Research Platform.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    _d = sub.add_parser("daemon", help="Run the MCP server, queue, and dashboard.")
-    _d.add_argument("--config", default=os.environ.get("SWARM_CONFIG", "swarm.toml"))
-    _d.add_argument("--problem", help="problem.toml with the research question to arm the run.")
-    _d.add_argument("--log-file", default="", help="path to this daemon's log file (default: [logging].file or daemon.log in the working directory)")
-
-    _o = sub.add_parser("orchestrator", help="Run the orchestrator as a standalone MCP client.")
-    _o.add_argument("--config", default=os.environ.get("SWARM_CONFIG", "swarm.toml"))
-    _o.add_argument("--log-file", default="", help="path to the orchestrator's log file (default: orchestrator.log in the working directory)")
-
-    _a = sub.add_parser("agent", help="Launch an agent harness client process.")
-    _a.add_argument("--config", default=os.environ.get("SWARM_AGENT_CONFIG", "agent.toml"))
-    _a.add_argument("--name", default="agent")
-    _a.add_argument("--workdir", default="", help="run/identity directory (default: config workdir or process cwd)")
-    _a.add_argument("--log-file", default="", help="path to this agent's log file (default: agent-<name>-<uid8>.log in the working directory)")
+    _add_daemon_args(sub.add_parser("daemon", help="Run the MCP server, queue, and dashboard."))
+    _add_orchestrator_args(sub.add_parser("orchestrator", help="Run the orchestrator as a standalone MCP client."))
+    _add_agent_args(sub.add_parser("agent", help="Launch an agent harness client process."))
 
     sub.add_parser("status", help="Show queue, run, and budget.", parents=[_add_daemon_config()]).set_defaults(func=ctl_status)
     sub.add_parser("budget", help="Show token and cost usage.", parents=[_add_daemon_config()]).set_defaults(func=ctl_budget)

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 
+from ._http import MAX_TOOL_OUTPUT_CHARS
+
+
 def run_execute(ctx, args: dict) -> str:
     code = str(args.get("code", ""))
     if not code.strip():
@@ -16,7 +19,7 @@ def run_execute(ctx, args: dict) -> str:
     res = runner.run_script(code, ctx.agent_type)
     parts = [f"exit_code: {res.exit_code}"]
     if res.stdout.strip():
-        parts.append(f"stdout:\n{res.stdout[:12000]}")
+        parts.append(f"stdout:\n{res.stdout[:MAX_TOOL_OUTPUT_CHARS]}")
     if res.stderr.strip():
-        parts.append(f"stderr:\n{res.stderr[:12000]}")
+        parts.append(f"stderr:\n{res.stderr[:MAX_TOOL_OUTPUT_CHARS]}")
     return "\n".join(parts)

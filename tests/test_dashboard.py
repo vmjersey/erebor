@@ -282,3 +282,32 @@ def test_end_task_button_removes_task_without_ending_run(client):
     assert r2.status_code == 303
     assert store.get_run().status == "ended"
 
+
+def test_publish_report_and_artefact_endpoints(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+    vectors = VectorStore(tmp_path / "vs")
+    art_dir = tmp_path / "art"
+    app = build_app(store, vectors, Budget(), artefacts_path=str(art_dir))
+    tc = TestClient(app)
+
+    store.start_run("Does publish work?")
+    t = store.add_task("VerifiedTask", "desc", None, 10, "verified", "o")
+    store.set_result(t.id, "The verified answer.")
+    store.save_artefact(t.id, "notes.md", "# Notes\nHello", "markdown", base_dir=str(art_dir))
+
+    r_view = tc.get(f"/task/{t.id}/artefacts/notes.md")
+    assert r_view.status_code == 200
+    assert "# Notes" in r_view.text
+    assert r_view.text.lower().count("<!doctype html>") == 1
+
+    r_dl = tc.get(f"/task/{t.id}/artefacts/notes.md/download")
+    assert r_dl.status_code == 200
+    assert r_dl.content == b"# Notes\nHello"
+
+    r_pub = tc.post("/publish-report", follow_redirects=False)
+    assert r_pub.status_code == 303
+    rs = store.get_run()
+    assert rs.status == "answered"
+    assert "VerifiedTask" in (rs.final_report or "")
+
+

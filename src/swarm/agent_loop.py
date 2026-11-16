@@ -9,15 +9,23 @@ import asyncio
 import json
 import os
 import queue
+import re
 import signal
 import socket
 import threading
 import time
-import uuid
 
-from .client import SwarmClient, _loads, UsageReporter, call_tool_sync
 from .agents import spec_for
-from .config import AgentConfig, PodmanConfig
+from .client import (
+    SwarmClient,
+    UsageReporter,
+    _loads,
+    call_tool_sync,
+    load_or_create_uid,
+    normalize_workdir,
+    persist_uid,
+)
+from .config import RESUME_CONTEXT_CHARS, AgentConfig, PodmanConfig
 from .llm import Budget, LLMClient, LLMConnectionError
 from .logging import console, get_logger
 from .podman_runner import PodmanRunner
@@ -30,7 +38,7 @@ class AgentHarness:
     def __init__(self, cfg: AgentConfig, name: str = "agent", workdir: str | None = None) -> None:
         self.cfg = cfg
         self.name = name
-        self.workdir = str(workdir or os.getcwd()).rstrip(os.sep) or os.sep
+        self.workdir = normalize_workdir(workdir)
         self.agent_uid = self._load_or_create_identity()
         self.budget = Budget(pricing=self.cfg.pricing)
         self.usage = UsageReporter(cfg.daemon_endpoint)
@@ -51,14 +59,7 @@ class AgentHarness:
 
     def _persist_agent_id(self, agent_id: int | None) -> None:
         """Record the daemon-assigned numeric id alongside the uid in the identity file."""
-        if agent_id is None:
-            return
-        try:
-            path = self._identity_path()
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(f"{self.agent_uid}\nagent_id={int(agent_id)}\n")
-        except Exception:  # noqa: BLE001
-            pass
+        persist_uid(self.workdir, ".swarm_agent_id", self.agent_uid, agent_id)
 
     def _load_or_create_identity(self) -> str:
         """Return the agent's persistent unique id, anchored to its run directory.
@@ -66,21 +67,7 @@ class AgentHarness:
         Read/creates {workdir}/.swarm_agent_id so a restarted agent launched from the
         same directory keeps the same id (and thus the same daemon agent row).
         """
-        path = self._identity_path()
-        try:
-            if os.path.exists(path):
-                with open(path, "r", encoding="utf-8") as fh:
-                    for line in fh:
-                        line = line.strip()
-                        if line and not line.startswith("agent_id="):
-                            return line
-            os.makedirs(os.path.dirname(path), exist_ok=True) if os.path.dirname(path) else None
-            fresh = str(uuid.uuid4())
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(fresh)
-            return fresh
-        except Exception:  # noqa: BLE001 - never block startup on identity persistence
-            return str(uuid.uuid4())
+        return load_or_create_uid(self.workdir, ".swarm_agent_id")
 
     def _ping_llm(self) -> None:
         """Report LLM reachability once at startup (non-fatal)."""
@@ -156,12 +143,12 @@ class AgentHarness:
             prior_text = "".join(claimed.get("prior_transcript") or [])
             prior_arts = ", ".join(claimed.get("prior_artefacts") or [])
             if prior_text:
-                parts.append("Partial prior output:\n" + prior_text[-4000:])
+                parts.append("Partial prior output:\n" + prior_text[-RESUME_CONTEXT_CHARS:])
             if prior_arts:
                 parts.append("Existing artefacts: " + prior_arts)
         resume = claimed.get("resume_context") or ""
         if resume and resume.strip():
-            parts.append("Continue from the previous attempt's work:\n" + resume.strip()[-4000:])
+            parts.append("Continue from the previous attempt's work:\n" + resume.strip()[-RESUME_CONTEXT_CHARS:])
         if claimed.get("followup_of") and claimed.get("followup_depth"):
             parts.append(f"NOTE: this is follow-up #{claimed.get('followup_depth')} of task #{claimed.get('followup_of')}.")
         return "\n\n".join(parts)
@@ -232,6 +219,58 @@ class AgentHarness:
                 console(f"swarm-agent {self.name}: released #{tid} (unfinished work saved, task requeued)")
         return True
 
+    def _build_initial_messages(self, task: dict, context: list, resume: str = "") -> tuple[list[dict], list[dict]]:
+        atype_cfg = self.agent_types_by_id.get(task.get("required_agent_type") or "")
+        system = AGENT_SYSTEM
+        if atype_cfg and atype_cfg.system_prompt.strip():
+            # Compose the universal output rules with the type-specific role/instructions.
+            system = f"{AGENT_SYSTEM}\n\n{atype_cfg.system_prompt.strip()}"
+        messages: list[dict] = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": f"TASK: {task['title']}\n\n{task['description']}\n\nPrior context:\n{json.dumps(context, indent=2)[:RESUME_CONTEXT_CHARS]}\n\n{resume}\n\nWrite the finished result for this task."},
+        ]
+        tools = spec_for(atype_cfg, self.cfg.tools) if atype_cfg else []
+        return messages, tools
+
+    async def _execute_tool_calls(
+        self, c: SwarmClient, tid: int, task: dict, result: str, tool_calls: list, messages: list[dict]
+    ) -> None:
+        messages.append(
+            {
+                "role": "assistant",
+                "content": result,
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
+                    }
+                    for tc in tool_calls
+                ],
+            }
+        )
+        for tc in tool_calls:
+            out = await self._run_llm_tool(c, tid, task, tc.name, tc.arguments)
+            await self._act(c, tid, "tool", f"{tc.name} -> {len(out)} chars")
+            console(f"  -> tool {tc.name}({json.dumps(tc.arguments)[:80]}) -> {len(out)} chars")
+            messages.append({"role": "tool", "tool_call_id": tc.id, "content": out})
+
+    async def _maybe_run_inline_code(
+        self, c: SwarmClient, tid: int, task: dict, result: str, messages: list[dict]
+    ) -> None:
+        code = self._extract_code(result)
+        if not code:
+            return
+        await self._save(c, tid, "main.py", code, "code")
+        run = await asyncio.to_thread(self.podman.run_script, code, task.get("required_agent_type"))
+        await self._save(c, tid, "exec_stdout.txt", run.stdout or "(no stdout)", "log")
+        await self._save(c, tid, "exec_stderr.txt", run.stderr or "(no stderr)", "log")
+        await self._act(c, tid, "exec", f"code exit={run.exit_code}", "")
+        messages.append({"role": "assistant", "content": result})
+        messages.append(
+            {"role": "user", "content": f"Code exit={run.exit_code}\nstdout:\n{run.stdout[:3000]}\nstderr:\n{run.stderr[:2000]}\nIntegrate results and give the final written result."}
+        )
+
     async def _work(self, c: SwarmClient, task: dict, tid: int, context: list, resume: str = "") -> str:
         """Ask the LLM to perform the task. Produced code is executed in a podman container.
         If no LLM api_key is configured, fall back to a deterministic local result so the
@@ -244,17 +283,7 @@ class AgentHarness:
             c, tid, "llm_start",
             f"calling model {self.cfg.llm.model} (base={self.cfg.llm.base_url}, timeout={self.cfg.llm.timeout}s)",
         )
-        atype_cfg = self.agent_types_by_id.get(task.get("required_agent_type") or "")
-        system = AGENT_SYSTEM
-        if atype_cfg and atype_cfg.system_prompt.strip():
-            # Compose the universal output rules with the type-specific role/instructions.
-            system = f"{AGENT_SYSTEM}\n\n{atype_cfg.system_prompt.strip()}"
-        messages: list[dict] = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": f"TASK: {task['title']}\n\n{task['description']}\n\nPrior context:\n{json.dumps(context, indent=2)[:4000]}\n\n{resume}\n\nWrite the finished result for this task."},
-        ]
-        # Tool schemas available to this task's agent type (config + registry).
-        tools = spec_for(atype_cfg, self.cfg.tools) if atype_cfg else []
+        messages, tools = self._build_initial_messages(task, context, resume)
         use_tools = bool(tools)
         if use_tools:
             console(f"  -> tool-capable turn ({len(tools)} schema(s): {[s['function']['name'] for s in tools]})")
@@ -300,40 +329,12 @@ class AgentHarness:
 
             if tool_calls:
                 tool_turns += 1
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": result,
-                        "tool_calls": [
-                            {
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
-                            }
-                            for tc in tool_calls
-                        ],
-                    }
-                )
-                for tc in tool_calls:
-                    out = await self._run_llm_tool(c, tid, task, tc.name, tc.arguments)
-                    await self._act(c, tid, "tool", f"{tc.name} -> {len(out)} chars")
-                    console(f"  -> tool {tc.name}({json.dumps(tc.arguments)[:80]}) -> {len(out)} chars")
-                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": out})
+                await self._execute_tool_calls(c, tid, task, result, tool_calls, messages)
                 continue  # another model turn with tool results folded in
 
             iters += 1
             if not use_tools and "write code" in task.get("description", "").lower():
-                code = self._extract_code(result)
-                if code:
-                    await self._save(c, tid, "main.py", code, "code")
-                    run = await asyncio.to_thread(self.podman.run_script, code, task.get("required_agent_type"))
-                    await self._save(c, tid, "exec_stdout.txt", run.stdout or "(no stdout)", "log")
-                    await self._save(c, tid, "exec_stderr.txt", run.stderr or "(no stderr)", "log")
-                    await self._act(c, tid, "exec", f"code exit={run.exit_code}", "")
-                    messages.append({"role": "assistant", "content": result})
-                    messages.append(
-                        {"role": "user", "content": f"Code exit={run.exit_code}\nstdout:\n{run.stdout[:3000]}\nstderr:\n{run.stderr[:2000]}\nIntegrate results and give the final written result."}
-                    )
+                await self._maybe_run_inline_code(c, tid, task, result, messages)
             await self._act(c, tid, "llm_start", f"checking task completion via {self.cfg.llm.model} (this call can take minutes)")
             t_gate = time.time()
             done_resp = await asyncio.to_thread(
@@ -440,14 +441,10 @@ class AgentHarness:
 
     @staticmethod
     def _extract_code(text: str) -> str | None:
-        import re
-
         m = re.search(r"```(?:python)?\s*\n(.*?)\n```", text, re.DOTALL)
         return m.group(1) if m else None
 
     def _install_signal_handlers(self) -> None:
-        import signal
-
         def _handler(signum, _frame):  # noqa: ANN001
             if self._stop:
                 # Second signal while already stopping: abort the current task now.

@@ -1,15 +1,16 @@
 """SQLite-backed store: tasks, agents, run/counter state, and the task state machine."""
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
-from ..config import SWARM_STATES
+from ..config import RESUME_CONTEXT_CHARS, SWARM_STATES
 from ..logging import AuditLog
 
 VALID_TRANSITIONS = {
@@ -50,25 +51,8 @@ def _guess_mime(name: str, kind: str) -> str:
     return "text/plain"
 
 
-def _task_as_dict(t: Task) -> dict:
-    return {
-        "id": t.id,
-        "title": t.title,
-        "description": t.description,
-        "result": t.result,
-        "required_agent_type": t.required_agent_type,
-        "priority": t.priority,
-        "state": t.state,
-        "created_by": t.created_by,
-        "created_at": t.created_at,
-        "updated_at": t.updated_at,
-        "followup_of": t.followup_of,
-        "followup_depth": t.followup_depth,
-        "final_retry": t.final_retry,
-        "requeue_count": t.requeue_count,
-        "resume_context": t.resume_context,
-        "children_generated": t.children_generated,
-    }
+def _task_as_dict(t: Task) -> dict[str, Any]:
+    return t.to_dict()
 
 
 @dataclass
@@ -91,6 +75,26 @@ class Task:
     requeue_count: int = 0
     resume_context: str = ""
     children_generated: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "description": self.description,
+            "result": self.result,
+            "required_agent_type": self.required_agent_type,
+            "priority": self.priority,
+            "state": self.state,
+            "created_by": self.created_by,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "followup_of": self.followup_of,
+            "followup_depth": self.followup_depth,
+            "final_retry": self.final_retry,
+            "requeue_count": self.requeue_count,
+            "resume_context": self.resume_context,
+            "children_generated": self.children_generated,
+        }
 
 
 @dataclass
@@ -293,8 +297,6 @@ class TaskStore:
     def get_completed_unverified(self, older_than_seconds: float = 60.0) -> list[Task]:
         """Tasks still in `completed` that were last updated more than `older_than_seconds` ago
         (i.e. likely awaiting/blocked on the orchestrator's verification)."""
-        from datetime import datetime, timezone
-
         now = datetime.now(timezone.utc)
         out: list[Task] = []
         for r in self._conn.execute("SELECT * FROM tasks WHERE state='completed'"):
@@ -333,6 +335,49 @@ class TaskStore:
             started_at=rows.get("started_at") or None,
         )
 
+    def start_run(self, question: str, if_not_running: bool = False) -> tuple[bool, RunState]:
+        """Arm or start a run with `question`. Returns (started, run_state)."""
+        with self._lock:
+            rs = self.get_run()
+            if if_not_running and rs.status == "running":
+                return False, rs
+            rs.question = question
+            rs.status = "running"
+            rs.started_at = rs.started_at or _now()
+            self.set_run(rs)
+            return True, rs
+
+    @staticmethod
+    def format_report(tasks: Iterable[Task | dict[str, Any]], intro: str | None = None, question: str = "") -> str:
+        """Format a markdown research report from verified tasks."""
+        lines = ["# Research Report", ""]
+        if intro is not None:
+            lines.append(intro)
+        elif question:
+            lines.append(f"Question: {question}")
+
+        def _prio(item: Task | dict[str, Any]) -> int:
+            return int(item["priority"] if isinstance(item, dict) else item.priority)
+
+        def _field(item: Task | dict[str, Any], name: str) -> str:
+            val = item.get(name) if isinstance(item, dict) else getattr(item, name, None)
+            return val or ""
+
+        for t in sorted(tasks, key=_prio, reverse=True):
+            lines.append(f"\n## {_field(t, 'title')}\n\n{_field(t, 'description')}\n\n{_field(t, 'result')}")
+        return "\n".join(lines)
+
+    def finalize_report(self, intro: str | None = None) -> tuple[RunState, int]:
+        """Build the final report from all verified tasks and mark the run answered."""
+        with self._lock:
+            rs = self.get_run()
+            tasks = self.get_tasks(["verified"])
+            report = self.format_report(tasks, intro=intro, question=rs.question)
+            rs.final_report = report.strip() or None
+            rs.status = "answered"
+            self.set_run(rs)
+            return rs, len(tasks)
+
     def bump_counter(self, key: str, delta: float) -> None:
         with self._lock, self._conn:
             self._conn.execute(
@@ -349,6 +394,28 @@ class TaskStore:
     def get_counters(self) -> dict[str, float]:
         with self._lock:
             return {r["key"]: float(r["value"]) for r in self._conn.execute("SELECT key,value FROM counters")}
+
+    def record_global_usage(self, inp: int, out: int, cost: float, model: str) -> None:
+        """Persist global and per-model token/cost deltas in `counters`."""
+        self.bump_counter("tokens_in", inp)
+        self.bump_counter("tokens_out", out)
+        self.bump_counter("cost", cost)
+        self.bump_counter(f"tokens_in.{model}", inp)
+        self.bump_counter(f"tokens_out.{model}", out)
+        self.bump_counter(f"cost.{model}", cost)
+
+    def get_model_usage(self) -> dict[str, dict[str, Any]]:
+        """Reconstruct per-model usage breakdown from persisted `counters`."""
+        per: dict[str, dict[str, Any]] = {}
+        for key, val in self.get_counters().items():
+            if key.startswith(("tokens_in.", "tokens_out.", "cost.")):
+                prefix, model = key.split(".", 1)
+                entry = per.setdefault(model, {"tokens_in": 0, "tokens_out": 0, "cost": 0.0})
+                if prefix == "cost":
+                    entry["cost"] = float(val) or 0.0
+                else:
+                    entry[prefix] = int(val)
+        return per
 
     def record_task_usage(self, task_id: int, model: str, tokens_in: int, tokens_out: int, cost: float) -> None:
         """Accumulate per-task token/cost usage, keyed by (task, model)."""
@@ -415,7 +482,7 @@ class TaskStore:
             parent = self.get_task(followup_of)
             followup_depth = (parent.followup_depth if parent else 0) + 1
             if resume_context is None and parent:
-                resume_context = (parent.result or "")[-4000:]
+                resume_context = (parent.result or "")[-RESUME_CONTEXT_CHARS:]
         resume_context = resume_context or ""
         with self._lock, self._conn:
             cur = self._conn.execute(
@@ -815,7 +882,7 @@ class TaskStore:
             t = self.get_task(task_id)
             if not t or t.state != "completed":
                 return t
-            resume = (t.result or "")[-4000:]
+            resume = (t.result or "")[-RESUME_CONTEXT_CHARS:]
             with self._conn:
                 if new_description:
                     self._conn.execute(
@@ -918,8 +985,6 @@ class TaskStore:
     # ---- artefacts ----
     def save_artefact(self, task_id: int, name: str, content: str, kind: str, base_dir: str = ".", mime: str = "") -> dict:
         """Write `content` to {base_dir}/task-{task_id}/{name} and register an artefact row."""
-        import os
-
         name = os.path.basename(name) or f"artefact-{name}"
         relpath = os.path.join(f"task-{task_id}", name)
         full = os.path.join(base_dir, relpath)
@@ -1059,29 +1124,26 @@ class TaskStore:
                 live.setdefault(owner, dict(r))
         return live
 
+    @staticmethod
+    def _apply_live_status(a: Agent, live: dict[str, dict]) -> Agent:
+        cur = live.get(a.uid) or live.get(a.name)
+        if cur:
+            a.status = "working"
+            a.current_type = cur.get("required_agent_type") or a.agent_type
+        return a
+
     def get_agents(self) -> list[Agent]:
         live = self._live_work_map()
         with self._lock:
             rows = self._conn.execute("SELECT * FROM agents ORDER BY id").fetchall()
-        agents = [self._agent_from_row(r) for r in rows]
-        for a in agents:
-            cur = live.get(a.uid) or live.get(a.name)
-            if cur:
-                a.status = "working"
-                a.current_type = cur.get("required_agent_type") or a.agent_type
-        return agents
+        return [self._apply_live_status(self._agent_from_row(r), live) for r in rows]
 
     def get_agent(self, agent_id: int) -> Agent | None:
         with self._lock:
             r = self._conn.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
         if not r:
             return None
-        a = self._agent_from_row(r)
-        cur = (self._live_work_map() or {}).get(a.uid) or None
-        if cur:
-            a.status = "working"
-            a.current_type = cur.get("required_agent_type") or a.agent_type
-        return a
+        return self._apply_live_status(self._agent_from_row(r), self._live_work_map())
 
     # ---- orchestrator liveness / activity ----
     def orchestrator_heartbeat(self, uid: str, status: str, message: str, detail: str = "") -> None:
@@ -1122,8 +1184,6 @@ class TaskStore:
         status, seconds = "active", 0.0
         if a.last_seen:
             try:
-                from datetime import datetime, timezone
-
                 age = datetime.now(timezone.utc) - datetime.fromisoformat(a.last_seen)
                 seconds = max(0.0, age.total_seconds())
                 if seconds > stale_seconds:

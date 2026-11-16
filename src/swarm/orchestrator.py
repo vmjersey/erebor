@@ -10,12 +10,12 @@ import asyncio
 import inspect
 import json
 import os
+import re
 import socket
 import time
-import uuid
 from typing import Any, Callable
 
-from .client import SwarmClient, _loads, UsageReporter
+from .client import SwarmClient, UsageReporter, _loads, load_or_create_uid, normalize_workdir
 from .config import AgentType, SwarmConfig
 from .llm import Budget, LLMClient
 from .logging import console, get_logger
@@ -28,6 +28,7 @@ from .prompts import (
     REWRITE_SYSTEM,
     VERIFY_SYSTEM,
 )
+from .store.db import TaskStore
 
 log = get_logger()
 
@@ -63,7 +64,7 @@ class Orchestrator:
         self._last_tick_ts = 0.0
         self._announced_question = ""
         self._warned_skip = False
-        self.workdir = str(os.getcwd()).rstrip(os.sep) or os.sep
+        self.workdir = normalize_workdir()
         self.agent_uid = self._load_or_create_identity()
 
     def _identity_path(self) -> str:
@@ -72,18 +73,7 @@ class Orchestrator:
     def _load_or_create_identity(self) -> str:
         """Persist a UUID in the run directory so the orchestrator keeps the same agent id
         (and daemon row) across restarts."""
-        path = self._identity_path()
-        try:
-            if os.path.exists(path):
-                existing = open(path, encoding="utf-8").read().strip()
-                if existing:
-                    return existing
-            fresh = str(uuid.uuid4())
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(fresh)
-            return fresh
-        except Exception:  # noqa: BLE001
-            return str(uuid.uuid4())
+        return load_or_create_uid(self.workdir, ".swarm_orchestrator_id")
 
     def stop(self) -> None:
         self._stop = True
@@ -211,17 +201,8 @@ class Orchestrator:
             return ("requeue", (answer or "unparseable judge output")[:120])
         return (verdict, reason)
 
-    async def _tick(self, c: SwarmClient) -> None:
-        tasks = _loads(await c.resource("swarm://tasks")) or []
-        run = _loads(await c.resource("swarm://run")) or {}
-        self.question = run.get("question", self.question)
-
-        # Keep _seen_proposed / _seen_completed bounded to tasks still in those states,
-        # so an externally requeued task is verified again when it completes.
-        self._seen_proposed &= {t["id"] for t in tasks if t["state"] == "proposed"}
-        self._seen_completed &= {t["id"] for t in tasks if t["state"] == "completed"}
-
-        counts = {}
+    def _log_tick_summary(self, run: dict, tasks: list) -> None:
+        counts: dict[str, int] = {}
         for t in tasks:
             counts[t["state"]] = counts.get(t["state"], 0) + 1
         # Only reprint the tick summary when it changed or ~30s has passed (liveness), so the
@@ -237,12 +218,12 @@ class Orchestrator:
             console(f"research question: {self.question}")
             self._announced_question = self.question
 
-        # End conditions
+    async def _check_stop_or_budget(self, c: SwarmClient, run: dict) -> bool:
         if run.get("status") in ("answered", "ended", "budget_exhausted"):
             console(f"run is {run.get('status')!r}; orchestrator winding down (set api_key in agent.toml for real research)")
             log.info("run is %s; orchestrator winding down", run.get("status"))
             self._stop = True
-            return
+            return True
         exhausted = self.budget.exhausted()
         if not exhausted and (self.cfg.budget.max_tokens or self.cfg.budget.max_money):
             usage = _loads(await c.resource("swarm://usage")) or {}
@@ -254,12 +235,10 @@ class Orchestrator:
                 exhausted = "budget_exhausted"
         if exhausted:
             await c.tool("end_swarm", reason=exhausted)
-            return
+            return True
+        return False
 
-        # 0. Create work: decompose the question into sub-tasks when idle
-        await self._create_work(c, run)
-
-        # 1. Vet proposed
+    async def _vet_proposed_tasks(self, c: SwarmClient, tasks: list) -> None:
         for t in tasks:
             if t["state"] == "proposed" and t["id"] not in self._seen_proposed:
                 try:
@@ -280,7 +259,7 @@ class Orchestrator:
                     console(f"vet: rejected #{t['id']} '{t['title']}'")
                     log.info("rejected task %s", t["id"])
 
-        # 2. Verify completed
+    async def _verify_completed_tasks(self, c: SwarmClient, tasks: list) -> None:
         for t in tasks:
             if t["state"] == "completed" and t["id"] not in self._seen_completed:
                 try:
@@ -317,7 +296,6 @@ class Orchestrator:
                     n = int(t.get("requeue_count", 0) or 0)
                     max_requeues = int(self.cfg.max_requeues or 0)
                     if max_requeues and n >= max_requeues:
-                        # Failed verification too many times: terminal failed, never re-claimed.
                         await c.tool("fail_task", task_id=t["id"])
                         await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"failed verification {n + 1} times (max {max_requeues} requeues); gave up: {note}")
                         await self._act(c, t["id"], "verify", f"gave up after {n} requeues (max {max_requeues}); replacing task", note)
@@ -330,7 +308,7 @@ class Orchestrator:
                         await self._act(c, t["id"], "verify", f"requeued by orchestrator (verification failure {n + 1})", note)
                         log.warning("requeued task %s (%s)", t["id"], note)
 
-        # 3. Failure handling
+    async def _handle_failed_tasks(self, c: SwarmClient, tasks: list) -> None:
         for t in tasks:
             if t["state"] == "failed":
                 n = int(t.get("requeue_count", 0) or 0)
@@ -340,7 +318,6 @@ class Orchestrator:
                     # the replacements carry the work, so never requeue the dead original.
                     continue
                 if max_requeues and n >= max_requeues:
-                    # Already requeued up to the cap: give up (terminal failed), never re-claimed.
                     await self._act(c, t["id"], "verify", f"gave up on failed task #{t['id']} after {n} requeues (max {max_requeues})")
                     await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"task failed after being requeued {n} times (max {max_requeues}); gave up")
                     console(f"failure handled: gave up on #{t['id']} after {n} requeues (max {max_requeues})")
@@ -353,18 +330,16 @@ class Orchestrator:
                     console(f"failure handled: requeued #{t['id']}")
                     log.warning("requeued failed task %s", t["id"])
 
-        # 4. Completion / final report
-        def _effectively_done(t: dict) -> bool:
-            if t["state"] in ("verified", "removed", "failed", "incomplete"):
-                return True
-            # A queued task whose parents can never be verified (e.g. a parent was given up
-            # on as incomplete) will never be claimable; count it as done so the run can
-            # finish instead of hanging on a permanently-blocked task.
-            if t["state"] == "queued" and t.get("unsatisfiable"):
-                return True
-            return False
+    @staticmethod
+    def _effectively_done(t: dict) -> bool:
+        if t["state"] in ("verified", "removed", "failed", "incomplete"):
+            return True
+        if t["state"] == "queued" and t.get("unsatisfiable"):
+            return True
+        return False
 
-        terminal = bool(tasks) and all(_effectively_done(t) for t in tasks)
+    async def _check_completion(self, c: SwarmClient, run: dict, tasks: list) -> None:
+        terminal = bool(tasks) and all(self._effectively_done(t) for t in tasks)
         states = {t["state"] for t in tasks}
         if not terminal:
             self._completion_asked = False  # new active work appeared; a later terminal phase re-consults
@@ -383,13 +358,13 @@ class Orchestrator:
                 report = await self._build_report(c, tasks)
                 await c.tool("publish_report", markdown=report)
                 for t in tasks:
-                    if t["state"].endswith("verified") or t["state"] == "verified":
+                    if t["state"] == "verified":
                         await self._act(c, t["id"], "report", "contributed to final report (orchestrator)")
                 await self._hb(c, "publishing", "final report published")
                 console("final report published")
                 log.info("published final report")
 
-        # 5. Show agents that can work the queue (agents launch independently via `swarm agent`)
+    async def _check_agent_availability(self, c: SwarmClient, tasks: list) -> None:
         agents = _loads(await c.resource("swarm://agents")) or []
         runnable = [t["id"] for t in tasks if t["state"] in ("queued", "running")]
         if runnable and not agents:
@@ -401,6 +376,38 @@ class Orchestrator:
                 )
         elif agents:
             self._warned_no_agents = False
+
+    async def _tick(self, c: SwarmClient) -> None:
+        tasks = _loads(await c.resource("swarm://tasks")) or []
+        run = _loads(await c.resource("swarm://run")) or {}
+        self.question = run.get("question", self.question)
+
+        # Keep _seen_proposed / _seen_completed bounded to tasks still in those states,
+        # so an externally requeued task is verified again when it completes.
+        self._seen_proposed &= {t["id"] for t in tasks if t["state"] == "proposed"}
+        self._seen_completed &= {t["id"] for t in tasks if t["state"] == "completed"}
+
+        self._log_tick_summary(run, tasks)
+        if await self._check_stop_or_budget(c, run):
+            return
+
+        # 0. Create work: decompose the question into sub-tasks when idle
+        await self._create_work(c, run)
+
+        # 1. Vet proposed
+        await self._vet_proposed_tasks(c, tasks)
+
+        # 2. Verify completed
+        await self._verify_completed_tasks(c, tasks)
+
+        # 3. Failure handling
+        await self._handle_failed_tasks(c, tasks)
+
+        # 4. Completion / final report
+        await self._check_completion(c, run, tasks)
+
+        # 5. Show agents that can work the queue (agents launch independently via `swarm agent`)
+        await self._check_agent_availability(c, tasks)
 
     # ------------------------------------------------ create work
     _ALLOWED_AGENT_TYPES = {"research", "code", "planner", "reviewer", "synthesis", "extraction", "editor"}
@@ -478,23 +485,34 @@ class Orchestrator:
         )
         return self._parse_decomposition(answer)[:per_call]
 
-    async def _create_batch(self, c: SwarmClient, items: list, parent: int | None) -> None:
-        """Create a batch of tasks (directly queued) and wire depends_on (intra-batch #k refs + parent)."""
-        created: list[int | None] = []
-        for title, desc, agent_type, refs in items:
-            res = await c.tool("create_task", title=title, description=desc, required_agent_type=agent_type, priority=50)
-            info = _loads(res) or {}
-            created.append((info.get("task") or {}).get("id"))
-        for i, (_, __, ___, refs) in enumerate(items):
+    async def _wire_batch_dependencies(
+        self, c: SwarmClient, created: list[int | None], items: list, extra_parent: int | None = None
+    ) -> None:
+        """Wire intra-batch `#k` 1-based references and an optional shared `extra_parent`."""
+        for i, (_t, _d, _a, refs) in enumerate(items):
             tid = created[i]
             if tid is None:
                 continue
-            parents = {created[k - 1] for k in refs if 1 <= k <= len(created) and k - 1 != i}
-            parents.discard(None)
-            if parent is not None:
-                parents.add(parent)
+            parents = {
+                p
+                for k in refs
+                if 1 <= k <= len(created) and k - 1 != i
+                for p in [created[k - 1]]
+                if p is not None
+            }
+            if extra_parent is not None:
+                parents.add(extra_parent)
             if parents:
                 await c.tool("add_dependencies", task_id=tid, parent_ids=sorted(parents))
+
+    async def _create_batch(self, c: SwarmClient, items: list, parent: int | None) -> None:
+        """Create a batch of tasks (directly queued) and wire depends_on (intra-batch #k refs + parent)."""
+        created: list[int | None] = []
+        for title, desc, agent_type, _refs in items:
+            res = await c.tool("create_task", title=title, description=desc, required_agent_type=agent_type, priority=50)
+            info = _loads(res) or {}
+            created.append((info.get("task") or {}).get("id"))
+        await self._wire_batch_dependencies(c, created, items, extra_parent=parent)
 
     async def _decompose_question(self, question: str) -> list[tuple[str, str, str, set[int]]]:
         """Return a list of (title, description, agent_type, depends_on_refs) sub-tasks."""
@@ -521,8 +539,6 @@ class Orchestrator:
 
     @staticmethod
     def _parse_decomposition(answer: str) -> list[tuple[str, str, str, set[int]]]:
-        import re
-
         out: list[tuple[str, str, str, set[int]]] = []
         for raw in (answer or "").splitlines():
             line = raw.strip().lstrip("-•*0123456789.)")
@@ -636,20 +652,7 @@ class Orchestrator:
         new_ids = [tid for tid in created if tid is not None]
         if not new_ids:
             return
-        # intra-batch depends_on (#k line refs within this rewrite)
-        for i, (_t, _d, _a, refs) in enumerate(items):
-            tid = created[i]
-            if tid is None:
-                continue
-            parents = {
-                p
-                for k in refs
-                if 1 <= k <= len(created) and k - 1 != i
-                for p in [created[k - 1]]
-                if p is not None
-            }
-            if parents:
-                await c.tool("add_dependencies", task_id=tid, parent_ids=sorted(parents))
+        await self._wire_batch_dependencies(c, created, items)
         # re-wire dependents of the failed task onto the replacements
         await self._rewire_dependents(c, orig["id"], new_ids)
 
@@ -693,11 +696,8 @@ class Orchestrator:
         intro = self._report_intro()
         if inspect.isawaitable(intro):
             intro = await intro
-        lines = ["# Research Report", "", intro]
-        for t in sorted(verified, key=lambda x: x["priority"], reverse=True):
-            tf = await self._full(c, t["id"]) or t  # full description/result for the report body
-            lines.append(f"\n## {tf['title']}\n\n{tf['description']}\n\n{tf.get('result') or ''}")
-        return "\n".join(lines)
+        detailed = [await self._full(c, t["id"]) or t for t in verified]
+        return TaskStore.format_report(detailed, intro=intro)
 
     async def _report_intro(self) -> str:
         if self.llm:

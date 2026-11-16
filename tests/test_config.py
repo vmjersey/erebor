@@ -129,3 +129,14 @@ def test_agent_config_defaults_and_podman(tmp_path):
     assert cfg.llm.max_output_tokens == 8192
     assert cfg.podman.run_flags == ["--network=none"]
     assert cfg.podman.images["code"] == "python:3.12-alpine"
+
+
+def test_task_state_and_run_status_enums():
+    from swarm.config import SWARM_STATES, RunStatus, TaskState, parse_podman, parse_pricing
+
+    assert TaskState.QUEUED == "queued"
+    assert RunStatus.RUNNING == "running"
+    assert SWARM_STATES == {s.value for s in TaskState}
+    assert parse_podman({"run_flags": ["--rm"], "images": {"default": "img"}}).images["default"] == "img"
+    assert parse_pricing({"m": {"input": 0.5, "output": 1.5}}) == {"m": (0.5, 1.5)}
+

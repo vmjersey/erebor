@@ -637,3 +637,39 @@ def test_delete_task_cleans_up_usage_and_dependencies(tmp_path):
     assert store.get_dependencies(c.id) == []
     assert store.get_task_usage(c.id) == []
 
+
+def test_store_reusable_helpers_start_run_report_and_usage(tmp_path):
+    store = TaskStore(tmp_path / "t.db")
+
+    # start_run with if_not_running guard
+    started1, rs1 = store.start_run("Question 1", if_not_running=True)
+    assert started1 is True
+    assert rs1.status == "running"
+    assert rs1.question == "Question 1"
+    started2, rs2 = store.start_run("Question 2", if_not_running=True)
+    assert started2 is False
+    assert rs2.question == "Question 1"
+
+    # record_global_usage and get_model_usage
+    store.record_global_usage(100, 40, 0.05, "m-alpha")
+    store.record_global_usage(50, 10, 0.02, "m-alpha")
+    store.record_global_usage(200, 80, 0.10, "m-beta")
+    model_usage = store.get_model_usage()
+    assert model_usage["m-alpha"]["tokens_in"] == 150
+    assert model_usage["m-alpha"]["tokens_out"] == 50
+    assert abs(model_usage["m-alpha"]["cost"] - 0.07) < 1e-9
+    assert model_usage["m-beta"]["tokens_in"] == 200
+
+    # finalize_report and Task.to_dict
+    t1 = store.add_task("Low", "desc1", None, 10, "verified", "o")
+    store.set_result(t1.id, "res1")
+    t2 = store.add_task("High", "desc2", None, 50, "verified", "o")
+    store.set_result(t2.id, "res2")
+    assert t1.to_dict()["title"] == "Low"
+    rs_final, count = store.finalize_report()
+    assert count == 2
+    assert rs_final.status == "answered"
+    assert rs_final.final_report is not None
+    assert rs_final.final_report.index("## High") < rs_final.final_report.index("## Low")
+
+

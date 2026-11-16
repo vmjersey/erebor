@@ -7,13 +7,51 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import queue
 import threading
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+
+
+def normalize_workdir(workdir: str | None = None) -> str:
+    return str(workdir or os.getcwd()).rstrip(os.sep) or os.sep
+
+
+def load_or_create_uid(workdir: str, filename: str) -> str:
+    """Load or create a persistent process UUID stored in `{workdir}/{filename}`."""
+    path = os.path.join(workdir, filename)
+    try:
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line and not line.startswith("agent_id="):
+                        return line
+        if os.path.dirname(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        fresh = str(uuid.uuid4())
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(fresh)
+        return fresh
+    except Exception:  # noqa: BLE001 - never block startup on identity persistence
+        return str(uuid.uuid4())
+
+
+def persist_uid(workdir: str, filename: str, uid: str, agent_id: int | None = None) -> None:
+    """Record the daemon-assigned numeric id alongside the uid in the identity file."""
+    if agent_id is None:
+        return
+    try:
+        path = os.path.join(workdir, filename)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(f"{uid}\nagent_id={int(agent_id)}\n")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _content_text(result: Any) -> Any:

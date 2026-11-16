@@ -432,16 +432,7 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
 
     @app.post("/publish-report")
     def publish_report() -> RedirectResponse:
-        rs = store.get_run()
-        verified = store.get_tasks(["verified"])
-        lines = ["# Research Report", ""]
-        if rs.question:
-            lines.append(f"Question: {rs.question}")
-        for t in sorted(verified, key=lambda x: -x.priority):
-            lines.append(f"\n## {t.title}\n\n{t.description}\n\n{t.result or ''}")
-        rs.final_report = "\n".join(lines).strip() or None
-        rs.status = "answered"
-        store.set_run(rs)
+        store.finalize_report()
         return RedirectResponse("/run", status_code=303)
 
     @app.get("/usage", response_class=HTMLResponse)
@@ -450,16 +441,7 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
         tin = int(c.get("tokens_in", 0))
         tout = int(c.get("tokens_out", 0))
         cost = float(c.get("cost", 0.0)) or 0.0
-        # Reconstruct the per-model breakdown from the persisted counters
-        # (keys: tokens_in.<model>, tokens_out.<model>, cost.<model>).
-        per = {}
-        for key, val in c.items():
-            if key.startswith("tokens_in."):
-                per.setdefault(key.split(".", 1)[1], {})["tokens_in"] = int(val)
-            elif key.startswith("tokens_out."):
-                per.setdefault(key.split(".", 1)[1], {})["tokens_out"] = int(val)
-            elif key.startswith("cost."):
-                per.setdefault(key.split(".", 1)[1], {})["cost"] = float(val) or 0.0
+        per = store.get_model_usage()
         model_rows = "".join(
             f"<tr><td>{_escape(m)}</td><td>{d.get('tokens_in', 0)}</td><td>{d.get('tokens_out', 0)}</td>"
             f"<td>{d.get('cost', 0):.4f}</td></tr>"
@@ -676,8 +658,7 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
 
         return StreamingResponse(gen(), media_type="text/event-stream")
 
-    @app.get("/task/{task_id}/artefacts/{name}")
-    def artefact_view(task_id: int, name: str) -> Response:
+    def _resolve_artefact(task_id: int, name: str) -> tuple[dict, Path]:
         arts = store.get_artefacts(task_id)
         a = next((x for x in arts if x["name"] == name), None)
         if not a:
@@ -685,11 +666,16 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
         path = _artefact_path(a["relpath"])
         if not path.is_file():
             raise HTTPException(404, "file missing")
-        content = path.read_text(errors="replace")
+        return a, path
+
+    @app.get("/task/{task_id}/artefacts/{name}")
+    def artefact_view(task_id: int, name: str) -> Response:
+        a, path = _resolve_artefact(task_id, name)
         if a.get("kind") == "image":
             return Response(content=path.read_bytes(), media_type=a.get("mime") or "image/png")
+        content = path.read_text(errors="replace")
         return Response(
-            content=f"<!doctype html>" + _base_html() +
+            content=_base_html() +
             f"<h2>Artefact: {_escape(a['name'])} <small>({a['size']} B, {_escape(a['kind'] or 'text')})</small></h2>"
             f"<pre class='result'>{_escape(content)}</pre>"
             f"<p><a href='/task/{task_id}/artefacts/{_escape(a['name'])}/download'>download</a> &middot; "
@@ -699,13 +685,7 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
 
     @app.get("/task/{task_id}/artefacts/{name}/download")
     def artefact_download(task_id: int, name: str) -> Response:
-        arts = store.get_artefacts(task_id)
-        a = next((x for x in arts if x["name"] == name), None)
-        if not a:
-            raise HTTPException(404, "artefact not found")
-        path = _artefact_path(a["relpath"])
-        if not path.is_file():
-            raise HTTPException(404, "file missing")
+        a, path = _resolve_artefact(task_id, name)
         return Response(
             content=path.read_bytes(),
             media_type="application/octet-stream",

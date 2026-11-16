@@ -4,7 +4,7 @@ from __future__ import annotations
 import urllib.parse
 import xml.etree.ElementTree as ET
 
-from ._http import http_get
+from ._http import clamp_int, http_get
 
 ARXIV_API = "https://export.arxiv.org/api/query"
 
@@ -13,11 +13,7 @@ def run_arxiv_search(ctx, args: dict) -> str:
     query = str(args.get("query", "")).strip()
     if not query:
         return "ERROR: arxiv_search requires a 'query' argument."
-    try:
-        max_results = int(args.get("max_results") or 5)
-    except (TypeError, ValueError):
-        max_results = 5
-    max_results = max(1, min(max_results, 25))
+    max_results = clamp_int(args.get("max_results"), default=5, lo=1, hi=25)
 
     url = f"{ARXIV_API}?search_query=all:{urllib.parse.quote(query)}&start=0&max_results={max_results}&sortBy=relevance"
     status, body, _ctype = http_get(url)

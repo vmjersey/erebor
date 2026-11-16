@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..config import PodmanConfig, ToolConfig
+from ._http import MAX_TOOL_OUTPUT_CHARS
 from .arxiv import run_arxiv_search
 from .execute import run_execute
 from .http import run_http
@@ -173,9 +174,9 @@ def _fmt(out: Any) -> str:
     if out is None:
         return "(no output)"
     if isinstance(out, str):
-        return out[:12000]
+        return out[:MAX_TOOL_OUTPUT_CHARS]
     try:
-        text = json.dumps(out, default=str, indent=2)[:12000]
+        text = json.dumps(out, default=str, indent=2)[:MAX_TOOL_OUTPUT_CHARS]
     except Exception:  # noqa: BLE001
-        text = str(out)[:12000]
+        text = str(out)[:MAX_TOOL_OUTPUT_CHARS]
     return text

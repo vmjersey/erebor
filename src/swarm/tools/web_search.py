@@ -6,7 +6,7 @@ import html
 import re
 import urllib.parse
 
-from ._http import BROWSER_UA, http_get
+from ._http import BROWSER_UA, clamp_int, http_get
 
 DDG_URL = "https://html.duckduckgo.com/html/?q={query}"
 BING_URL = "https://www.bing.com/search?q={query}"
@@ -17,11 +17,7 @@ def run_web_search(ctx, args: dict) -> str:
     query = str(args.get("query", "")).strip()
     if not query:
         return "ERROR: web_search requires a 'query' argument."
-    try:
-        max_results = int(args.get("max_results") or 5)
-    except (TypeError, ValueError):
-        max_results = 5
-    max_results = max(1, min(max_results, 10))
+    max_results = clamp_int(args.get("max_results"), default=5, lo=1, hi=10)
 
     # Try DuckDuckGo first; it challenges datacenter IPs with HTTP 202, so fall back
     # to Bing when that happens.

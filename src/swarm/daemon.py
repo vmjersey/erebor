@@ -4,8 +4,9 @@ in one process. The orchestrator runs as a separate process (swarm-orchestrator)
 from __future__ import annotations
 
 import threading
+import time
 
-from .config import SwarmConfig
+from .config import SwarmConfig, load_problem
 from .dashboard.app import build_app
 from .llm import Budget, ModelUsage
 from .logging import AuditLog, console, get_logger, setup_logging
@@ -29,27 +30,14 @@ class Daemon:
         self.budget.tokens_in = int(saved.get("tokens_in", 0))
         self.budget.tokens_out = int(saved.get("tokens_out", 0))
         self.budget.cost = float(saved.get("cost", 0.0)) or 0.0
-        # Restore the persisted per-model breakdown (keys: tokens_in.<model> etc.)
-        for key, val in saved.items():
-            if key.startswith(("tokens_in.", "tokens_out.", "cost.")):
-                model = key.split(".", 1)[1]
-                mu = self.budget.by_model.setdefault(model, ModelUsage())
-                if key.startswith("tokens_in."):
-                    mu.tokens_in = int(val)
-                elif key.startswith("tokens_out."):
-                    mu.tokens_out = int(val)
-                else:
-                    mu.cost = float(val) or 0.0
+        for model, mu_dict in self.store.get_model_usage().items():
+            self.budget.by_model[model] = ModelUsage(
+                tokens_in=int(mu_dict.get("tokens_in", 0)),
+                tokens_out=int(mu_dict.get("tokens_out", 0)),
+                cost=float(mu_dict.get("cost", 0.0)) or 0.0,
+            )
 
-        def _persist(inp: int, out: int, cost: float, model: str) -> None:
-            self.store.bump_counter("tokens_in", inp)
-            self.store.bump_counter("tokens_out", out)
-            self.store.bump_counter("cost", cost)
-            self.store.bump_counter(f"tokens_in.{model}", inp)
-            self.store.bump_counter(f"tokens_out.{model}", out)
-            self.store.bump_counter(f"cost.{model}", cost)
-
-        self.budget.on_record = _persist
+        self.budget.on_record = lambda inp, out, cost, model: self.store.record_global_usage(inp, out, cost, model)
         self.server = SwarmServer(
             self.store, self.vectors, self.budget,
             artefacts_path=cfg.artefacts_path,
@@ -58,24 +46,16 @@ class Daemon:
 
     def load_problem(self, problem_path: str) -> bool:
         """Arm the run from a problem.toml (the folded 'submit'). Server stays server-only."""
-        from .config import load_problem
-
         problem = load_problem(problem_path)
         if not problem.question.strip():
             log.warning("problem.toml has an empty question; ignoring")
             return False
 
-        rs = self.store.get_run()
-        if rs.status == "running":
+        started, _rs = self.store.start_run(problem.question, if_not_running=True)
+        if not started:
             log.warning("a run is already running; not re-arming from %s", problem_path)
             return False
 
-        from datetime import datetime, timezone
-
-        rs.question = problem.question
-        rs.status = "running"
-        rs.started_at = rs.started_at or datetime.now(timezone.utc).isoformat()
-        self.store.set_run(rs)
         # No task is created here: the orchestrator decomposes the question into sub-tasks.
         console(f"run armed from {problem_path}: {problem.question!r} (orchestrator will decompose it)")
         log.info("run started from %s: %s", problem_path, problem.question)
@@ -152,7 +132,4 @@ class Daemon:
 
 
 def _sleep(delay: float) -> None:
-    # noinspection PyUnresolvedReferences
-    import time
-
     time.sleep(delay)

@@ -84,13 +84,16 @@ class Budget:
     def total_tokens(self) -> int:
         return self.tokens_in + self.tokens_out
 
-    def record(self, input_tokens: int, output_tokens: int, cost: float | None, model: str) -> None:
+    def estimate_cost(self, input_tokens: int, output_tokens: int, model: str) -> float:
+        ip, op = self.pricing.get(model) or DEFAULT_PRICING.get(model) or DEFAULT_PRICING.get("*", (0.0, 0.0))
+        return (int(input_tokens) * ip + int(output_tokens) * op) / 1_000_000.0
+
+    def record(self, input_tokens: int, output_tokens: int, cost: float | None, model: str) -> float:
         with self._lock:
             self.tokens_in += input_tokens
             self.tokens_out += output_tokens
             if cost is None:
-                ip, op = self.pricing.get(model) or DEFAULT_PRICING.get(model) or DEFAULT_PRICING.get("*", (0.0, 0.0))
-                cost = (input_tokens * ip + output_tokens * op) / 1_000_000.0
+                cost = self.estimate_cost(input_tokens, output_tokens, model)
             self.cost += cost
             mu = self.by_model.setdefault(model, ModelUsage())
             mu.tokens_in += input_tokens
@@ -102,6 +105,7 @@ class Budget:
                 self.on_update("cost", cost)
         if self.on_record:
             self.on_record(input_tokens, output_tokens, cost, model)
+        return cost
 
     def exhausted(self) -> str | None:
         if self.caps.max_tokens and self.total_tokens >= self.caps.max_tokens:
@@ -146,11 +150,6 @@ def _extract_usage(resp: Any, model: str) -> tuple[int, int, float | None]:
     except Exception:
         return 0, 0, None
     cost = None
-    try:
-        if u.prompt_tokens_details and getattr(u.prompt_tokens_details, "cached_tokens", 0):
-            pass
-    except Exception:
-        pass
     try:
         cost = float(resp.usage.total_cost)
     except Exception:
@@ -204,12 +203,12 @@ class LLMClient:
             _raise_transport_error(exc, self.config.base_url)
             raise
 
-    def chat(
+    def _complete(
         self,
         messages: list[dict[str, Any]],
         tools: Iterable[dict[str, Any]] | None = None,
         temperature: float = 0.2,
-    ) -> str:
+    ) -> Any:
         if not self._client:
             raise RuntimeError("LLMClient has no api_key configured; cannot call LLM")
         kwargs = self._request_kwargs(messages, tools)
@@ -223,6 +222,15 @@ class LLMClient:
         self.budget.record(inp, out, cost, self.config.model)
         choice = resp.choices[0]
         self.last_finish_reason = str(choice.finish_reason or "")
+        return choice
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: Iterable[dict[str, Any]] | None = None,
+        temperature: float = 0.2,
+    ) -> str:
+        choice = self._complete(messages, tools, temperature)
         return choice.message.content or ""
 
     def chat_tools(
@@ -236,19 +244,7 @@ class LLMClient:
         Returns both the assistant's text content and any tool_calls it made
         (already JSON-parsed), so the harness can execute them and continue.
         """
-        if not self._client:
-            raise RuntimeError("LLMClient has no api_key configured; cannot call LLM")
-        kwargs = self._request_kwargs(messages, tools)
-        kwargs["temperature"] = temperature
-        try:
-            resp = self._client.chat.completions.create(**kwargs)
-        except Exception as exc:  # noqa: BLE001
-            _raise_transport_error(exc, self.config.base_url)
-            raise
-        inp, out, cost = _extract_usage(resp, self.config.model)
-        self.budget.record(inp, out, cost, self.config.model)
-        choice = resp.choices[0]
-        self.last_finish_reason = str(choice.finish_reason or "")
+        choice = self._complete(messages, tools, temperature)
         return ChatResult.from_choice(choice)
 
     def chat_stream(

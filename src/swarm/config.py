@@ -3,19 +3,32 @@ from __future__ import annotations
 
 import tomllib
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-SWARM_STATES = {
-    "proposed",
-    "queued",
-    "running",
-    "completed",
-    "verified",
-    "incomplete",
-    "failed",
-    "removed",
-}
+
+class TaskState(StrEnum):
+    PROPOSED = "proposed"
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    VERIFIED = "verified"
+    INCOMPLETE = "incomplete"
+    FAILED = "failed"
+    REMOVED = "removed"
+
+
+class RunStatus(StrEnum):
+    IDLE = "idle"
+    RUNNING = "running"
+    ANSWERED = "answered"
+    ENDED = "ended"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+
+
+SWARM_STATES = {s.value for s in TaskState}
+RESUME_CONTEXT_CHARS = 4_000
 
 
 @dataclass
@@ -173,17 +186,14 @@ def load_swarm_config(path: str | Path) -> SwarmConfig:
         )
 
     if "podman" in data:
-        p = data["podman"]
-        cfg.podman = PodmanConfig(images=p.get("images", {}), run_flags=list(p.get("run_flags", [])))
+        cfg.podman = parse_podman(data["podman"])
 
     if "budget" in data:
         b = data["budget"]
         cfg.budget = BudgetConfig(max_tokens=int(b.get("max_tokens", 0)), max_money=float(b.get("max_money", 0.0)))
 
     if "pricing" in data:
-        for model, costs in data["pricing"].items():
-            if isinstance(costs, dict):
-                cfg.pricing[model] = (float(costs.get("input", 0.0)), float(costs.get("output", 0.0)))
+        cfg.pricing = parse_pricing(data["pricing"])
 
     cfg.orchestrator_agent_max = int(data.get("orchestrator_agent_max", cfg.orchestrator_agent_max))
     cfg.lease_ttl_seconds = float(data.get("lease_ttl_seconds", cfg.lease_ttl_seconds))
@@ -222,6 +232,22 @@ def parse_llm(raw: dict[str, Any]) -> LLMConfig:
     )
 
 
+def parse_podman(raw: dict[str, Any]) -> PodmanConfig:
+    if not isinstance(raw, dict):
+        return PodmanConfig()
+    return PodmanConfig(images=dict(raw.get("images", {})), run_flags=list(raw.get("run_flags", [])))
+
+
+def parse_pricing(raw: dict[str, Any]) -> dict[str, tuple[float, float]]:
+    out: dict[str, tuple[float, float]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for model, costs in raw.items():
+        if isinstance(costs, dict):
+            out[str(model)] = (float(costs.get("input", 0.0)), float(costs.get("output", 0.0)))
+    return out
+
+
 def load_problem(path: str | Path) -> Problem:
     data = tomllib.loads(Path(path).read_text())
     return Problem(question=data.get("question", ""))
@@ -235,8 +261,7 @@ def load_agent_config(path: str | Path) -> AgentConfig:
         cfg.llm = parse_llm(data["llm"])
 
     if "podman" in data:
-        p = data["podman"]
-        cfg.podman = PodmanConfig(images=p.get("images", {}), run_flags=list(p.get("run_flags", [])))
+        cfg.podman = parse_podman(data["podman"])
 
     for raw in data.get("agent_types", []):
         cfg.agent_types.append(
@@ -256,9 +281,7 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     cfg.workdir = data.get("workdir", cfg.workdir)
 
     if "pricing" in data:
-        for model, costs in data["pricing"].items():
-            if isinstance(costs, dict):
-                cfg.pricing[model] = (float(costs.get("input", 0.0)), float(costs.get("output", 0.0)))
+        cfg.pricing = parse_pricing(data["pricing"])
 
     return cfg
 

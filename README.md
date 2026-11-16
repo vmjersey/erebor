@@ -102,12 +102,12 @@ question = "Is GNN the right tool for tabular data?"
 Served by the daemon on `[dashboard] host:port` (`http://127.0.0.1:8080`).
 - `/` — Queue: filter by state, sort by state/agent type/priority/ID (asc/desc), inspect blocking parent tasks (`Blocked by` column) and retry counts (`Requeues` column), change priority, add tasks (→ `proposed`), and end individual tasks. The sidebar **Queue summary** cells are clickable links that filter the queue (e.g. click **Verified** to show only verified tasks; **Ready**/**Blocked** split `queued` by whether dependencies are satisfied; **All** clears the filter). A `queued` task whose dependencies aren't satisfied yet shows as **(blocked)** (or **(never runs)** if a dependency is permanently dead).
 - `/task/{id}` — drill-down page (see *Drilling into a task* below).
-- `/agents` — registered agent harnesses, their status (`running` / `idle`), current task, PID, host, working directory, and last heartbeat age.
+- `/agents` — registered agent harnesses, their status (`working` / `idle`), current task type, PID, host, working directory, UID, and creation timestamp.
 - `/orchestrator` — orchestrator liveness (`active` vs `stuck` based on `orchestrator_stale_seconds`), current action, last heartbeat age, PID/host/UID/workdir, and a live-updating activity log (`/orchestrator/api`).
-- `/run` — current question, run status, final report preview, and controls to start a new run, force **Publish report**, or **End run**.
-- `/usage` — global token/cost totals vs budget caps, **By model** token/cost breakdown, and **By task** token/cost breakdown.
-- `/report` — full rendered final report (`swarm_report.md` download at `/report.md`).
-- `/health` — JSON health check (`{"status": "ok"}`).
+- `/run` — current question, run status, start timestamp, link to view the final report, and controls to force **Publish report** or **End run**.
+- `/usage` — global token/cost totals, **By model** token/cost breakdown, and **By task** token/cost breakdown.
+- `/report` — full rendered final report.
+- `/health` — JSON health check (`{"ok": true}`).
 - When every active task is verified/terminal the orchestrator asks the completion judge once, then auto-publishes the final report (so it can't spin in "more work needed"). A human can force it via **`swarm publish`** or the **Publish report** button on `/run`.
 - **End** buttons let you remove individual tasks (on `/`) or end the whole swarm (via **End run** on `/run`).
 
@@ -133,8 +133,8 @@ Resources: `swarm://tasks`, `swarm://agents`, `swarm://orchestrator`, `swarm://r
 
 Open the queue page and click any task title to open **`/task/{id}`**:
 
-- **Activity** — a live timeline (via Server-Sent Events at `/task/{id}/events`) of what the agent and orchestrator are doing right now: `claim` → `search` → `llm_start`/`llm_done` → `tool` → `exec` → `result`, plus orchestrator verification stages (`verify_start`, `verify_done`, `verify`, `report`).
-- **Raw transcript** — the LLM's actual streamed token output for that task (via `/task/{id}/transcript`), updated live.
+- **Activity** — a live timeline (via Server-Sent Events at `/task/{id}/stream?kind=activity`) of what the agent and orchestrator are doing right now: `claim` → `search` → `llm_start`/`llm_done` → `tool` → `exec` → `result`, plus orchestrator verification stages (`verify_start`, `verify_done`, `verify`, `report`).
+- **Raw transcript** — the LLM's actual streamed token output for that task (via `/task/{id}/stream?kind=transcript`), updated live.
 - **Usage** — per-task token (`in`/`out`) and USD cost breakdown by model.
 - **Artefacts** — files the agent produced (after completion or partial release) under `artefacts/task-<id>/`:
   `result.md`, `partial_result.md`, any `main.py`, `exec_stdout.txt`, `exec_stderr.txt`. Listed with inline view and download links.

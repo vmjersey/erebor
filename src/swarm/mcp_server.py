@@ -6,12 +6,13 @@ and Budget, then mounts its streamable-http app alongside the dashboard on one p
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
 from .config import AgentType
-from .llm import DEFAULT_PRICING, Budget
+from .llm import Budget
 from .logging import get_logger
 from .store.db import Agent, Task, TaskStore
 from .store.vectors import VectorStore
@@ -20,24 +21,7 @@ log = get_logger()
 
 
 def _task_dict(t: Task, store: TaskStore | None = None, lean: bool = False) -> dict[str, Any]:
-    d: dict[str, Any] = {
-        "id": t.id,
-        "title": t.title,
-        "description": t.description,
-        "result": t.result,
-        "required_agent_type": t.required_agent_type,
-        "priority": t.priority,
-        "state": t.state,
-        "created_by": t.created_by,
-        "created_at": t.created_at,
-        "updated_at": t.updated_at,
-        "followup_of": t.followup_of,
-        "followup_depth": t.followup_depth,
-        "final_retry": t.final_retry,
-        "requeue_count": t.requeue_count,
-        "resume_context": t.resume_context,
-        "children_generated": t.children_generated,
-    }
+    d = t.to_dict()
     if lean:
         # Bulk/list view: keep every lightweight field plus the dependency flags the
         # orchestrator uses to manage the queue, but drop the heavy bodies (result,
@@ -106,8 +90,6 @@ class SwarmServer:
 
         @s.tool(name="claim_task", description="Claim the highest-priority task: a queued task, or a running task whose agent's lease lapsed (crash recovery).")
         def claim_task(agent_id: str | None = None) -> str:
-            import os
-
             agent_id = agent_id or "agent"
             got = self.store.claim_next(agent_id, self.lease_ttl_seconds)
             if not got:
@@ -203,12 +185,9 @@ class SwarmServer:
 
         @s.tool(name="report_usage", description="Report token/cost usage to the global budget from outside the daemon.")
         def report_usage(input_tokens: int, output_tokens: int, cost: float | None = None, model: str = "", task_id: int | None = None) -> str:
-            if cost is None:
-                ip, op = self.budget.pricing.get(model) or DEFAULT_PRICING.get(model) or DEFAULT_PRICING.get("*", (0.0, 0.0))
-                cost = (int(input_tokens) * ip + int(output_tokens) * op) / 1_000_000.0
-            self.budget.record(input_tokens, output_tokens, cost, model)
+            resolved_cost = self.budget.record(input_tokens, output_tokens, cost, model)
             if task_id is not None:
-                self.store.record_task_usage(int(task_id), model, input_tokens, output_tokens, cost)
+                self.store.record_task_usage(int(task_id), model, input_tokens, output_tokens, resolved_cost)
             exhausted = self.budget.exhausted()
             if exhausted:
                 rs = self.store.get_run()
@@ -242,13 +221,7 @@ class SwarmServer:
 
         @s.tool(name="start_run", description="Set the research question and start the run.")
         def start_run(question: str) -> str:
-            from datetime import datetime, timezone
-
-            rs = self.store.get_run()
-            rs.question = question
-            rs.status = "running"
-            rs.started_at = rs.started_at or datetime.now(timezone.utc).isoformat()
-            self.store.set_run(rs)
+            _, rs = self.store.start_run(question)
             return json.dumps({"ok": True, "status": rs.status})
 
         @s.tool(name="end_swarm", description="End the swarm run.")
@@ -353,17 +326,8 @@ class SwarmServer:
 
         @s.tool(name="finalize_report", description="Build the final report from all verified tasks and mark the run answered (no LLM; a manual override).")
         def finalize_report() -> str:
-            rs = self.store.get_run()
-            tasks = self.store.get_tasks(["verified"])
-            lines = ["# Research Report", ""]
-            if rs.question:
-                lines.append(f"Question: {rs.question}")
-            for t in sorted(tasks, key=lambda x: -x.priority):
-                lines.append(f"\n## {t.title}\n\n{t.description}\n\n{t.result or ''}")
-            rs.final_report = "\n".join(lines).strip() or None
-            rs.status = "answered"
-            self.store.set_run(rs)
-            return json.dumps({"ok": True, "status": rs.status, "tasks_verified": len(tasks)})
+            rs, count = self.store.finalize_report()
+            return json.dumps({"ok": True, "status": rs.status, "tasks_verified": count})
 
         @s.tool(name="register_agent", description="Register an agent harness with the daemon. Agent identity is anchored by workdir/agent_uid, so reconnecting from the same run directory reuses the same agent id.")
         def register_agent(name: str, agent_type: str, workdir: str = "", hostname: str = "", agent_uid: str = "", pid: int | None = None) -> str:

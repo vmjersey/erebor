@@ -136,3 +136,14 @@ def test_run_http_supports_path_header_and_query_params(monkeypatch):
     assert '"ok": true' in out
     assert captured["url"] == "https://api.example.com/items/a%2Fb?q=hello%20world"
     assert captured["headers"] == {"Accept": "application/json", "X-Token": "secret"}
+
+
+def test_clamp_int():
+    from swarm.tools._http import clamp_int
+
+    assert clamp_int(None, 5, 1, 10) == 5
+    assert clamp_int("invalid", 5, 1, 10) == 5
+    assert clamp_int(100, 5, 1, 10) == 10
+    assert clamp_int(-3, 5, 1, 10) == 1
+    assert clamp_int("7", 5, 1, 10) == 7
+
