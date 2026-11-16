@@ -27,7 +27,7 @@ max_requeues = 3
 
 # Decomposition: grow the research question into a dependency tree toward this ceiling,
 # adding up to ~per_call sub-tasks each expand step (until the depth cap).
-max_decomposition_tasks = 1000
+max_decomposition_tasks = 60
 max_decomposition_per_call = 15
 max_decomposition_depth = 10
 

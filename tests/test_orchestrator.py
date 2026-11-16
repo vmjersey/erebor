@@ -941,3 +941,126 @@ def test_externally_requeued_task_reverified_when_completed_again(server_env):
     asyncio.run(_driver())
     assert store.get_task(t.id).state == "verified"
 
+
+def test_incomplete_verdict_seeds_resume_context_while_incorrect_clears_it(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t_inc = store.add_task("IncompleteTask", "desc", None, 0, "completed", "agent")
+    store.set_result(t_inc.id, "Good partial work that should be preserved on INCOMPLETE.")
+    t_bad = store.add_task("IncorrectTask", "desc", None, 0, "completed", "agent", resume_context="stale prior")
+    store.set_result(t_bad.id, "Wrong output that should be discarded on INCORRECT.")
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+
+        async def _verify_by_id(task):
+            if task["id"] == t_inc.id:
+                return ("newtask", "add section 2")
+            return ("requeue", "wrong approach")
+
+        orch._verify = _verify_by_id
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+
+    asyncio.run(_driver())
+    inc_after = store.get_task(t_inc.id)
+    bad_after = store.get_task(t_bad.id)
+    assert inc_after.state == "queued" and inc_after.result == ""
+    assert "Good partial work" in inc_after.resume_context
+    assert bad_after.state == "queued" and bad_after.result == ""
+    assert bad_after.resume_context == ""
+
+
+def test_decide_complete_and_report_intro_receive_verified_findings(server_env):
+    from swarm.prompts import DECIDE_COMPLETE_SYSTEM, REPORT_INTRO_SYSTEM
+
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t = store.add_task("Benchmark GNN vs XGBoost", "Compare accuracy.", None, 10, "verified", "agent")
+    store.set_result(t.id, "XGBoost outperformed GNN on 14 of 15 tabular datasets.")
+    _arm_running(store, question="Is GNN better than XGBoost on tabular data?")
+
+    prompts: dict[str, str] = {}
+
+    class _FakeLLM:
+        def chat(self, messages, **_kw):
+            sys_prompt = messages[0]["content"]
+            user_prompt = messages[1]["content"]
+            if sys_prompt == DECIDE_COMPLETE_SYSTEM:
+                prompts["decide"] = user_prompt
+                return "YES"
+            if sys_prompt == REPORT_INTRO_SYSTEM:
+                prompts["intro"] = user_prompt
+                return "Executive synthesis: XGBoost wins on tabular benchmarks."
+            return ""
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        orch.llm = _FakeLLM()  # type: ignore[assignment]
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+
+    asyncio.run(_driver())
+    assert "decide" in prompts and "intro" in prompts
+    assert "XGBoost outperformed GNN" in prompts["decide"]
+    assert "XGBoost outperformed GNN" in prompts["intro"]
+    rs = store.get_run()
+    assert rs.status == "answered"
+    assert "Executive synthesis: XGBoost wins" in (rs.final_report or "")
+
+
+def test_expand_topic_includes_existing_plan_titles_and_prior_findings():
+    orch = Orchestrator(SwarmConfig())
+    orch.question = "How do transformers scale?"
+    captured = {}
+
+    class _FakeLLM:
+        def chat(self, messages, **_kw):
+            captured["user"] = messages[1]["content"]
+            return "research | Sub-topic 1 | Measure scaling laws. | depends_on: #0\n"
+
+    orch.llm = _FakeLLM()  # type: ignore[assignment]
+    topic = {
+        "id": 1,
+        "title": "Compute optimal scaling",
+        "description": "Analyze Chinchilla scaling.",
+        "result": "Found token-to-parameter ratio of 20:1.",
+    }
+    items = asyncio.run(orch._expand_topic(topic, 3, existing_titles=["Root task A", "Root task B"]))
+    assert len(items) == 1
+    assert "Found token-to-parameter ratio of 20:1." in captured["user"]
+    assert "Root task A" in captured["user"] and "Root task B" in captured["user"]
+
+
+def test_approve_rejects_exact_duplicate_and_passes_context():
+    orch = Orchestrator(SwarmConfig())
+    orch.question = "Main question?"
+    captured = {}
+
+    class _FakeLLM:
+        def chat(self, messages, **_kw):
+            captured["user"] = messages[1]["content"]
+            return "APPROVE"
+
+    orch.llm = _FakeLLM()  # type: ignore[assignment]
+    dup = {"title": "Survey GNN methods", "description": "A long enough description for vetting."}
+    assert asyncio.run(orch._approve(dup, existing_titles=["Survey GNN methods"])) is False
+    assert "user" not in captured  # rejected before calling LLM
+
+    novel = {"title": "Novel benchmark", "description": "A long enough description for vetting."}
+    ok = asyncio.run(
+        orch._approve(
+            novel,
+            existing_titles=["Survey GNN methods"],
+            prior_hits=[{"text": "Prior finding about GNNs"}],
+        )
+    )
+    assert ok is True
+    assert "Survey GNN methods" in captured["user"]
+    assert "Prior finding about GNNs" in captured["user"]
+
+

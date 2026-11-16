@@ -88,7 +88,7 @@ class SwarmConfig:
     orchestrator_stale_seconds: float = 60.0  # how old a heartbeat may be before the dashboard flags the orchestrator as stuck
     max_followup_depth: int = 5
     max_requeues: int = 3  # 0 = unlimited: requeues granted per task before it's given up on
-    max_decomposition_tasks: int = 1000  # ceiling for the number of sub-tasks to grow toward; 0 = unlimited
+    max_decomposition_tasks: int = 60  # ceiling for the number of sub-tasks to grow toward; 0 = unlimited
     max_decomposition_per_call: int = 15  # how many sub-tasks a single decompose/expand call returns
     max_decomposition_depth: int = 10  # max depth of the sub-task dependency tree
     logging: LoggingConfig = field(default_factory=LoggingConfig)

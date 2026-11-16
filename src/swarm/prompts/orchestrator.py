@@ -87,6 +87,7 @@ DECIDE_COMPLETE_SYSTEM = (
 )
 
 REPORT_INTRO_SYSTEM = (
-    "Write a 2-3 sentence executive summary of a research report: what the question was, what "
-    "was established, and the overall conclusion. Plain prose, no headings or lists."
+    "Write a concise executive synthesis for a research report: state the research question, "
+    "synthesize the key verified findings and evidence, and give a clear overall conclusion. "
+    "Plain prose (1-3 short paragraphs), no markdown headings."
 )

@@ -866,6 +866,14 @@ class TaskStore:
             self._conn.commit()
         return self.get_task(task_id)
 
+    def set_resume_context(self, task_id: int, resume_context: str) -> Task | None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE tasks SET resume_context=?, updated_at=? WHERE id=?", (resume_context, _now(), task_id)
+            )
+            self._conn.commit()
+        return self.get_task(task_id)
+
     def set_priority(self, task_id: int, priority: int) -> Task | None:
         with self._lock, self._conn:
             self._conn.execute(

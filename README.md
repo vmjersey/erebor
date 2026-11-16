@@ -149,7 +149,9 @@ Task states: `completed` means the **agent** finished the work; `verified` means
 follow-up) to each task's live activity, so the drill-down shows the full lifecycle. Tasks
 sitting too long in `completed` are flagged **"awaiting verification"** on the dashboard.
 When the orchestrator judges a completed task `INCORRECT` or `INCOMPLETE` below `max_requeues`,
-it requeues the same task with a clarified description carrying the judge's reason. Once a task
+it requeues the same task with a clarified description carrying the judge's reason (on `INCOMPLETE`,
+the prior partial output is preserved in `resume_context` so the next agent continues from it; on
+`INCORRECT`, `resume_context` is cleared so the next attempt starts fresh). Once a task
 hits `max_requeues`, the orchestrator marks the original task `failed` (terminal), spawns
 numbered replacement/rewrite sub-task(s) (`<id>.01 <title>`, bounded by `max_followup_depth`),
 and re-wires any dependent tasks onto the replacements. `incomplete` itself is only ever a
@@ -228,8 +230,8 @@ tool turns.
 
 - `swarm.toml` — LLM + embeddings, SQLite path (`sqlite_path`), vector-store path (`vector_db.path`), artefacts path (`artefacts_path`), Podman
   images/flags (`[podman]`), budgets (`[budget]`), pricing table (`[pricing.<model>]`), orchestrator agent max, `lease_ttl_seconds` (task
-  lease timeout, default 240s), decomposition knobs (`max_decomposition_tasks`,
-  `max_decomposition_per_call`, `max_decomposition_depth`), `max_followup_depth` (follow-up
+  lease timeout, default 240s), decomposition knobs (`max_decomposition_tasks` default 60,
+  `max_decomposition_per_call` default 15, `max_decomposition_depth` default 10), `max_followup_depth` (follow-up
   chain cap), `max_requeues` (retry cap per task), `orchestrator_stale_seconds`, logging/audit (`[logging]`),
   dashboard (`[dashboard]`) + MCP (`[mcp]`) endpoints.
 - `agent.toml` — agent LLM settings (`[llm]`), `max_loop_iterations`, `stream_transcript` (default

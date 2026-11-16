@@ -11,7 +11,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from .config import AgentType
+from .config import RESUME_CONTEXT_CHARS, AgentType
 from .llm import Budget
 from .logging import get_logger
 from .store.db import Agent, Task, TaskStore
@@ -266,8 +266,13 @@ class SwarmServer:
                 return json.dumps({"ok": False, "error": str(exc)})
             return json.dumps({"ok": True, "state": t.state if t else None})
 
-        @s.tool(name="requeue_task", description="Orchestrator: requeue a completed/failed task (optionally clearing its result).")
-        def requeue_task(task_id: int, clear_result: bool = True, new_description: str = "") -> str:
+        @s.tool(name="requeue_task", description="Orchestrator: requeue a completed/failed task (optionally clearing its result or seeding resume_context from partial output).")
+        def requeue_task(task_id: int, clear_result: bool = True, new_description: str = "", seed_resume: bool = False) -> str:
+            cur = self.store.get_task(task_id)
+            if seed_resume and cur and cur.result:
+                self.store.set_resume_context(task_id, cur.result[-RESUME_CONTEXT_CHARS:])
+            elif clear_result:
+                self.store.set_resume_context(task_id, "")
             if new_description:
                 self.store.set_description(task_id, new_description)
             if clear_result:

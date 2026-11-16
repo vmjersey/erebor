@@ -44,11 +44,14 @@ class Orchestrator:
         cfg: SwarmConfig,
         agent_types: list[AgentType] | None = None,
         poll_interval: float = 1.0,
+        max_concurrent_judgements: int = 4,
     ) -> None:
         self.cfg = cfg
         self.agent_types = agent_types or []
         self.url = f"http://{cfg.mcp.host}:{cfg.mcp.port}/mcp"
         self.poll = poll_interval
+        self.max_concurrent_judgements = max(1, int(max_concurrent_judgements))
+        self._judge_sem = asyncio.Semaphore(self.max_concurrent_judgements)
         self.budget = Budget(caps=cfg.budget, pricing=cfg.pricing)
         self.usage = UsageReporter(self.url)
         self.budget.on_record = self.usage.push
@@ -116,25 +119,48 @@ class Orchestrator:
         return min(configured, 120.0)
 
     async def _judge(self, fn: Callable[[], Any]) -> Any:
-        """Run a sync LLM judgement `fn` on a worker thread under a hard deadline.
+        """Run a sync LLM judgement `fn` on a worker thread under a hard deadline and concurrency cap.
 
-        The OpenAI client, Budget counters, and UsageReporter are all safe to touch from a
-        single worker thread, so this just adds a time-box without changing the blocking
-        character of the call; a hang raises asyncio.TimeoutError for the caller to handle.
+        The OpenAI client, Budget counters, and UsageReporter are all safe to touch from worker
+        threads, so this bounds both concurrency and wall-clock time; a hang raises
+        asyncio.TimeoutError for the caller to handle.
         """
-        return await asyncio.wait_for(asyncio.to_thread(fn), timeout=self._judge_timeout())
+        async with self._judge_sem:
+            return await asyncio.wait_for(asyncio.to_thread(fn), timeout=self._judge_timeout())
 
-    async def _approve(self, task: dict) -> bool:
+    async def _approve(
+        self,
+        task: dict,
+        existing_titles: list[str] | set[str] | None = None,
+        prior_hits: list[dict] | None = None,
+    ) -> bool:
         """Vet a proposed task; returns True to queue it, False to reject."""
         if not task.get("description") or len(str(task["description"]).strip()) < 10:
             return False
+        norm_title = str(task.get("title") or "").strip().lower()
+        if norm_title and existing_titles:
+            if any(norm_title == str(t).strip().lower() for t in existing_titles):
+                return False
         if self.llm:
             llm = self.llm
+            parts = []
+            if self.question:
+                parts.append(f"Research question: {self.question}")
+            if existing_titles:
+                shown_titles = ", ".join(list(existing_titles)[:30])
+                parts.append(f"Existing plan tasks (reject duplicates): {shown_titles}")
+            if prior_hits:
+                snippets = "; ".join(str(h.get("text") or "")[:150] for h in prior_hits[:3] if h.get("text"))
+                if snippets:
+                    parts.append(f"Prior related findings: {snippets}")
+            parts.append(f"Proposed sub-task title: {task.get('title') or ''}")
+            parts.append(f"Proposed sub-task description:\n{task['description']}")
+            prompt = "Does this sub-task fit a coherent research plan without duplicating existing work?\n\n" + "\n".join(parts)
             answer = await self._judge(
                 lambda: llm.chat(
                     [
                         {"role": "system", "content": APPROVE_SYSTEM},
-                        {"role": "user", "content": f"Does this sub-task fit a coherent research plan?\n{task['description']}"},
+                        {"role": "user", "content": prompt},
                     ]
                 )
             )
@@ -238,75 +264,118 @@ class Orchestrator:
             return True
         return False
 
+    @staticmethod
+    async def _call_compat(fn: Callable[..., Any], *args: Any) -> Any:
+        """Invoke `fn(*args)`, falling back to `fn()` if `fn` is a zero-arg test stub."""
+        try:
+            res = fn(*args)
+        except TypeError:
+            res = fn()
+        if inspect.isawaitable(res):
+            res = await res
+        return res
+
     async def _vet_proposed_tasks(self, c: SwarmClient, tasks: list) -> None:
-        for t in tasks:
-            if t["state"] == "proposed" and t["id"] not in self._seen_proposed:
-                try:
-                    tf = await self._full(c, t["id"]) or t
-                    approve = await self._approve(tf)
-                except Exception as exc:  # noqa: BLE001
-                    console(f"vet #{t['id']}: error {type(exc).__name__}: {exc} (retrying next tick)")
-                    continue
-                self._seen_proposed.add(t["id"])  # only mark handled after success
-                if approve:
-                    await c.tool("approve_task", task_id=t["id"])
-                    await self._act(c, t["id"], "vet", "approved by orchestrator", t["title"])
-                    console(f"vet: approved #{t['id']} '{t['title']}'")
-                    log.info("approved task %s", t["id"])
-                else:
-                    await c.tool("reject_task", task_id=t["id"])
-                    await self._act(c, t["id"], "vet", "rejected by orchestrator", t["title"])
-                    console(f"vet: rejected #{t['id']} '{t['title']}'")
-                    log.info("rejected task %s", t["id"])
+        existing_titles: list[str] = [
+            str(t.get("title") or "")
+            for t in tasks
+            if t.get("state") not in ("proposed", "removed") and t.get("title")
+        ]
+        pending = [t for t in tasks if t["state"] == "proposed" and t["id"] not in self._seen_proposed]
+        for t in pending:
+            try:
+                tf = await self._full(c, t["id"]) or t
+                prior_hits: list[dict] = []
+                if self.llm and tf.get("description"):
+                    try:
+                        prior_hits = _loads(await c.tool("search_context", query=str(tf["description"])[:500], k=3)) or []
+                    except Exception:  # noqa: BLE001
+                        prior_hits = []
+                approve = await self._call_compat(self._approve, tf, list(existing_titles), prior_hits)
+            except Exception as exc:  # noqa: BLE001
+                console(f"vet #{t['id']}: error {type(exc).__name__}: {exc} (retrying next tick)")
+                continue
+            self._seen_proposed.add(t["id"])  # only mark handled after success
+            if approve:
+                existing_titles.append(str(t.get("title") or ""))
+                await c.tool("approve_task", task_id=t["id"])
+                await self._act(c, t["id"], "vet", "approved by orchestrator", t["title"])
+                console(f"vet: approved #{t['id']} '{t['title']}'")
+                log.info("approved task %s", t["id"])
+            else:
+                await c.tool("reject_task", task_id=t["id"])
+                await self._act(c, t["id"], "vet", "rejected by orchestrator", t["title"])
+                console(f"vet: rejected #{t['id']} '{t['title']}'")
+                log.info("rejected task %s", t["id"])
 
     async def _verify_completed_tasks(self, c: SwarmClient, tasks: list) -> None:
-        for t in tasks:
-            if t["state"] == "completed" and t["id"] not in self._seen_completed:
-                try:
-                    t = await self._full(c, t["id"]) or t  # lean list -> full result/description for judging
-                    await self._hb(c, "verifying", f"verifying task #{t['id']}", t["title"])
-                    t0 = time.time()
-                    await self._act(
-                        c, t["id"], "verify_start",
-                        f"verifying via {self.cfg.llm.model} (timeout {self._judge_timeout():.0f}s; can take minutes)",
-                    )
-                    verdict, note = await self._verify(t)
-                    await self._act(
-                        c, t["id"], "verify_done",
-                        f"judged {verdict} in {time.time()-t0:.1f}s: {note[:180]}",
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    console(f"verify #{t['id']}: error {type(exc).__name__}: {exc} (retrying next tick)")
-                    await self._hb(c, "error", f"verify error on task #{t['id']}: {type(exc).__name__}", str(exc)[:200])
-                    log.warning("verify error on task %s: %s (will retry)", t["id"], exc)
-                    continue
-                console(f"verify #{t['id']}: {verdict} ({note})")
-                self._seen_completed.add(t["id"])  # only mark handled after a successful judgement
-                if verdict == "verified":
-                    await c.tool("verify_task", task_id=t["id"])
-                    await c.tool("add_verdict", task_id=t["id"], decision="verified", note=note)
-                    await self._act(c, t["id"], "verify", "verified by orchestrator", note)
-                    log.info("verified task %s (%s)", t["id"], note)
+        candidates = [t for t in tasks if t["state"] == "completed" and t["id"] not in self._seen_completed]
+        if not candidates:
+            return
+        full_tasks: list[dict] = []
+        for t in candidates:
+            tf = await self._full(c, t["id"]) or t  # lean list -> full result/description for judging
+            full_tasks.append(tf)
+            await self._hb(c, "verifying", f"verifying task #{tf['id']}", tf["title"])
+            await self._act(
+                c, tf["id"], "verify_start",
+                f"verifying via {self.cfg.llm.model} (timeout {self._judge_timeout():.0f}s; can take minutes)",
+            )
+
+        async def _run_one(tf: dict) -> tuple[dict, tuple[str, str] | None, Exception | None, float]:
+            t0 = time.time()
+            try:
+                res = await self._verify(tf)
+                return tf, res, None, time.time() - t0
+            except Exception as exc:  # noqa: BLE001
+                return tf, None, exc, time.time() - t0
+
+        outcomes = await asyncio.gather(*(_run_one(tf) for tf in full_tasks))
+
+        for t, res, err, elapsed in outcomes:
+            if err is not None or res is None:
+                console(f"verify #{t['id']}: error {type(err).__name__}: {err} (retrying next tick)")
+                await self._hb(c, "error", f"verify error on task #{t['id']}: {type(err).__name__}", str(err)[:200])
+                log.warning("verify error on task %s: %s (will retry)", t["id"], err)
+                continue
+            verdict, note = res
+            await self._act(
+                c, t["id"], "verify_done",
+                f"judged {verdict} in {elapsed:.1f}s: {note[:180]}",
+            )
+            console(f"verify #{t['id']}: {verdict} ({note})")
+            self._seen_completed.add(t["id"])  # only mark handled after a successful judgement
+            if verdict == "verified":
+                await c.tool("verify_task", task_id=t["id"])
+                await c.tool("add_verdict", task_id=t["id"], decision="verified", note=note)
+                await self._act(c, t["id"], "verify", "verified by orchestrator", note)
+                log.info("verified task %s (%s)", t["id"], note)
+            else:
+                # A verification failure: both INCORRECT ('requeue') and INCOMPLETE
+                # ('newtask') count toward the requeue cap. The first N-1 failures requeue
+                # the SAME task with a clarified description; on INCOMPLETE ('newtask'),
+                # seed_resume=True preserves the partial result in resume_context so the
+                # next agent continues rather than starting from scratch.
+                n = int(t.get("requeue_count", 0) or 0)
+                max_requeues = int(self.cfg.max_requeues or 0)
+                if max_requeues and n >= max_requeues:
+                    await c.tool("fail_task", task_id=t["id"])
+                    await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"failed verification {n + 1} times (max {max_requeues} requeues); gave up: {note}")
+                    await self._act(c, t["id"], "verify", f"gave up after {n} requeues (max {max_requeues}); replacing task", note)
+                    log.warning("gave up on task %s after %s requeues (max %s); replacing", t["id"], n, max_requeues)
+                    await self._replace_failed_task(c, t)
                 else:
-                    # A verification failure: both INCORRECT ('requeue') and INCOMPLETE
-                    # ('newtask') count toward the requeue cap. The first N-1 failures requeue
-                    # the SAME task with a clarified description; only once the task has been
-                    # requeued `max_requeues` times is it marked failed (terminal) and replaced
-                    # with differently-scoped rewrite task(s).
-                    n = int(t.get("requeue_count", 0) or 0)
-                    max_requeues = int(self.cfg.max_requeues or 0)
-                    if max_requeues and n >= max_requeues:
-                        await c.tool("fail_task", task_id=t["id"])
-                        await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"failed verification {n + 1} times (max {max_requeues} requeues); gave up: {note}")
-                        await self._act(c, t["id"], "verify", f"gave up after {n} requeues (max {max_requeues}); replacing task", note)
-                        log.warning("gave up on task %s after %s requeues (max %s); replacing", t["id"], n, max_requeues)
-                        await self._replace_failed_task(c, t)
-                    else:
-                        await c.tool("requeue_task", task_id=t["id"], clear_result=True, new_description=self._clarified(t, note))
-                        self._seen_completed.discard(t["id"])  # it will be re-verified when completed again
-                        await c.tool("add_verdict", task_id=t["id"], decision="requeued", note=note)
-                        await self._act(c, t["id"], "verify", f"requeued by orchestrator (verification failure {n + 1})", note)
-                        log.warning("requeued task %s (%s)", t["id"], note)
+                    await c.tool(
+                        "requeue_task",
+                        task_id=t["id"],
+                        clear_result=True,
+                        new_description=self._clarified(t, note),
+                        seed_resume=(verdict == "newtask"),
+                    )
+                    self._seen_completed.discard(t["id"])  # it will be re-verified when completed again
+                    await c.tool("add_verdict", task_id=t["id"], decision="requeued", note=note)
+                    await self._act(c, t["id"], "verify", f"requeued by orchestrator (verification failure {n + 1})", note)
+                    log.warning("requeued task %s (%s)", t["id"], note)
 
     async def _handle_failed_tasks(self, c: SwarmClient, tasks: list) -> None:
         for t in tasks:
@@ -338,6 +407,26 @@ class Orchestrator:
             return True
         return False
 
+    async def _findings_digest(self, c: SwarmClient, tasks: list, max_chars: int = 12000) -> tuple[list[dict], str]:
+        """Fetch full details for all `verified` tasks and build a bounded text digest."""
+        verified = sorted(
+            [t for t in tasks if t["state"] == "verified"],
+            key=lambda x: int(x.get("priority") or 0),
+            reverse=True,
+        )
+        detailed: list[dict] = []
+        blocks: list[str] = []
+        used = 0
+        for t in verified:
+            tf = await self._full(c, t["id"]) or t
+            detailed.append(tf)
+            snippet = self._result_snippet(tf.get("result") or "", limit=1500)
+            entry = f"### {tf.get('title') or ''}\n{snippet}"
+            if used + len(entry) <= max_chars:
+                blocks.append(entry)
+                used += len(entry)
+        return detailed, "\n\n".join(blocks)
+
     async def _check_completion(self, c: SwarmClient, run: dict, tasks: list) -> None:
         terminal = bool(tasks) and all(self._effectively_done(t) for t in tasks)
         states = {t["state"] for t in tasks}
@@ -346,9 +435,8 @@ class Orchestrator:
         if terminal and run.get("status") == "running":
             # Ask the completion judge once per terminal phase, then finalize regardless.
             if not self._completion_asked:
-                done = self._decide_complete()
-                if inspect.isawaitable(done):
-                    done = await done
+                _detailed, digest = await self._findings_digest(c, tasks)
+                done = await self._call_compat(self._decide_complete, digest)
                 self._completion_asked = True
                 console(f"all active tasks are done ({sorted(states)}); completion decision: {'done' if done else 'more work needed'}")
                 log.info("completion decision for run: %s", "done" if done else "more-work-needed; will finalize next tick")
@@ -424,7 +512,7 @@ class Orchestrator:
             return
         tasks = _loads(await c.resource("swarm://tasks")) or []
         if self._decomposed_question != self.question:
-            active = [t for t in tasks if t["state"] in ("proposed", "queued", "running", "failed", "completed", "incomplete")]
+            active = [t for t in tasks if t["state"] in ("proposed", "queued", "running", "failed", "completed", "incomplete", "verified")]
             if active:
                 if not self._warned_skip:
                     console(f"create-work: skipped (already {len(active)} active task(s))")
@@ -452,13 +540,28 @@ class Orchestrator:
         expandable = [
             t for t in tasks
             if not t.get("children_generated")
+            and t.get("state") not in ("removed", "failed")
             and (t.get("followup_depth") or 0) < int(self.cfg.max_decomposition_depth or 10)
         ]
         if not expandable:
             return
+        # Prefer expanding verified/completed tasks (which have findings to ground child tasks)
+        # before untouched queued tasks.
+        expandable.sort(
+            key=lambda t: (
+                0 if t.get("state") in ("verified", "completed") else 1,
+                -int(t.get("priority") or 0),
+                int(t.get("id") or 0),
+            )
+        )
         target = expandable[0]
-        target = await self._full(c, target["id"]) or target  # full description for meaningful expansion
-        items = await self._expand_topic(target, per_call)
+        target = await self._full(c, target["id"]) or target  # full description/result for meaningful expansion
+        existing_titles = [
+            str(t.get("title") or "")
+            for t in tasks
+            if t.get("state") != "removed" and t.get("title")
+        ]
+        items = await self._call_compat(self._expand_topic, target, per_call, existing_titles)
         if not items:
             await c.tool("set_children_generated", task_id=target["id"])
             return
@@ -466,20 +569,30 @@ class Orchestrator:
         await c.tool("set_children_generated", task_id=target["id"])
         console(f"create-work: expanded #{target['id']} '{target['title'][:40]}' into {len(items)} sub-task(s)")
 
-    async def _expand_topic(self, topic: dict, per_call: int) -> list[tuple[str, str, str, set[int]]]:
+    async def _expand_topic(
+        self,
+        topic: dict,
+        per_call: int,
+        existing_titles: list[str] | None = None,
+    ) -> list[tuple[str, str, str, set[int]]]:
         if not self.llm:
             return []
         llm = self.llm
+        lines = [
+            f"Research question: {self.question}",
+            f"Topic to expand: {topic['title']}",
+            f"Existing description: {topic['description']}",
+        ]
+        if topic.get("result"):
+            lines.append(f"Prior findings on this topic:\n{self._result_snippet(str(topic['result']), limit=3000)}")
+        if existing_titles:
+            lines.append(f"Existing tasks in the plan (do NOT duplicate these):\n- " + "\n- ".join(existing_titles[:40]))
+        lines.append(f"Produce up to {per_call} dependent sub-tasks in the required format.")
         answer = await self._judge(
             lambda: llm.chat(
                 [
                     {"role": "system", "content": EXPAND_SYSTEM},
-                    {"role": "user", "content": (
-                        f"Research question: {self.question}\n"
-                        f"Topic to expand: {topic['title']}\n"
-                        f"Existing description: {topic['description']}\n"
-                        f"Produce up to {per_call} dependent sub-tasks in the required format."
-                    )},
+                    {"role": "user", "content": "\n".join(lines)},
                 ]
             )
         )
@@ -559,7 +672,8 @@ class Orchestrator:
         return out
 
     def _clarified(self, task: dict, note: str) -> str:
-        return f"{task['description']}\n[orchestrator note: {note}]"
+        base = re.sub(r"\n\[orchestrator note:.*\]\s*$", "", str(task.get("description") or ""), flags=re.DOTALL)
+        return f"{base}\n[orchestrator note: {note}]"
 
     async def _replace_failed_task(self, c: SwarmClient, t: dict) -> None:
         """After giving up on a task at the requeue cap, spawn rewritten / split
@@ -679,34 +793,39 @@ class Orchestrator:
             console(f"re-wired {len(dependents)} dependent(s) of #{old_task_id} onto replacement(s) {new_ids}")
             log.info("re-wired dependents of task %s onto replacements %s", old_task_id, new_ids)
 
-    async def _decide_complete(self) -> bool:
+    async def _decide_complete(self, findings: str = "") -> bool:
         if not self.llm:
             return True
         llm = self.llm
+        body = f"Question: {self.question}\n"
+        if findings:
+            body += f"\nVerified findings:\n{findings}\n\n"
+        body += "Is the body of verified findings enough to answer? Reply YES or NO."
         answer = await self._judge(
             lambda: llm.chat(
                 [{"role": "system", "content": DECIDE_COMPLETE_SYSTEM},
-                 {"role": "user", "content": f"Question: {self.question}\nIs the body of verified findings enough to answer? Reply YES or NO."}]
+                 {"role": "user", "content": body}]
             )
         )
         return answer.strip().upper().startswith("YES")
 
     async def _build_report(self, c: SwarmClient, tasks: list) -> str:
-        verified = [t for t in tasks if t["state"] == "verified"]
-        intro = self._report_intro()
-        if inspect.isawaitable(intro):
-            intro = await intro
-        detailed = [await self._full(c, t["id"]) or t for t in verified]
+        detailed, digest = await self._findings_digest(c, tasks)
+        intro = await self._call_compat(self._report_intro, digest)
         return TaskStore.format_report(detailed, intro=intro)
 
-    async def _report_intro(self) -> str:
+    async def _report_intro(self, findings: str = "") -> str:
         if self.llm:
             llm = self.llm
+            prompt = f"Question: {self.question}\n"
+            if findings:
+                prompt += f"\nVerified findings:\n{findings}\n\n"
+            prompt += "Synthesize the findings into an executive summary that answers the question."
             try:
                 return await self._judge(
                     lambda: llm.chat(
                         [{"role": "system", "content": REPORT_INTRO_SYSTEM},
-                         {"role": "user", "content": f"Question: {self.question}. Summarize the findings."}]
+                         {"role": "user", "content": prompt}]
                     )
                 )
             except Exception as exc:  # noqa: BLE001
