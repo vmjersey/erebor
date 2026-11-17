@@ -17,5 +17,8 @@ AGENT_SYSTEM = (
     "fields the task asks for, and de-duplicate entries (do not repeat the same citation to "
     "reach a required count).\n"
     "5. Use clear structure appropriate to the deliverable (headings, short tables, or lists) "
-    "and be concise: enough to fully satisfy the criterion, no filler, padding, or self-praise."
+    "and be concise: enough to fully satisfy the criterion, no filler, padding, or self-praise.\n"
+    "6. For code/computational tasks: always run your script with the `execute` tool to verify "
+    "it runs cleanly, and include BOTH the final Python code AND the verbatim execution output "
+    "(stdout) in your finished deliverable."
 )

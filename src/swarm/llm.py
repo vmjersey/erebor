@@ -161,7 +161,8 @@ class LLMClient:
     def __init__(self, config: LLMConfig, budget: Budget) -> None:
         self.config = config
         self.budget = budget
-        self.last_finish_reason: str = ""  # finish_reason of the most recent chat/chat_stream call
+        self.last_finish_reason: str = ""
+        self.last_from_reasoning: bool = False  # finish_reason of the most recent chat/chat_stream call
         self._client = None
         if config.api_key:
             self._client = OpenAI(
@@ -231,7 +232,18 @@ class LLMClient:
         temperature: float = 0.2,
     ) -> str:
         choice = self._complete(messages, tools, temperature)
-        return choice.message.content or ""
+        content = getattr(choice.message, "content", None) or ""
+        self.last_from_reasoning = False
+        if not content.strip():
+            reasoning = (
+                getattr(choice.message, "reasoning_content", None)
+                or getattr(choice.message, "reasoning", None)
+                or ""
+            )
+            if reasoning:
+                content = reasoning
+                self.last_from_reasoning = True
+        return content
 
     def chat_tools(
         self,

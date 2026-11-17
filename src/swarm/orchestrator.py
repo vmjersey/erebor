@@ -173,19 +173,25 @@ class Orchestrator:
 
         The verdict token is the first word (case-insensitive); everything after the
         colon is the human-readable reason (used to explain why to the next agent).
+        Also handles `<think>...</think>` blocks or markdown formatting around the token.
         """
-        text = (answer or "").strip()
-        if not text:
+        raw = re.sub(r"<think>.*?</think>", "", answer or "", flags=re.DOTALL | re.IGNORECASE).strip()
+        if not raw:
             return ("", "")
-        verdict = text.split(":", 1)[0].strip().upper()
-        reason = text.split(":", 1)[1].strip() if ":" in text else ""
-        if verdict.startswith("INCOMPLETE"):
-            return ("newtask", reason or "result incomplete; a follow-up task is needed")
-        if verdict.startswith("INCORRECT"):
-            return ("requeue", reason or "result incorrect; requeue with clarified description")
-        if verdict.startswith("VERIFIED"):
-            return ("verified", reason or "ok")
-        return ("", text)
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        candidates = [lines[0]] + list(reversed(lines[1:]))
+        for ln in candidates:
+            cleaned = re.sub(r"^[\*\_`#\-\s]+", "", ln)
+            cleaned = re.sub(r"^(?:verdict|decision)\s*:\s*", "", cleaned, flags=re.IGNORECASE)
+            verdict_tok = cleaned.split(":", 1)[0].strip().strip("*_`").upper()
+            reason = cleaned.split(":", 1)[1].strip() if ":" in cleaned else ""
+            if verdict_tok.startswith("INCOMPLETE"):
+                return ("newtask", reason or "result incomplete; a follow-up task is needed")
+            if verdict_tok.startswith("INCORRECT"):
+                return ("requeue", reason or "result incorrect; requeue with clarified description")
+            if verdict_tok.startswith("VERIFIED"):
+                return ("verified", reason or "ok")
+        return ("", raw)
 
     @staticmethod
     def _result_snippet(result: str, limit: int = 16000) -> str:
@@ -210,31 +216,34 @@ class Orchestrator:
         atype = task.get("required_agent_type") or "research"
         attempt = int(task.get("requeue_count", 0) or 0) + 1
         llm = self.llm
-        try:
-            answer = await self._judge(
-                lambda: llm.chat(
-                    [
-                        {"role": "system", "content": VERIFY_SYSTEM},
-                        {
-                            "role": "user",
-                            "content": (
-                                f"AGENT TYPE: {atype} (attempt #{attempt})\n"
-                                f"DESCRIPTION:\n{task['description']}\n\n"
-                                f"RESULT:\n{shown}"
-                            ),
-                        },
-                    ]
+        answer = ""
+        for _ in range(2):
+            try:
+                answer = await self._judge(
+                    lambda: llm.chat(
+                        [
+                            {"role": "system", "content": VERIFY_SYSTEM},
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"AGENT TYPE: {atype} (attempt #{attempt})\n"
+                                    f"DESCRIPTION:\n{task['description']}\n\n"
+                                    f"RESULT:\n{shown}"
+                                ),
+                            },
+                        ]
+                    )
                 )
-            )
-        except asyncio.TimeoutError:
-            # A hung judge (slow/degraded endpoint) must not wedge the loop: retry via the
-            # normal requeue path so a persistent failure eventually hits max_requeues.
-            return ("requeue", f"verification timed out after {self._judge_timeout():.0f}s; retry")
-        verdict, reason = self._parse_verdict(answer)
-        if not verdict:
-            # unparseable judge output: fall back to a conservative requeue
-            return ("requeue", (answer or "unparseable judge output")[:120])
-        return (verdict, reason)
+            except asyncio.TimeoutError:
+                # A hung judge (slow/degraded endpoint) must not wedge the loop: retry via the
+                # normal requeue path so a persistent failure eventually hits max_requeues.
+                return ("requeue", f"verification timed out after {self._judge_timeout():.0f}s; retry")
+            verdict, reason = self._parse_verdict(answer)
+            if verdict:
+                return (verdict, reason)
+        # Empty or unparseable judge output is a transient judge failure, not an agent failure:
+        # raise so _verify_completed_tasks leaves the task in `completed` and retries next tick.
+        raise RuntimeError(f"unparseable judge output: {(answer or '<empty>')[:120]}")
 
     def _log_tick_summary(self, run: dict, tasks: list) -> None:
         counts: dict[str, int] = {}
@@ -715,7 +724,10 @@ class Orchestrator:
         return out
 
     def _clarified(self, task: dict, note: str, verdict: str = "requeue") -> str:
-        base = re.sub(r"\n\[orchestrator note:.*\]\s*$", "", str(task.get("description") or ""), flags=re.DOTALL)
+        raw_desc = str(task.get("description") or "")
+        if "verification timed out" in note or "unparseable judge output" in note:
+            return raw_desc
+        base = re.sub(r"\n\[orchestrator note:.*\]\s*$", "", raw_desc, flags=re.DOTALL)
         if verdict == "newtask":
             guidance = (
                 f"Previous attempt was incomplete: {note}. "

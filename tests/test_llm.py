@@ -138,3 +138,20 @@ def test_chat_stream_records_chunk_usage():
     assert b.tokens_in == 120
     assert b.tokens_out == 30
     assert b.cost > 0
+
+
+def test_chat_falls_back_to_reasoning_content_when_content_empty():
+    cfg = LLMConfig(api_key="x", base_url="http://llm.test/v1", model="gpt-4o-mini")
+    b = Budget()
+    client = LLMClient(cfg, b)
+
+    msg = type("_M", (), {"content": "", "reasoning_content": "VERIFIED: from reasoning"})()
+    choice = type("_Ch", (), {"message": msg, "finish_reason": "stop"})()
+    resp = type("_R", (), {"choices": [choice], "usage": None})()
+    client._client = type(
+        "_S",
+        (),
+        {"chat": type("_C", (), {"completions": type("_P", (), {"create": lambda *_a, **_k: resp})()})()},
+    )()
+    assert client.chat([{"role": "user", "content": "hi"}]) == "VERIFIED: from reasoning"
+

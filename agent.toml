@@ -63,14 +63,14 @@ tools = ["web_search", "arxiv_search", "read", "write"]
 id = "code"
 name = "Code"
 description = "Writes and executes code inside a sandboxed container."
-system_prompt = "You are a code agent that writes correct, verifiable programs."
+system_prompt = "You are a code agent that writes correct, verifiable Python 3.12 standard-library programs, runs them with the execute tool, and reports both the code and the verbatim execution output (stdout)."
 tools = ["read", "write", "execute"]
 
 [[agent_types]]
 id = "planner"
 name = "Planner"
-description = "Decomposes the research question into coherent sub-tasks."
-system_prompt = "You are a planning agent that decomposes complex questions into clear sub-tasks."
+description = "Outlines research methodology, taxonomy, and evaluation criteria for a topic."
+system_prompt = "You are a planning agent that writes clear analytical outlines, taxonomies, and evaluation criteria for research topics."
 tools = ["read", "write"]
 
 [[agent_types]]

@@ -331,6 +331,8 @@ class AgentHarness:
                     result = await self._llm_stream(c, tid, messages)
                 else:
                     result = await asyncio.to_thread(self.llm.chat, messages)
+                    if getattr(self.llm, "last_from_reasoning", False):
+                        result = ""
                 fin = getattr(self.llm, "last_finish_reason", "") or ""
                 await self._act(c, tid, "llm_done", f"got {len(result)} chars in {time.time()-t0:.1f}s (finish={fin})")
                 if not (result or "").strip():
@@ -376,14 +378,24 @@ class AgentHarness:
             return result or ""
         await self._act(c, tid, "llm_start", f"writing final result via {self.cfg.llm.model} (this call can take minutes)")
         t_fin = time.time()
+        final_prompt = "Final written result now (no preamble). Output the complete, self-contained deliverable."
         final = await asyncio.to_thread(
             self.llm.chat,
-            messages + [{"role": "user", "content": "Final written result now (no preamble). Output the complete, self-contained deliverable."}],
+            messages + [{"role": "user", "content": final_prompt}],
         )
+        if getattr(self.llm, "last_from_reasoning", False):
+            final = ""
+        if not (final or "").strip() and not result.strip():
+            final = await asyncio.to_thread(
+                self.llm.chat,
+                messages + [{"role": "user", "content": final_prompt}],
+            )
+            if getattr(self.llm, "last_from_reasoning", False):
+                final = ""
         await self._act(c, tid, "llm_done", f"final result: {len(final)} chars in {time.time()-t_fin:.1f}s")
         if len(result.strip()) >= 200 and len((final or "").strip()) < len(result.strip()) // 2:
             return result
-        return final or result
+        return final if (final or "").strip() else result
 
     async def _run_llm_tool(self, c: SwarmClient, tid: int, task: dict, name: str, args: dict) -> str:
         """Execute one LLM-requested tool call; returns a string for the model."""

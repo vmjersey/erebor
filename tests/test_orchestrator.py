@@ -419,6 +419,15 @@ def test_parse_verdict_extracts_reason():
     assert orch._parse_verdict("VERIFIED: looks good") == ("verified", "looks good")
     # a bare verdict with no colon falls back to a generic reason
     assert orch._parse_verdict("VERIFIED") == ("verified", "ok")
+    # <think> blocks and markdown formatting around the verdict token are handled cleanly
+    assert orch._parse_verdict("<think>checking math...</think>\n**VERIFIED**: polarization is isotropic") == (
+        "verified",
+        "polarization is isotropic",
+    )
+    assert orch._parse_verdict("Reasoning line 1\nVerdict: INCOMPLETE: missing stdout") == (
+        "newtask",
+        "missing stdout",
+    )
 
 
 def test_verify_records_orchestrator_activity(server_env):
@@ -1156,6 +1165,42 @@ def test_parse_decomposition_infers_upstream_deps_for_extraction_and_ranges():
     assert parsed[2][3] == {1, 2}
     # Extraction task with depends_on: #0 after upstream tasks auto-wires to {1, 2, 3}
     assert parsed[3][3] == {1, 2, 3}
+
+
+def test_empty_judge_output_does_not_wipe_task_or_increment_requeue(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t = _make_completed(store, title="Task 28 stand-in")
+    orig_result = store.get_task(t.id).result
+
+    calls = {"n": 0}
+
+    class _FlakyJudgeLLM:
+        def chat(self, messages, **_kw):
+            calls["n"] += 1
+            # First two attempts (tick 1) return empty string; tick 2 returns VERIFIED
+            if calls["n"] <= 2:
+                return ""
+            return "VERIFIED: looks good"
+
+    async def _driver():
+        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch.url = url
+        orch.llm = _FlakyJudgeLLM()  # type: ignore[assignment]
+        async with SwarmClient(url).connect() as c:
+            await orch._tick(c)
+            mid = store.get_task(t.id)
+            assert mid.state == "completed"
+            assert mid.requeue_count == 0
+            assert mid.result == orig_result
+            await orch._tick(c)
+            final = store.get_task(t.id)
+            assert final.state == "verified"
+            assert final.requeue_count == 0
+
+    asyncio.run(_driver())
+
 
 
 

@@ -159,3 +159,56 @@ def test_work_appends_assistant_result_and_preserves_long_draft():
     assert out == long_draft
 
 
+def test_work_final_turn_disables_reasoning_fallback():
+    from types import SimpleNamespace
+    from swarm.config import AgentType
+    from swarm.llm import ChatResult
+
+    cfg = AgentConfig(llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"))
+    cfg.agent_types = [AgentType(id="research", name="Research", description="d", system_prompt="")]
+    harness = AgentHarness(cfg, name="test", workdir="/tmp/opencode")
+
+    draft = "Concrete cited result from tool loop."
+
+    def fake_chat_tools(messages, tools, **kw):
+        return ChatResult(content=draft, tool_calls=[])
+
+    def fake_complete(messages, tools=None, temperature=0.2):
+        tail = messages[-1]["content"]
+        if tail.startswith("Is the task complete?"):
+            return SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(content="", reasoning_content="YES"),
+            )
+        # Final synthesis turn: model ran out of tokens while thinking -> empty content, long CoT in reasoning_content
+        return SimpleNamespace(
+            finish_reason="length",
+            message=SimpleNamespace(
+                content="",
+                reasoning_content="Wait, let me deliberate internally about how to format this..." * 10,
+            ),
+        )
+
+    harness.llm.chat_tools = fake_chat_tools  # type: ignore[assignment]
+    harness.llm._complete = fake_complete  # type: ignore[method-assign]
+
+    class FakeCL:
+        async def tool(self, *a, **k):
+            return "{}"
+
+    async def _go():
+        return await harness._work(
+            FakeCL(),
+            {"id": 1, "title": "T", "description": "work", "required_agent_type": "research"},
+            1,
+            [],
+        )
+
+    out = asyncio.run(_go())
+    harness.shutdown()
+    # The completion check still used reasoning_content ("YES"), while the final deliverable
+    # did NOT leak the raw internal monologue and instead fell back to the real draft.
+    assert out == draft
+
+
+
