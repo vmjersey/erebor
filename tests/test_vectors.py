@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from swarm.store.vectors import VectorStore
+from erebor.store.vectors import VectorStore
 
 
 class FakeEmbed:

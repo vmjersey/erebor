@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from swarm.config import ToolConfig, ToolParam, parse_tools
-from swarm.tools import BUILTIN_TOOLS, config_schema, run_tool, ToolContext
+from erebor.config import ToolConfig, ToolParam, parse_tools
+from erebor.tools import BUILTIN_TOOLS, config_schema, run_tool, ToolContext
 
 
 def test_parse_tools_http_and_builtin():
@@ -76,8 +76,8 @@ def test_read_rejects_path_escape(tmp_path):
 
 
 def test_spec_for_wires_registry_and_config():
-    from swarm.agents import spec_for
-    from swarm.config import AgentType
+    from erebor.agents import spec_for
+    from erebor.config import AgentType
 
     at = AgentType(
         id="research", name="Research", description="", system_prompt="",
@@ -90,7 +90,7 @@ def test_spec_for_wires_registry_and_config():
 
 
 def test_web_search_bing_challenge_regex(monkeypatch):
-    from swarm.tools import web_search
+    from erebor.tools import web_search
 
     monkeypatch.setattr(web_search, "_try_ddg", lambda q, limit: None)
     monkeypatch.setattr(
@@ -111,7 +111,7 @@ def test_web_search_bing_challenge_regex(monkeypatch):
 
 
 def test_run_http_supports_path_header_and_query_params(monkeypatch):
-    from swarm.tools import http as http_mod
+    from erebor.tools import http as http_mod
 
     captured = {}
 
@@ -139,11 +139,38 @@ def test_run_http_supports_path_header_and_query_params(monkeypatch):
 
 
 def test_clamp_int():
-    from swarm.tools._http import clamp_int
+    from erebor.tools._http import clamp_int
 
     assert clamp_int(None, 5, 1, 10) == 5
     assert clamp_int("invalid", 5, 1, 10) == 5
     assert clamp_int(100, 5, 1, 10) == 10
     assert clamp_int(-3, 5, 1, 10) == 1
     assert clamp_int("7", 5, 1, 10) == 7
+
+
+def test_podman_runner_mounts_workdir_and_enforces_default_sandbox_flags(tmp_path, monkeypatch):
+    import subprocess
+    from erebor.config import PodmanConfig
+    from erebor.podman_runner import PodmanRunner
+
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    runner = PodmanRunner(PodmanConfig(run_flags=["--memory=1g"]))
+    res = runner.run_script("print('hi')", agent_type="code", workdir=str(tmp_path))
+
+    assert res.exit_code == 0
+    cmd = captured["cmd"]
+    assert f"{tmp_path.resolve()}:/work:z" in cmd
+    assert "-w" in cmd and cmd[cmd.index("-w") + 1] == "/work"
+    assert "--network=none" in cmd
+    assert "--cpus=1" in cmd
+    # Explicit --memory=1g override is preserved without duplicating --memory=512m
+    assert "--memory=1g" in cmd
+    assert "--memory=512m" not in cmd
+
 

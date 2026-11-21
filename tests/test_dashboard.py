@@ -6,10 +6,10 @@ from datetime import datetime, timezone, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
-from swarm.dashboard.app import build_app
-from swarm.llm import Budget
-from swarm.store.db import TaskStore
-from swarm.store.vectors import VectorStore
+from erebor.dashboard.app import build_app
+from erebor.llm import Budget
+from erebor.store.db import TaskStore
+from erebor.store.vectors import VectorStore
 
 
 @pytest.fixture()
@@ -209,6 +209,22 @@ def test_sidebar_marks_active_filter_and_all_link(client):
     assert m
 
 
+def test_sidebar_stats_have_hover_tooltip_definitions(client):
+    tc, _store = client
+    r = tc.get("/")
+    assert r.status_code == 200
+    for expected in (
+        "All tasks in the database across every state.",
+        "Queued tasks whose parent dependencies are all verified",
+        "Queued tasks waiting on one or more parent dependency tasks",
+        "Tasks currently claimed and being executed by an active worker agent.",
+        "Tasks completed by an agent and waiting for the orchestrator to verify",
+        "Tasks whose results passed orchestrator verification",
+    ):
+        assert f"data-tooltip='{expected}" in r.text
+        assert f"title='{expected}" in r.text
+
+
 def test_queue_marks_blocked_forever_with_dead_parent(client):
     tc, store = client
     parent = store.add_task("DeadParent", "desc", None, 0, "incomplete", "orchestrator")
@@ -265,7 +281,7 @@ def test_orchestrator_page_stale_when_heartbeat_old(client):
 
 def test_end_task_button_removes_task_without_ending_run(client):
     tc, store = client
-    from swarm.store.db import RunState
+    from erebor.store.db import RunState
 
     store.set_run(RunState(question="Q?", status="running"))
     t1 = store.add_task("T1", "desc", None, 0, "queued", "o")
@@ -309,5 +325,45 @@ def test_publish_report_and_artefact_endpoints(tmp_path):
     rs = store.get_run()
     assert rs.status == "answered"
     assert "VerifiedTask" in (rs.final_report or "")
+
+    # Test report page has download button and download endpoint returns file
+    r_report = tc.get("/report")
+    assert r_report.status_code == 200
+    assert "/report/download" in r_report.text
+    assert "Download Markdown (.md)" in r_report.text
+    assert "Create research paper" in r_report.text
+
+    r_report_dl = tc.get("/report/download")
+    assert r_report_dl.status_code == 200
+    assert r_report_dl.headers["content-disposition"] == 'attachment; filename="report.md"'
+    assert "VerifiedTask" in r_report_dl.text
+
+    # Test create paper endpoint and paper page
+    r_paper_pre = tc.get("/paper")
+    assert r_paper_pre.status_code == 200
+    assert "Create Research Paper" in r_paper_pre.text
+
+    r_create = tc.post("/create-paper", follow_redirects=False)
+    assert r_create.status_code == 303
+    assert r_create.headers["location"] == "/paper"
+
+    r_paper = tc.get("/paper")
+    assert r_paper.status_code == 200
+    assert "Research Paper" in r_paper.text
+    assert "/paper/download" in r_paper.text
+    assert "Re-generate paper" in r_paper.text
+    assert "VerifiedTask" in r_paper.text
+
+    # Paper download
+    r_p_dl = tc.get("/paper/download")
+    assert r_p_dl.status_code == 200
+    assert r_p_dl.headers["content-disposition"] == 'attachment; filename="paper.md"'
+    assert "VerifiedTask" in r_p_dl.text
+
+    # Report page now has View Research Paper link
+    r_rep_post = tc.get("/report")
+    assert "View Research Paper" in r_rep_post.text
+    assert "Re-create Paper" in r_rep_post.text
+
 
 

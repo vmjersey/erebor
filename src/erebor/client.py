@@ -69,12 +69,12 @@ def _content_text(result: Any) -> Any:
     return None
 
 
-class SwarmClient:
-    """Async MCP client; use `async with SwarmClient(url) as c:`."""
+class EreborClient:
+    """Async MCP client; use `async with EreborClient(url) as c:`."""
 
     # Server-sent events cap in the MCP streamable-http transport (default 1 MiB). Raises the
     # ceiling well above the default so a large queue listing can't break the transport; the
-    # lean `swarm://tasks` view keeps real events small regardless.
+    # lean `erebor://tasks` view keeps real events small regardless.
     MAX_SSE_EVENT_SIZE = 8 * 1024 * 1024
 
     def __init__(self, url: str, max_sse_event_size: int | None = MAX_SSE_EVENT_SIZE) -> None:
@@ -83,7 +83,7 @@ class SwarmClient:
         self.session: ClientSession | None = None
 
     @asynccontextmanager
-    async def connect(self) -> AsyncIterator["SwarmClient"]:
+    async def connect(self) -> AsyncIterator["EreborClient"]:
         async with streamable_http_client(self.url, max_sse_event_size=self.max_sse_event_size) as streams:
             async with ClientSession(streams[0], streams[1]) as session:
                 await session.initialize()
@@ -113,7 +113,7 @@ class SwarmClient:
 
 def call_tool_sync(url: str, tool_name: str, **kwargs: Any) -> Any:
     async def _run() -> Any:
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             return await c.tool(tool_name, **kwargs)
 
     return asyncio.run(_run())
@@ -121,7 +121,7 @@ def call_tool_sync(url: str, tool_name: str, **kwargs: Any) -> Any:
 
 def read_resource_sync(url: str, uri: str) -> Any:
     async def _run() -> Any:
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             return await c.resource(uri)
 
     return asyncio.run(_run())

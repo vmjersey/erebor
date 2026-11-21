@@ -1,4 +1,4 @@
-"""Configuration models and TOML loaders for swarm.toml (daemon) and agent.toml."""
+"""Configuration models and TOML loaders for erebor.toml (daemon) and agent.toml."""
 from __future__ import annotations
 
 import tomllib
@@ -27,7 +27,7 @@ class RunStatus(StrEnum):
     BUDGET_EXHAUSTED = "budget_exhausted"
 
 
-SWARM_STATES = {s.value for s in TaskState}
+EREBOR_STATES = {s.value for s in TaskState}
 RESUME_CONTEXT_CHARS = 4_000
 
 
@@ -74,11 +74,11 @@ class ServerEndpoint:
 
 
 @dataclass
-class SwarmConfig:
+class EreborConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
     vector_db_path: str = "vector_store"
-    sqlite_path: str = "swarm.db"
+    sqlite_path: str = "erebor.db"
     artefacts_path: str = "artefacts"
     podman: PodmanConfig = field(default_factory=PodmanConfig)
     budget: BudgetConfig = field(default_factory=BudgetConfig)
@@ -161,10 +161,10 @@ def _base(path: str | Path) -> Path:
     return Path(path).resolve().parent
 
 
-def load_swarm_config(path: str | Path) -> SwarmConfig:
+def load_erebor_config(path: str | Path) -> EreborConfig:
     base = _base(path)
     data = tomllib.loads(Path(path).read_text())
-    cfg = SwarmConfig()
+    cfg = EreborConfig()
 
     def rel(p: str) -> str:
         pth = Path(p)

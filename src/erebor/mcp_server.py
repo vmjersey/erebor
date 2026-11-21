@@ -57,7 +57,7 @@ def _agent_dict(a: Agent) -> dict[str, Any]:
     }
 
 
-class SwarmServer:
+class EreborServer:
     def __init__(
         self,
         store: TaskStore,
@@ -66,6 +66,7 @@ class SwarmServer:
         agent_types: list[AgentType] | None = None,
         artefacts_path: str = "artefacts",
         lease_ttl_seconds: float = 240.0,
+        llm: Any = None,
     ) -> None:
         self.store = store
         self.vectors = vectors
@@ -73,7 +74,8 @@ class SwarmServer:
         self.agent_types = agent_types or []
         self.artefacts_path = artefacts_path
         self.lease_ttl_seconds = lease_ttl_seconds
-        self.server = MCPServer("swarm", instructions="Swarm Automated Research Platform MCP interface.")
+        self.llm = llm
+        self.server = MCPServer("erebor", instructions="Erebor Automated Research Platform MCP interface.")
         self._register_tools()
         self._register_resources()
 
@@ -139,13 +141,6 @@ class SwarmServer:
                 state = cur.state if cur else "?"
                 log.warning("submit_result: task %s not running (state=%s); rejecting", task_id, state)
                 return json.dumps({"ok": False, "error": f"task not running (state={state})"})
-            if self.vectors is not None:
-                try:
-                    cid = f"task-{task_id}"
-                    self.vectors.upsert(cid, f"{t.description}\n===RESULT===\n{result}", {"task_id": task_id})
-                    self.store.register_embedding(task_id, cid)
-                except Exception as exc:  # noqa: BLE001 - embedding must never block a completed result
-                    log.warning("submit_result: embedding failed for task %s (%s); result still saved", task_id, type(exc).__name__)
             return json.dumps({"ok": True, "task_id": task_id})
 
         @s.tool(name="renew_lease", description="Renew an agent's lease on a task it is still working on.")
@@ -236,8 +231,8 @@ class SwarmServer:
             _, rs = self.store.start_run(question)
             return json.dumps({"ok": True, "status": rs.status})
 
-        @s.tool(name="end_swarm", description="End the swarm run.")
-        def end_swarm(reason: str = "ended") -> str:
+        @s.tool(name="end_erebor", description="End Erebor run.")
+        def end_erebor(reason: str = "ended") -> str:
             rs = self.store.get_run()
             rs.status = "budget_exhausted" if reason == "budget_exhausted" else "ended"
             self.store.set_run(rs)
@@ -254,9 +249,16 @@ class SwarmServer:
             self.store.delete_task(task_id)
             return json.dumps({"ok": True})
 
-        @s.tool(name="verify_task", description="Orchestrator: confirm a completed task is verified.")
+        @s.tool(name="verify_task", description="Orchestrator: confirm a completed task is verified and index its result in the vector store.")
         def verify_task(task_id: int) -> str:
-            self.store.transition(task_id, "verified", actor="orchestrator")
+            t = self.store.transition(task_id, "verified", actor="orchestrator")
+            if t and self.vectors is not None:
+                try:
+                    cid = f"task-{task_id}"
+                    self.vectors.upsert(cid, f"{t.description}\n===RESULT===\n{t.result or ''}", {"task_id": task_id})
+                    self.store.register_embedding(task_id, cid)
+                except Exception as exc:  # noqa: BLE001 - embedding must never block verification
+                    log.warning("verify_task: embedding failed for task %s (%s); task still verified", task_id, type(exc).__name__)
             return json.dumps({"ok": True})
 
         @s.tool(name="mark_incomplete", description="Orchestrator: mark a completed task as incomplete (a follow-up task carries the remaining work; the original is then failed once replaced).")
@@ -269,6 +271,9 @@ class SwarmServer:
             cur = self.store.get_task(task_id)
             if not cur:
                 return json.dumps({"ok": False, "error": "no such task"})
+            cid = self.store.forget_embedding(task_id)
+            if cid and self.vectors is not None:
+                self.vectors.delete(cid)
             if cur.state == "failed":
                 return json.dumps({"ok": True, "state": "failed"})
             try:
@@ -346,6 +351,23 @@ class SwarmServer:
             rs, count = self.store.finalize_report()
             return json.dumps({"ok": True, "status": rs.status, "tasks_verified": count})
 
+        @s.tool(name="create_paper", description="Compile the final report into a publication-grade academic research paper.")
+        def create_paper() -> str:
+            from .paper import generate_research_paper
+            rs = self.store.get_run()
+            if not rs.final_report:
+                return json.dumps({"ok": False, "error": "No final report available"})
+            paper_text = generate_research_paper(
+                rs.final_report,
+                question=rs.question,
+                llm=self.llm,
+                store=self.store,
+                vectors=self.vectors,
+                artefacts_path=self.artefacts_path,
+            )
+            self.store.save_paper(paper_text)
+            return json.dumps({"ok": True, "paper_length": len(paper_text)})
+
         @s.tool(name="register_agent", description="Register an agent harness with the daemon. Agent identity is anchored by workdir/agent_uid, so reconnecting from the same run directory reuses the same agent id.")
         def register_agent(name: str, agent_type: str, workdir: str = "", hostname: str = "", agent_uid: str = "", pid: int | None = None) -> str:
             a = self.store.register_agent(name, agent_type, pid=pid, workdir=workdir, hostname=hostname, uid=agent_uid)
@@ -367,22 +389,22 @@ class SwarmServer:
     def _register_resources(self) -> None:
         s = self.server
 
-        @s.resource("swarm://tasks", name="tasks", description="All tasks in the queue.", mime_type="application/json")
+        @s.resource("erebor://tasks", name="tasks", description="All tasks in the queue.", mime_type="application/json")
         def tasks() -> str:
             return self._task_json(lean=True)
 
-        @s.resource("swarm://agents", name="agents", description="Registered agent harnesses.", mime_type="application/json")
+        @s.resource("erebor://agents", name="agents", description="Registered agent harnesses.", mime_type="application/json")
         def agents() -> str:
             return json.dumps([_agent_dict(a) for a in self.store.get_agents()])
 
-        @s.resource("swarm://orchestrator", name="orchestrator", description="Orchestrator liveness status and recent activity.", mime_type="application/json")
+        @s.resource("erebor://orchestrator", name="orchestrator", description="Orchestrator liveness status and recent activity.", mime_type="application/json")
         def orchestrator() -> str:
             return json.dumps({
                 "agent": self.store.get_orchestrator(),
                 "activity": self.store.get_orchestrator_activity(),
             })
 
-        @s.resource("swarm://run", name="run", description="Run status, question, and report link.", mime_type="application/json")
+        @s.resource("erebor://run", name="run", description="Run status, question, and report link.", mime_type="application/json")
         def run() -> str:
             rs = self.store.get_run()
             return json.dumps(
@@ -392,10 +414,17 @@ class SwarmServer:
                     "started_at": rs.started_at,
                     "report_link": "/report" if rs.final_report else None,
                     "has_report": bool(rs.final_report),
+                    "paper_link": "/paper" if rs.final_paper else None,
+                    "has_paper": bool(rs.final_paper),
                 }
             )
 
-        @s.resource("swarm://usage", name="usage", description="Token and cost counters (total plus per-model breakdown).")
+        @s.resource("erebor://paper", name="paper", description="The generated research paper.", mime_type="text/markdown")
+        def paper() -> str:
+            rs = self.store.get_run()
+            return rs.final_paper or ""
+
+        @s.resource("erebor://usage", name="usage", description="Token and cost counters (total plus per-model breakdown).")
         def usage() -> str:
             by_model = [
                 {

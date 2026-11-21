@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-from swarm.config import load_agent_config, load_problem, load_swarm_config
+from erebor.config import load_agent_config, load_problem, load_erebor_config
 
-SWARM_TOML = """
+EREBOR_TOML = """
 vector_db = { path = "vs" }
 sqlite_path = "db.sqlite"
 orchestrator_agent_max = 5
@@ -43,10 +43,10 @@ port = 9002
 """
 
 
-def test_load_swarm_config(tmp_path):
-    p = tmp_path / "swarm.toml"
-    p.write_text(SWARM_TOML)
-    cfg = load_swarm_config(p)
+def test_load_erebor_config(tmp_path):
+    p = tmp_path / "erebor.toml"
+    p.write_text(EREBOR_TOML)
+    cfg = load_erebor_config(p)
     assert cfg.llm.model == "gpt-test"
     assert cfg.llm.api_key == "sk-test"
     assert cfg.embeddings.model_name == "embed-test"
@@ -105,9 +105,9 @@ def test_load_problem_empty(tmp_path):
 
 
 def test_parse_llm_and_embeddings_preserve_defaults(tmp_path):
-    p = tmp_path / "swarm.toml"
+    p = tmp_path / "erebor.toml"
     p.write_text("[llm]\napi_key = \"sk-only\"\n\n[embeddings]\napi_key = \"sk-emb\"\n")
-    cfg = load_swarm_config(p)
+    cfg = load_erebor_config(p)
     assert cfg.llm.api_key == "sk-only"
     assert cfg.llm.base_url == "https://api.openai.com/v1"
     assert cfg.llm.model == "gpt-4o-mini"
@@ -132,11 +132,11 @@ def test_agent_config_defaults_and_podman(tmp_path):
 
 
 def test_task_state_and_run_status_enums():
-    from swarm.config import SWARM_STATES, RunStatus, TaskState, parse_podman, parse_pricing
+    from erebor.config import EREBOR_STATES, RunStatus, TaskState, parse_podman, parse_pricing
 
     assert TaskState.QUEUED == "queued"
     assert RunStatus.RUNNING == "running"
-    assert SWARM_STATES == {s.value for s in TaskState}
+    assert EREBOR_STATES == {s.value for s in TaskState}
     assert parse_podman({"run_flags": ["--rm"], "images": {"default": "img"}}).images["default"] == "img"
     assert parse_pricing({"m": {"input": 0.5, "output": 1.5}}) == {"m": (0.5, 1.5)}
 

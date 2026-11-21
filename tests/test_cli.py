@@ -5,17 +5,17 @@ import importlib.metadata as m
 
 def test_entry_points_exist():
     eps = m.entry_points(group="console_scripts")
-    swarm = {e.name: e.value for e in eps if e.name.startswith("swarm")}
-    assert swarm["swarm"] == "swarm.cli:swarm_main"
-    assert swarm["swarm-orchestrator"] == "swarm.cli:orchestrator_main"
-    assert swarm["swarm-agent"] == "swarm.cli:agent_main"
+    swarm = {e.name: e.value for e in eps if e.name.startswith("erebor")}
+    assert swarm["erebor"] == "erebor.cli:erebor_main"
+    assert swarm["erebor-orchestrator"] == "erebor.cli:orchestrator_main"
+    assert swarm["erebor-agent"] == "erebor.cli:agent_main"
     # old merged binaries are gone
-    assert "swarm-daemon" not in swarm
-    assert "swarm-ctl" not in swarm
+    assert "erebor-daemon" not in swarm
+    assert "erebor-ctl" not in swarm
 
 
 def test_orchestrator_importable_and_parse():
-    import swarm.cli as cli
+    import erebor.cli as cli
 
     assert callable(cli.orchestrator_main)
     try:
@@ -25,7 +25,7 @@ def test_orchestrator_importable_and_parse():
 
 
 def test_subcommand_parse_help(capsys):
-    import swarm.cli as cli
+    import erebor.cli as cli
 
     for args in (
         ["daemon", "--help"],
@@ -37,7 +37,7 @@ def test_subcommand_parse_help(capsys):
     ):
         capsys.readouterr()
         try:
-            cli.swarm_main(args)
+            cli.erebor_main(args)
         except SystemExit as e:
             assert e.code == 0
         out = capsys.readouterr().out
@@ -45,23 +45,23 @@ def test_subcommand_parse_help(capsys):
 
 
 def test_daemon_accepts_problem_flag(tmp_path):
-    import swarm.cli as cli
+    import erebor.cli as cli
 
     probs = tmp_path / "problem.toml"
     probs.write_text('question = "test question"\n')
     try:
         # --help should win over --problem and exit 0 without connecting
-        cli.swarm_main(["daemon", "--problem", str(probs), "--help"])
+        cli.erebor_main(["daemon", "--problem", str(probs), "--help"])
     except SystemExit as e:
         assert e.code == 0
 
 
-def test_swarm_daemon_problem_arms_run_via_cli(tmp_path, monkeypatch):
-    """`swarm daemon --config ... --problem ...` must arm the run from problem.toml."""
-    import swarm.cli as cli
-    from swarm.daemon import Daemon
+def test_erebor_daemon_problem_arms_run_via_cli(tmp_path, monkeypatch):
+    """`erebor daemon --config ... --problem ...` must arm the run from problem.toml."""
+    import erebor.cli as cli
+    from erebor.daemon import Daemon
 
-    cfg = tmp_path / "swarm.toml"
+    cfg = tmp_path / "erebor.toml"
     cfg.write_text(f"sqlite_path = \"stest.db\"\nvector_db = {{ path = \"svs\" }}\n")
     prob = tmp_path / "problem.toml"
     prob.write_text('question = "What is X?"\n')
@@ -72,11 +72,11 @@ def test_swarm_daemon_problem_arms_run_via_cli(tmp_path, monkeypatch):
         called_run.append(True)
 
     monkeypatch.setattr(Daemon, "run", fake_run)
-    cli.swarm_main(["daemon", "--config", str(cfg), "--problem", str(prob)])
+    cli.erebor_main(["daemon", "--config", str(cfg), "--problem", str(prob)])
 
     assert called_run == [True]
     # the store used by Daemon is at cfg's resolved path
-    from swarm.store.db import TaskStore
+    from erebor.store.db import TaskStore
 
     store = TaskStore(str(tmp_path / "stest.db"))
     rs = store.get_run()
@@ -84,3 +84,94 @@ def test_swarm_daemon_problem_arms_run_via_cli(tmp_path, monkeypatch):
     assert rs.question == "What is X?"
     # the daemon arms the run; the orchestrator decomposes the question into tasks
     assert store.get_tasks(["proposed"]) == []
+
+
+def test_erebor_agent_multi_count_spawns_n_workers(tmp_path, monkeypatch):
+    """`erebor agent -n 8 --config ...` spawns 8 worker subprocesses with distinct names and workdirs."""
+    import subprocess
+    import erebor.cli as cli
+
+    cfg = tmp_path / "agent.toml"
+    cfg.write_text('daemon_endpoint = "http://127.0.0.1:8000/mcp"\n')
+
+    spawned_cmds: list[list[str]] = []
+
+    class FakePopen:
+        def __init__(self, cmd, *args, **kwargs):
+            spawned_cmds.append(list(cmd))
+
+        def poll(self):
+            return 0
+
+        def send_signal(self, sig):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    cli.erebor_main(["agent", "-n", "8", "--config", str(cfg), "--workdir", str(tmp_path)])
+
+    assert len(spawned_cmds) == 8
+    names = [cmd[cmd.index("--name") + 1] for cmd in spawned_cmds]
+    workdirs = [cmd[cmd.index("--workdir") + 1] for cmd in spawned_cmds]
+    assert names == [f"agent-{i}" for i in range(1, 9)]
+    assert len(set(workdirs)) == 8
+    for i, wd in enumerate(workdirs, 1):
+        assert wd == str(tmp_path / f"agent-{i}")
+        assert (tmp_path / f"agent-{i}").is_dir()
+
+
+def test_erebor_agent_multi_count_skips_live_agent_slots(tmp_path, monkeypatch):
+    """Running a second `erebor agent -n 8` while `agent-1..8` are alive automatically spawns `agent-9..16`."""
+    import os
+    import subprocess
+    import erebor.cli as cli
+
+    cfg = tmp_path / "agent.toml"
+    cfg.write_text('daemon_endpoint = "http://127.0.0.1:8000/mcp"\n')
+
+    # Simulate agent-1..8 currently running (using our own live os.getpid()), and agent-9 having a dead PID
+    for i in range(1, 9):
+        wdir = tmp_path / f"agent-{i}"
+        wdir.mkdir()
+        (wdir / ".erebor_agent.pid").write_text(f"{os.getpid()}\n")
+    dead_dir = tmp_path / "agent-9"
+    dead_dir.mkdir()
+    (dead_dir / ".erebor_agent.pid").write_text("99999999\n")
+
+    spawned_cmds: list[list[str]] = []
+
+    class FakePopen:
+        _next_pid = 50000
+
+        def __init__(self, cmd, *args, **kwargs):
+            FakePopen._next_pid += 1
+            self.pid = FakePopen._next_pid
+            spawned_cmds.append(list(cmd))
+
+        def poll(self):
+            return 0
+
+        def send_signal(self, sig):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    cli.erebor_main(["agent", "-n", "8", "--config", str(cfg), "--workdir", str(tmp_path)])
+
+    assert len(spawned_cmds) == 8
+    names = [cmd[cmd.index("--name") + 1] for cmd in spawned_cmds]
+    assert names == [f"agent-{i}" for i in range(9, 17)]
+    # Live slots 1..8 still have their original PID files untouched
+    for i in range(1, 9):
+        assert (tmp_path / f"agent-{i}" / ".erebor_agent.pid").read_text().strip() == str(os.getpid())
+

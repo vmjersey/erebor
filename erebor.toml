@@ -1,10 +1,10 @@
 # ============================================================================
-# Swarm daemon configuration (swarm.toml)
+# Erebor daemon configuration (erebor.toml)
 # NOTE: keep root-level scalar keys ABOVE any [section] headers.
 # ============================================================================
 
 # SQLite path for tasks/queue state
-sqlite_path = "swarm.db"
+sqlite_path = "erebor.db"
 
 # Embedded ChromaDB vector store directory
 vector_db = { path = "vector_store" }
@@ -12,7 +12,7 @@ vector_db = { path = "vector_store" }
 # Root directory where per-task artefacts are written (artefacts/task-<id>/)
 artefacts_path = "artefacts"
 
-# (retained for compatibility; the orchestrator does not spawn agents — run `swarm agent` manually)
+# (retained for compatibility; the orchestrator does not spawn agents — run `erebor agent` manually)
 orchestrator_agent_max = 3
 
 # How old an orchestrator heartbeat may be before the dashboard flags it as stuck (seconds).

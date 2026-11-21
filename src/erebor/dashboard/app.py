@@ -10,7 +10,8 @@ from pathlib import Path
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 
-from ..llm import Budget
+from ..llm import Budget, LLMClient
+from ..paper import generate_research_paper
 from ..store.db import TaskStore
 from ..store.vectors import VectorStore
 
@@ -21,6 +22,7 @@ NAV = [
     ("/orchestrator", "Orchestrator", "orchestrator"),
     ("/run", "Run", "run"),
     ("/report", "Report", "report"),
+    ("/paper", "Paper", "paper"),
     ("/usage", "Usage", "usage"),
 ]
 
@@ -33,8 +35,8 @@ def _base_html(current: str = "queue") -> str:
     return f"""
     <!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Swarm Dashboard</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23118ee9'/%3E%3Ccircle cx='5' cy='5' r='2' fill='white'/%3E%3Ccircle cx='11' cy='5' r='2' fill='white'/%3E%3Crect x='5' y='9' width='6' height='3' rx='1.5' fill='white'/%3E%3C/svg%3E">
+    <title>Erebor Dashboard</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23121b28' stroke='%23d4a035' stroke-width='1.5'/%3E%3Cpolygon points='4,25 11,13 16,6 21,13 28,25' fill='%232e3d54' stroke='%23d4a035' stroke-width='1.2'/%3E%3Cpolygon points='12,25 12,19 14.5,16.5 17.5,16.5 20,19 20,25' fill='%230c121b' stroke='%23d4a035' stroke-width='1'/%3E%3Cpolygon points='16,18 18.2,21.2 16,24.2 13.8,21.2' fill='%238bd8ff'/%3E%3C/svg%3E">
     <style>
       :root{{
         --bg:#f6f7f9; --surface:#ffffff; --ink:#1c2127; --muted:#6b7480;
@@ -80,7 +82,7 @@ def _base_html(current: str = "queue") -> str:
       .sw-form{{display:inline}}
       input,select,.sw-btn{{
         font:inherit; font-size:.85rem; padding:.3rem .5rem; border:1px solid var(--border);
-        border-radius:6px; background:#fff; color:var(--ink);
+        border-radius:6px; background:#fff; color:var(--ink); text-decoration:none; display:inline-block;
       }}
       .sw-btn{{background:#fff; cursor:pointer}}
       .sw-btn:hover{{border-color:var(--accent); color:var(--accent)}}
@@ -93,10 +95,20 @@ def _base_html(current: str = "queue") -> str:
       .sw-stat{{
         background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
         padding:.9rem 1.1rem; margin-bottom:.75rem; display:flex; align-items:baseline; justify-content:space-between; gap:.5rem;
-        text-decoration:none; color:var(--ink); cursor:pointer;
+        text-decoration:none; color:var(--ink); cursor:pointer; position:relative;
       }}
-      .sw-stat:hover{{border-color:var(--accent)}}
+      .sw-stat:hover{{border-color:var(--accent); text-decoration:none}}
       .sw-stat.active{{border-color:var(--accent); box-shadow:0 0 0 1px var(--accent)}}
+      .sw-stat[data-tooltip]::after{{
+        content:attr(data-tooltip);
+        position:absolute; left:calc(100% + 10px); top:50%; transform:translateY(-50%);
+        width:250px; padding:.55rem .75rem; border-radius:8px;
+        background:#1c2127; color:#fff; font-size:.78rem; font-weight:400; line-height:1.4;
+        box-shadow:0 4px 14px rgba(0,0,0,.18);
+        opacity:0; visibility:hidden; pointer-events:none;
+        transition:opacity .15s ease, visibility .15s ease; z-index:30;
+      }}
+      .sw-stat[data-tooltip]:hover::after{{opacity:1; visibility:visible}}
       .sw-stat-label{{color:var(--muted); font-size:.82rem}}
       .sw-stat-value{{font-size:1.35rem; font-weight:700}}
       .sw-stat-value.ok{{color:var(--ok)}} .sw-stat-value.bad{{color:var(--bad)}}
@@ -112,10 +124,30 @@ def _base_html(current: str = "queue") -> str:
       button{{font:inherit}}
     </style></head><body>
     <header class="sw-header"><div class="sw-header-inner">
-      <span class="sw-brand">
-        <svg width="20" height="20" viewBox="0 0 16 16"><rect width="16" height="16" rx="3" fill="%23118ee9"/><circle cx="5" cy="5" r="2" fill="white"/><circle cx="11" cy="5" r="2" fill="white"/><rect x="5" y="9" width="6" height="3" rx="1.5" fill="white"/></svg>
-        Swarm Dashboard
-      </span>
+      <a class="sw-brand" href="/" style="text-decoration:none">
+        <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
+          <defs>
+            <linearGradient id="eb-gold" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#f6d57a"/>
+              <stop offset="100%" stop-color="#b8841e"/>
+            </linearGradient>
+            <linearGradient id="eb-gem" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#ffffff"/>
+              <stop offset="50%" stop-color="#bfe9ff"/>
+              <stop offset="100%" stop-color="#2ea0f0"/>
+            </linearGradient>
+          </defs>
+          <rect x="1" y="1" width="30" height="30" rx="7" fill="#121b28" stroke="url(#eb-gold)" stroke-width="1.4"/>
+          <path d="M13,5.5 L14.5,3.8 L16,5.2 L17.5,3.8 L19,5.5" fill="none" stroke="url(#eb-gold)" stroke-width="1.1"/>
+          <polygon points="4,25 11,13.5 16,7 21,13.5 28,25" fill="#32435c" stroke="url(#eb-gold)" stroke-width="1.1" stroke-linejoin="miter"/>
+          <polygon points="16,7 21,13.5 28,25 16,25" fill="#1e293b" opacity="0.8"/>
+          <polygon points="12,25 12,19.2 14.2,17 17.8,17 20,19.2 20,25" fill="#0b1018" stroke="url(#eb-gold)" stroke-width="1.1"/>
+          <polygon points="16,18.2 18.2,21.2 16,24.2 13.8,21.2" fill="url(#eb-gem)"/>
+          <line x1="4.5" y1="25" x2="27.5" y2="25" stroke="url(#eb-gold)" stroke-width="1.3"/>
+        </svg>
+        <span style="letter-spacing:.06em; font-family:Georgia,'Times New Roman',serif; font-size:1.12rem">EREBOR</span>
+        <span style="font-weight:400; font-size:.82rem; color:var(--muted); letter-spacing:.02em">Dashboard</span>
+      </a>
       <nav style="display:flex;gap:.25rem">{nav_items}</nav>
     </div></header>
     <main class="sw-main">
@@ -129,14 +161,29 @@ def _empty_row(span: int) -> str:
     return f"<tr><td colspan='{span}' class='sw-empty'>Nothing here yet</td></tr>"
 
 
-def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, artefacts_path: str = "artefacts", orchestrator_stale_seconds: float = 60.0) -> FastAPI:
-    app = FastAPI(title="Swarm Dashboard")
+def build_app(
+    store: TaskStore,
+    vectors: VectorStore | None,
+    budget: Budget,
+    artefacts_path: str = "artefacts",
+    orchestrator_stale_seconds: float = 60.0,
+    llm: LLMClient | None = None,
+) -> FastAPI:
+    app = FastAPI(title="Erebor Dashboard")
 
     def _escape(s: str | None) -> str:
         return html.escape(s or "")
 
     def _artefact_path(relpath: str) -> Path:
         return Path(artefacts_path) / relpath
+
+    def _has_report_source(rs) -> bool:
+        if rs.final_report and rs.final_report.strip():
+            return True
+        for p in (Path("report.md"), Path(artefacts_path) / "report.md", Path("runs/01/report.md")):
+            if p.is_file():
+                return True
+        return bool(store.get_tasks(["verified"]))
 
     def _activity_line(r: dict) -> str:
         detail = _escape(r.get("detail") or "")[:200]
@@ -265,21 +312,22 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
             return ("?" + "&".join(f"{k}={v}" for k, v in qs.items())) if qs else ""
 
         stat_defs = [
-            ("all", "All", {}, len(all_tasks), "ok"),
-            ("inqueue", "In queue", {"state": "queued"}, counts["queued"], "ok"),
-            ("ready", "Ready", {"state": "queued", "ready_only": 1}, counts["waiting"], "ok"),
-            ("blocked", "Blocked", {"state": "queued", "blocked_only": 1}, counts["blocked"], "bad"),
-            ("running", "Running", {"state": "running"}, counts["running"], "ok"),
-            ("awaiting", "Awaiting verification", {"state": "completed"}, counts["completed"], "bad"),
-            ("verified", "Verified", {"state": "verified"}, counts["verified"], "ok"),
-            ("incomplete", "Incomplete", {"state": "incomplete"}, counts["incomplete"], ""),
-            ("failed", "Failed", {"state": "failed"}, counts["failed"], "bad"),
-            ("removed", "Removed", {"state": "removed"}, counts["removed"], ""),
+            ("all", "All", {}, len(all_tasks), "ok", "All tasks in the database across every state."),
+            ("inqueue", "In queue", {"state": "queued"}, counts["queued"], "ok", "All queued tasks waiting to be worked (includes both Ready and Blocked tasks)."),
+            ("ready", "Ready", {"state": "queued", "ready_only": 1}, counts["waiting"], "ok", "Queued tasks whose parent dependencies are all verified and can be claimed immediately by an idle agent."),
+            ("blocked", "Blocked", {"state": "queued", "blocked_only": 1}, counts["blocked"], "bad", "Queued tasks waiting on one or more parent dependency tasks to be verified before they can run."),
+            ("running", "Running", {"state": "running"}, counts["running"], "ok", "Tasks currently claimed and being executed by an active worker agent."),
+            ("awaiting", "Awaiting verification", {"state": "completed"}, counts["completed"], "bad", "Tasks completed by an agent and waiting for the orchestrator to verify their results."),
+            ("verified", "Verified", {"state": "verified"}, counts["verified"], "ok", "Tasks whose results passed orchestrator verification, are indexed in ChromaDB, and contribute to the final report."),
+            ("incomplete", "Incomplete", {"state": "incomplete"}, counts["incomplete"], "", "Transient marker for a completed task judged partially done while waiting to be requeued or replaced."),
+            ("failed", "Failed", {"state": "failed"}, counts["failed"], "bad", "Terminal state for tasks that exhausted max_requeues (and were superseded by rewrite sub-tasks) or are permanently blocked."),
+            ("removed", "Removed", {"state": "removed"}, counts["removed"], "", "Tasks manually ended from the dashboard or rejected by the orchestrator."),
         ]
         stat_cells = "".join(
-            f"<a class='sw-stat{(' active' if key == current_filter else '')}' href='{_qs(**kw)}'>"
+            f"<a class='sw-stat{(' active' if key == current_filter else '')}' href='{_qs(**kw)}'"
+            f" title='{_escape(desc)}' data-tooltip='{_escape(desc)}'>"
             f"<span class='sw-stat-label'>{label}</span><span class='sw-stat-value {cls}'>{n}</span></a>"
-            for key, label, kw, n, cls in stat_defs
+            for key, label, kw, n, cls, desc in stat_defs
         )
         return _base_html("queue") + (
             f"<div class='sw-layout'>"
@@ -415,15 +463,24 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
         )
         status = _pill(rs.status)
         report_ctl = (
-            f" <a href='/report' class='sw-btn'>View report</a>"
+            f" <a href='/report' class='sw-btn'>View report</a> <a href='/report/download' class='sw-btn'>Download report</a>"
             if rs.final_report
             else " <span class='dim'>no report yet</span>"
+        )
+        paper_ctl = (
+            f" <a href='/paper' class='sw-btn'>View paper</a> <a href='/paper/download' class='sw-btn sw-btn-primary'>Download paper</a>"
+            if rs.final_paper
+            else (
+                " <form class='sw-form' method='post' action='/create-paper'><button class='sw-btn sw-btn-primary'>Create research paper</button></form>"
+                if _has_report_source(rs)
+                else ""
+            )
         )
         return _base_html("run") + (
             f"<div class='sw-card'><h1>Run {status}</h1>"
             f"<p><b>Question:</b> {_escape(rs.question or '-')}</p>"
             f"<p><b>Started:</b> {_escape(rs.started_at or '-')}</p>"
-            f"<p>{publish}{end_run}{report_ctl}</p></div>"
+            f"<p>{publish}{end_run}{report_ctl}{paper_ctl}</p></div>"
         ) + _end_html()
 
     @app.post("/publish-report")
@@ -479,10 +536,243 @@ def build_app(store: TaskStore, vectors: VectorStore | None, budget: Budget, art
     def report(request: Request) -> str:
         rs = store.get_run()
         body = rs.final_report or "<p class='sw-empty'>No final report yet.</p>"
+        download_btn = (
+            " <a href='/report/download' class='sw-btn'>Download Markdown (.md)</a>"
+            if rs.final_report
+            else ""
+        )
+        paper_btn = (
+            " <a href='/paper' class='sw-btn'>View Research Paper</a> <form class='sw-form' method='post' action='/create-paper'><button class='sw-btn'>Re-create Paper</button></form>"
+            if rs.final_paper
+            else (
+                " <form class='sw-form' method='post' action='/create-paper'><button class='sw-btn sw-btn-primary'>Create research paper</button></form>"
+                if _has_report_source(rs)
+                else ""
+            )
+        )
         return _base_html("report") + (
-            f"<div class='sw-card'><h1>Final Report</h1>"
+            f"<div class='sw-card'><div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:.75rem; flex-wrap:wrap; gap:.5rem'>"
+            f"<h1>Final Report</h1><div style='display:flex; gap:.5rem; align-items:center'>{paper_btn}{download_btn}</div></div>"
             f"<pre class='result'>{_escape(rs.final_report or '')}</pre>{'' if rs.final_report else body}</div>"
         ) + _end_html()
+
+    @app.get("/report/download")
+    def report_download() -> Response:
+        rs = store.get_run()
+        if not rs.final_report:
+            raise HTTPException(status_code=404, detail="No report available yet")
+        return Response(
+            content=rs.final_report.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="report.md"'},
+        )
+
+    paper_job: dict = {
+        "running": False,
+        "stage": "idle",
+        "message": "",
+        "error": None,
+        "activity": [],
+    }
+
+    def _record_paper_progress(stage: str, message: str, partial_md: str | None = None) -> None:
+        from datetime import datetime, timezone
+
+        ts = datetime.now(timezone.utc).isoformat()
+        paper_job["stage"] = stage
+        paper_job["message"] = message
+        paper_job["activity"].append({"ts": ts, "stage": stage, "message": message})
+        if len(paper_job["activity"]) > 100:
+            paper_job["activity"] = paper_job["activity"][-100:]
+        if partial_md and partial_md.strip():
+            store.save_paper(partial_md)
+
+    @app.post("/create-paper")
+    def create_paper() -> RedirectResponse:
+        import threading
+
+        rs = store.get_run()
+        report_text = rs.final_report or ""
+        if not report_text.strip():
+            for p in (Path("report.md"), Path(artefacts_path) / "report.md", Path("runs/01/report.md")):
+                if p.is_file():
+                    try:
+                        report_text = p.read_text(encoding="utf-8")
+                        break
+                    except Exception:
+                        pass
+        if not report_text.strip():
+            tasks = store.get_tasks(["verified"])
+            if tasks:
+                report_text = store.format_report(tasks, question=rs.question)
+        if not report_text.strip():
+            raise HTTPException(status_code=400, detail="No final report available to create a research paper from.")
+
+        if paper_job["running"]:
+            return RedirectResponse("/paper", status_code=303)
+
+        has_live_llm = llm is not None and (
+            bool(getattr(getattr(llm, "config", None), "api_key", ""))
+            or bool(getattr(getattr(llm, "cfg", None), "api_key", ""))
+        )
+
+        paper_job["running"] = True
+        paper_job["error"] = None
+        paper_job["activity"] = []
+        _record_paper_progress("start", "Starting agentic paper generation loop...")
+
+        def _worker() -> None:
+            try:
+                paper_text = generate_research_paper(
+                    report_text,
+                    question=rs.question,
+                    llm=llm,
+                    store=store,
+                    vectors=vectors,
+                    artefacts_path=artefacts_path,
+                    on_progress=_record_paper_progress,
+                )
+                store.save_paper(paper_text)
+                _record_paper_progress("done", f"Research paper ready ({len(paper_text)} chars)")
+            except Exception as exc:  # noqa: BLE001
+                paper_job["error"] = f"{type(exc).__name__}: {exc}"
+                _record_paper_progress("error", f"Failed: {type(exc).__name__}: {exc}")
+            finally:
+                paper_job["running"] = False
+
+        if has_live_llm:
+            threading.Thread(target=_worker, daemon=True).start()
+        else:
+            _worker()
+
+        return RedirectResponse("/paper", status_code=303)
+
+    @app.get("/paper/api")
+    def paper_api() -> Response:
+        rs = store.get_run()
+        return Response(
+            json.dumps(
+                {
+                    "running": paper_job["running"],
+                    "stage": paper_job["stage"],
+                    "message": paper_job["message"],
+                    "error": paper_job["error"],
+                    "activity": paper_job["activity"],
+                    "paper": rs.final_paper or "",
+                }
+            ),
+            media_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/paper", response_class=HTMLResponse)
+    def paper(request: Request) -> str:
+        rs = store.get_run()
+        paper_md = rs.final_paper
+        is_running = paper_job["running"]
+        pill = (
+            "<span id='paper-pill' class='pill ok'>generating...</span>"
+            if is_running
+            else (
+                "<span id='paper-pill' class='pill bad'>error</span>"
+                if paper_job["error"]
+                else ("<span id='paper-pill' class='pill ok'>ready</span>" if paper_md else "<span id='paper-pill'></span>")
+            )
+        )
+        btn_label = "Generating paper..." if is_running else ("Re-generate paper" if paper_md else "Create Research Paper")
+        btn_disabled = "disabled style='opacity:.6;cursor:wait'" if is_running else ""
+        actions = (
+            f"<div style='display:flex; gap:.5rem; align-items:center'>"
+            f"{'<a id=\"paper-dl\" href=\"/paper/download\" class=\"sw-btn sw-btn-primary\">Download Paper (.md)</a>' if paper_md else '<a id=\"paper-dl\" href=\"/paper/download\" class=\"sw-btn sw-btn-primary\" style=\"display:none\">Download Paper (.md)</a>'}"
+            f"<form class='sw-form' method='post' action='/create-paper'><button id='paper-gen-btn' class='sw-btn{' sw-btn-primary' if not paper_md else ''}' {btn_disabled}>{btn_label}</button></form>"
+            f"<a href='/report' class='sw-btn'>View Report</a>"
+            f"</div>"
+            if (paper_md or is_running or _has_report_source(rs))
+            else "<span class='dim'>Generate or publish a final report first</span>"
+        )
+        log_rows = "".join(
+            f"<div class='line'><code>{_escape(r['ts'])[11:19]}</code> <b>{_escape(r['stage'])}</b> {_escape(r['message'])}</div>"
+            for r in paper_job["activity"]
+        ) or "<div class='sw-empty'>Click 'Create Research Paper' or 'Re-generate paper' to run the agentic loop.</div>"
+        show_log = "block" if (is_running or paper_job["activity"]) else "none"
+        activity_card = (
+            f"<div id='paper-log-card' class='sw-card' style='display:{show_log}'>"
+            f"<h3>Paper Agent Live Activity <small id='paper-live-msg'>{_escape(paper_job['message'])}</small></h3>"
+            f"<div id='paper-log' class='view' style='max-height:240px'>{log_rows}</div></div>"
+        )
+        body = (
+            f"<pre id='paper-body' class='result'>{_escape(paper_md or '')}</pre>"
+            if (paper_md or is_running)
+            else "<div id='paper-empty' class='sw-empty'>No research paper generated yet. Click 'Create Research Paper' to compile the final report into a publication-grade paper.</div><pre id='paper-body' class='result' style='display:none'></pre>"
+        )
+        script = """
+        <script>
+        function esc(s) {
+          return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#x27;');
+        }
+        function pollPaper() {
+          fetch('/paper/api').then(r=>r.json()).then(d=>{
+            var pill = document.getElementById('paper-pill');
+            var btn = document.getElementById('paper-gen-btn');
+            var dl = document.getElementById('paper-dl');
+            var logCard = document.getElementById('paper-log-card');
+            var logBox = document.getElementById('paper-log');
+            var liveMsg = document.getElementById('paper-live-msg');
+            var body = document.getElementById('paper-body');
+            var empty = document.getElementById('paper-empty');
+            if (pill) {
+              if (d.running) { pill.className='pill ok'; pill.textContent='generating...'; }
+              else if (d.error) { pill.className='pill bad'; pill.textContent='error'; }
+              else if (d.paper) { pill.className='pill ok'; pill.textContent='ready'; }
+            }
+            if (btn) {
+              if (d.running) {
+                btn.disabled = true;
+                btn.textContent = 'Generating paper...';
+                btn.style.opacity = '0.6';
+                btn.style.cursor = 'wait';
+              } else {
+                btn.disabled = false;
+                btn.textContent = d.paper ? 'Re-generate paper' : 'Create Research Paper';
+                btn.style.opacity = '1';
+                btn.style.cursor = 'pointer';
+              }
+            }
+            if (dl && d.paper) { dl.style.display = 'inline-block'; }
+            if (d.activity && d.activity.length > 0 && logCard && logBox) {
+              logCard.style.display = 'block';
+              logBox.innerHTML = d.activity.map(function(r){
+                return '<div class="line"><code>'+esc((r.ts||'').slice(11,19))+'</code> <b>'+esc(r.stage||'')+'</b> '+esc(r.message||'')+'</div>';
+              }).join('');
+              logBox.scrollTop = logBox.scrollHeight;
+            }
+            if (liveMsg) { liveMsg.textContent = d.running ? ('— ' + (d.message||'')) : ''; }
+            if (d.paper && body) {
+              if (empty) empty.style.display = 'none';
+              body.style.display = 'block';
+              body.textContent = d.paper;
+            }
+          }).catch(function(){});
+        }
+        setInterval(pollPaper, 2000);
+        </script>
+        """
+        return _base_html("paper") + (
+            f"{activity_card}"
+            f"<div class='sw-card'><div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:.75rem; flex-wrap:wrap; gap:.5rem'>"
+            f"<h1>Research Paper {pill}</h1>{actions}</div>{body}</div>"
+        ) + _end_html() + script
+
+    @app.get("/paper/download")
+    def paper_download() -> Response:
+        rs = store.get_run()
+        if not rs.final_paper:
+            raise HTTPException(status_code=404, detail="No research paper available yet")
+        return Response(
+            content=rs.final_paper.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="paper.md"'},
+        )
 
     @app.post("/set-priority")
     def set_priority(id: int = Form(...), priority: int = Form(0)) -> RedirectResponse:

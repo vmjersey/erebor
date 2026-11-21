@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 
-from swarm.agent_loop import AgentHarness
-from swarm.config import AgentConfig, LLMConfig
-from swarm.llm import LLMConnectionError
+from erebor.agent_loop import AgentHarness
+from erebor.config import AgentConfig, LLMConfig
+from erebor.llm import LLMConnectionError
 
 
 class _FakeClient:
@@ -65,15 +65,15 @@ def test_generic_task_error_still_marks_failed():
     assert _bool("mark_failed", calls)
     assert not _bool("submit_result", calls)
 def test_work_uses_per_type_system_prompt():
-    from swarm.config import AgentType
-    from swarm.prompts import AGENT_SYSTEM
+    from erebor.config import AgentType
+    from erebor.prompts import AGENT_SYSTEM
 
     cfg = AgentConfig(llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"))
     cfg.agent_types = [AgentType(id="research", name="Research", description="d",
                                  system_prompt="TYPE_SPECIFIC: be thorough and cite sources.")]
     harness = AgentHarness(cfg, name="test", workdir="/tmp/opencode")
 
-    from swarm.llm import ChatResult
+    from erebor.llm import ChatResult
 
     captured = {}
 
@@ -116,8 +116,8 @@ def test_agent_identity_not_corrupted_by_persist_agent_id(tmp_path):
 
 
 def test_work_appends_assistant_result_and_preserves_long_draft():
-    from swarm.config import AgentType
-    from swarm.llm import ChatResult
+    from erebor.config import AgentType
+    from erebor.llm import ChatResult
 
     cfg = AgentConfig(llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"))
     cfg.agent_types = [AgentType(id="research", name="Research", description="d", system_prompt="")]
@@ -161,8 +161,8 @@ def test_work_appends_assistant_result_and_preserves_long_draft():
 
 def test_work_final_turn_disables_reasoning_fallback():
     from types import SimpleNamespace
-    from swarm.config import AgentType
-    from swarm.llm import ChatResult
+    from erebor.config import AgentType
+    from erebor.llm import ChatResult
 
     cfg = AgentConfig(llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"))
     cfg.agent_types = [AgentType(id="research", name="Research", description="d", system_prompt="")]

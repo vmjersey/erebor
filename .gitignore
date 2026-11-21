@@ -8,5 +8,5 @@ __pycache__/
 vector_store/
 *.log
 audit.jsonl
-swarm.db
+erebor.db
 *.egg-info

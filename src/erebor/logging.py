@@ -52,7 +52,7 @@ class AuditLog:
 
 
 def setup_logging(file: str | None, level: str = "INFO") -> logging.Logger:
-    logger = logging.getLogger("swarm")
+    logger = logging.getLogger("erebor")
     logger.setLevel(level.upper())
     formatter = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
     global _LOG_FILE
@@ -78,4 +78,4 @@ def setup_logging(file: str | None, level: str = "INFO") -> logging.Logger:
 
 
 def get_logger() -> logging.Logger:
-    return logging.getLogger("swarm")
+    return logging.getLogger("erebor")

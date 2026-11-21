@@ -122,6 +122,26 @@ class ChatToolCall:
     arguments: dict[str, Any]
 
 
+def _parse_tool_args(raw: str) -> dict[str, Any]:
+    """Parse tool-call JSON arguments, salvaging truncated JSON strings if output hit max_tokens."""
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:  # noqa: BLE001
+        pass
+    # Try closing an unterminated string/object (common when long write_section hits token limit)
+    for suffix in ('"}', '"\n}', '"]}'):
+        try:
+            parsed = json.loads(raw + suffix)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:  # noqa: BLE001
+            pass
+    return {}
+
+
 @dataclass
 class ChatResult:
     content: str
@@ -133,10 +153,8 @@ class ChatResult:
         content = getattr(msg, "content", None) or ""
         calls: list[ChatToolCall] = []
         for tc in getattr(msg, "tool_calls", None) or []:
-            try:
-                args = json.loads(getattr(tc.function, "arguments", "{}") or "{}")
-            except Exception:  # noqa: BLE001
-                args = {}
+            raw_args = getattr(tc.function, "arguments", "{}") or "{}"
+            args = _parse_tool_args(raw_args)
             calls.append(ChatToolCall(id=tc.id, name=tc.function.name, arguments=args))
         return cls(content=content, tool_calls=calls)
 

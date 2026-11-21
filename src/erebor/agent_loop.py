@@ -17,7 +17,7 @@ import time
 
 from .agents import spec_for
 from .client import (
-    SwarmClient,
+    EreborClient,
     UsageReporter,
     _loads,
     call_tool_sync,
@@ -55,39 +55,39 @@ class AgentHarness:
         self._agent_id: int | None = None
 
     def _identity_path(self) -> str:
-        return os.path.join(self.workdir, ".swarm_agent_id")
+        return os.path.join(self.workdir, ".erebor_agent_id")
 
     def _persist_agent_id(self, agent_id: int | None) -> None:
         """Record the daemon-assigned numeric id alongside the uid in the identity file."""
-        persist_uid(self.workdir, ".swarm_agent_id", self.agent_uid, agent_id)
+        persist_uid(self.workdir, ".erebor_agent_id", self.agent_uid, agent_id)
 
     def _load_or_create_identity(self) -> str:
         """Return the agent's persistent unique id, anchored to its run directory.
 
-        Read/creates {workdir}/.swarm_agent_id so a restarted agent launched from the
+        Read/creates {workdir}/.erebor_agent_id so a restarted agent launched from the
         same directory keeps the same id (and thus the same daemon agent row).
         """
-        return load_or_create_uid(self.workdir, ".swarm_agent_id")
+        return load_or_create_uid(self.workdir, ".erebor_agent_id")
 
     def _ping_llm(self) -> None:
         """Report LLM reachability once at startup (non-fatal)."""
         if not self.cfg.llm.api_key:
             console(
-                f"swarm-agent {self.name}: no LLM api_key configured ({self.cfg.llm.base_url}); "
+                f"erebor-agent {self.name}: no LLM api_key configured ({self.cfg.llm.base_url}); "
                 "using placeholder results (set api_key for real research)"
             )
             return
         try:
             self.llm.ping(timeout=min(8.0, max(3.0, self.cfg.llm.timeout / 4)))
-            console(f"swarm-agent {self.name}: LLM reachable at {self.cfg.llm.base_url} ({self.cfg.llm.model})")
+            console(f"erebor-agent {self.name}: LLM reachable at {self.cfg.llm.base_url} ({self.cfg.llm.model})")
         except LLMConnectionError as exc:
             console(
-                f"swarm-agent {self.name}: WARNING — cannot reach LLM at {exc.base_url}; "
+                f"erebor-agent {self.name}: WARNING — cannot reach LLM at {exc.base_url}; "
                 "agents will fail tasks until it is back up"
             )
             log.warning("agent %s could not reach LLM at startup: %s", self.name, exc)
         except Exception as exc:  # noqa: BLE001
-            console(f"swarm-agent {self.name}: WARNING — LLM ping failed ({type(exc).__name__}: {exc})")
+            console(f"erebor-agent {self.name}: WARNING — LLM ping failed ({type(exc).__name__}: {exc})")
             log.warning("agent %s LLM ping failed: %s", self.name, exc)
 
     def stop(self) -> None:
@@ -97,13 +97,13 @@ class AgentHarness:
         self._stop = True
         self.usage.stop()
 
-    async def _act(self, c: SwarmClient, tid: int, stage: str, message: str = "", detail: str = "") -> None:
+    async def _act(self, c: EreborClient, tid: int, stage: str, message: str = "", detail: str = "") -> None:
         try:
             await c.tool("report_activity", task_id=tid, stage=stage, message=message, detail=detail)
         except Exception:  # noqa: BLE001
             pass
 
-    async def _save(self, c: SwarmClient, tid: int, name: str, content: str, kind: str = "text") -> None:
+    async def _save(self, c: EreborClient, tid: int, name: str, content: str, kind: str = "text") -> None:
         try:
             await c.tool("save_artefact", task_id=tid, name=name, content=content, kind=kind)
         except Exception:  # noqa: BLE001
@@ -165,7 +165,7 @@ class AgentHarness:
             parts.append(f"NOTE: this is follow-up #{claimed.get('followup_depth')} of task #{claimed.get('followup_of')}.")
         return "\n\n".join(parts)
 
-    async def _run_once(self, c: SwarmClient) -> bool:
+    async def _run_once(self, c: EreborClient) -> bool:
         claimed = _loads(await c.tool("claim_task", agent_id=self.agent_uid))
         if not (claimed and claimed.get("claimed")):
             return False
@@ -173,14 +173,14 @@ class AgentHarness:
         tid = task["id"]
         workdir = claimed.get("workdir")
         self._current_workdir = workdir
-        console(f"swarm-agent {self.name}: claimed #{tid} '{task['title']}' (workdir={workdir})")
+        console(f"erebor-agent {self.name}: claimed #{tid} '{task['title']}' (workdir={workdir})")
         log.info("agent %s claimed task %s (%s)", self.name, tid, task["title"])
         await self._act(c, tid, "claim", f"{self.name} claimed task", task["title"])
         ttl = float(claimed.get("lease_ttl", 240.0))
         self._start_lease(tid, ttl)
         resume = self._resume_context(claimed)
         if claimed.get("recovered"):
-            console(f"swarm-agent {self.name}: recovered #{tid} from a prior agent; resuming prior work")
+            console(f"erebor-agent {self.name}: recovered #{tid} from a prior agent; resuming prior work")
 
         # 2. search prior context
         context = []
@@ -203,20 +203,20 @@ class AgentHarness:
             await self._act(c, tid, "result", f"result ready ({len(result_text)} chars, {elapsed:.1f}s)", "")
             if self._stop:
                 # Closing with finished work in hand: hand it off as an artefact, don't mark complete.
-                console(f"swarm-agent {self.name}: closing; releasing #{tid} with work for another agent")
+                console(f"erebor-agent {self.name}: closing; releasing #{tid} with work for another agent")
             else:
                 resp = _loads(await c.tool("submit_result", task_id=tid, result=result_text))
                 if not (resp or {}).get("ok", True):
                     raise RuntimeError((resp or {}).get("error") or "submit_result rejected")
                 submitted = True
-                console(f"swarm-agent {self.name}: completed #{tid} in {elapsed:.1f}s")
+                console(f"erebor-agent {self.name}: completed #{tid} in {elapsed:.1f}s")
                 log.info("agent %s completed task %s", self.name, tid)
         except LLMConnectionError as exc:
-            console(f"swarm-agent {self.name}: LLM COMMUNICATION FAILED — cannot reach {exc.base_url}: {exc}")
+            console(f"erebor-agent {self.name}: LLM COMMUNICATION FAILED — cannot reach {exc.base_url}: {exc}")
             log.warning("agent %s could not reach LLM for task %s: %s", self.name, tid, exc)
             await self._act(c, tid, "error", f"LLM unreachable: {exc}")
         except Exception as exc:  # noqa: BLE001
-            console(f"swarm-agent {self.name}: FAILED #{tid}: {type(exc).__name__}: {exc}")
+            console(f"erebor-agent {self.name}: FAILED #{tid}: {type(exc).__name__}: {exc}")
             log.warning("agent %s failed task %s: %s", self.name, tid, exc)
             await self._act(c, tid, "error", f"{type(exc).__name__}: {exc}")
             await c.tool("mark_failed", task_id=tid, detail=str(exc)[:500])
@@ -228,7 +228,7 @@ class AgentHarness:
                 partial = draft if draft and draft.strip() else None
                 await c.tool("release_task", task_id=tid, actor=self.name, partial_result=partial)
                 await self._act(c, tid, "released", f"{self.name} released task for another agent")
-                console(f"swarm-agent {self.name}: released #{tid} (unfinished work saved, task requeued)")
+                console(f"erebor-agent {self.name}: released #{tid} (unfinished work saved, task requeued)")
         return True
 
     def _build_initial_messages(self, task: dict, context: list, resume: str = "") -> tuple[list[dict], list[dict]]:
@@ -245,7 +245,7 @@ class AgentHarness:
         return messages, tools
 
     async def _execute_tool_calls(
-        self, c: SwarmClient, tid: int, task: dict, result: str, tool_calls: list, messages: list[dict]
+        self, c: EreborClient, tid: int, task: dict, result: str, tool_calls: list, messages: list[dict]
     ) -> None:
         messages.append(
             {
@@ -263,18 +263,21 @@ class AgentHarness:
         )
         for tc in tool_calls:
             out = await self._run_llm_tool(c, tid, task, tc.name, tc.arguments)
-            await self._act(c, tid, "tool", f"{tc.name} -> {len(out)} chars")
-            console(f"  -> tool {tc.name}({json.dumps(tc.arguments)[:80]}) -> {len(out)} chars")
+            label = f"podman/{tc.name}" if tc.name == "execute" else tc.name
+            await self._act(c, tid, "tool", f"{label} -> {len(out)} chars")
+            console(f"  -> tool {label}({json.dumps(tc.arguments)[:80]}) -> {len(out)} chars")
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": out})
 
     async def _maybe_run_inline_code(
-        self, c: SwarmClient, tid: int, task: dict, result: str, messages: list[dict]
+        self, c: EreborClient, tid: int, task: dict, result: str, messages: list[dict]
     ) -> bool:
         code = self._extract_code(result)
         if not code:
             return False
         await self._save(c, tid, "main.py", code, "code")
-        run = await asyncio.to_thread(self.podman.run_script, code, task.get("required_agent_type"))
+        run = await asyncio.to_thread(
+            self.podman.run_script, code, task.get("required_agent_type"), self._current_workdir or self.workdir
+        )
         await self._save(c, tid, "exec_stdout.txt", run.stdout or "(no stdout)", "log")
         await self._save(c, tid, "exec_stderr.txt", run.stderr or "(no stderr)", "log")
         await self._act(c, tid, "exec", f"code exit={run.exit_code}", "")
@@ -284,7 +287,7 @@ class AgentHarness:
         )
         return True
 
-    async def _work(self, c: SwarmClient, task: dict, tid: int, context: list, resume: str = "") -> str:
+    async def _work(self, c: EreborClient, task: dict, tid: int, context: list, resume: str = "") -> str:
         """Ask the LLM to perform the task. Produced code is executed in a podman container.
         If no LLM api_key is configured, fall back to a deterministic local result so the
         pipeline still runs end-to-end (real research requires an api_key)."""
@@ -309,7 +312,7 @@ class AgentHarness:
         while iters < self.cfg.max_loop_iterations and tool_turns < max_tool_turns:
             if self._stop:
                 await self._act(c, tid, "stopped", "shutdown requested; stopping work early", "")
-                console(f"swarm-agent {self.name}: stopping work early (shutdown requested)")
+                console(f"erebor-agent {self.name}: stopping work early (shutdown requested)")
                 break
             attempts += 1
             t0 = time.time()
@@ -397,7 +400,7 @@ class AgentHarness:
             return result
         return final if (final or "").strip() else result
 
-    async def _run_llm_tool(self, c: SwarmClient, tid: int, task: dict, name: str, args: dict) -> str:
+    async def _run_llm_tool(self, c: EreborClient, tid: int, task: dict, name: str, args: dict) -> str:
         """Execute one LLM-requested tool call; returns a string for the model."""
         if name == "search_context":
             try:
@@ -418,7 +421,7 @@ class AgentHarness:
         except Exception as exc:  # noqa: BLE001
             return f"ERROR ({name}): {type(exc).__name__}: {exc}"
 
-    async def _llm_stream(self, c: SwarmClient, tid: int, messages: list) -> str:
+    async def _llm_stream(self, c: EreborClient, tid: int, messages: list) -> str:
         """Stream the LLM response and push transcript deltas to the daemon near-live."""
         q: queue.Queue = queue.Queue()
         holder: dict = {}
@@ -487,11 +490,11 @@ class AgentHarness:
                 # Second signal while already stopping: abort the current task now.
                 # Re-raise so KeyboardInterrupt/SIGTERM semantics propagate; the
                 # task is released (partial work saved) in _run_once's finally.
-                console(f"swarm-agent {self.name}: forced stop; aborting current task")
+                console(f"erebor-agent {self.name}: forced stop; aborting current task")
                 self._abort = True
                 raise KeyboardInterrupt
             self._stop = True
-            console(f"swarm-agent {self.name}: shutdown requested; finishing current task cleanly (press Ctrl-C again to abort)")
+            console(f"erebor-agent {self.name}: shutdown requested; finishing current task cleanly (press Ctrl-C again to abort)")
 
         try:
             signal.signal(signal.SIGTERM, _handler)
@@ -502,7 +505,7 @@ class AgentHarness:
     async def run_forever(self) -> None:
         self._install_signal_handlers()
         self._ping_llm()
-        async with SwarmClient(self.url).connect() as c:
+        async with EreborClient(self.url).connect() as c:
             reg = _loads(await c.tool(
                 "register_agent",
                 agent_type="generic",
@@ -516,7 +519,7 @@ class AgentHarness:
                 self._agent_id = reg["agent"].get("id")
                 self._persist_agent_id(self._agent_id)
             console(
-                f"swarm-agent {self.name}: connected to daemon at {self.url} "
+                f"erebor-agent {self.name}: connected to daemon at {self.url} "
                 f"[uid={self.agent_uid[:8]} id={self._agent_id} workdir={self.workdir}]"
             )
             log.info("agent %s connected to daemon at %s", self.name, self.url)
@@ -528,4 +531,4 @@ class AgentHarness:
                     await asyncio.sleep(0.1)
             self._stop_lease()
             self.usage.stop()
-            console(f"swarm-agent {self.name}: stopped")
+            console(f"erebor-agent {self.name}: stopped")

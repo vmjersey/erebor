@@ -3,8 +3,8 @@ from __future__ import annotations
 import openai
 import pytest
 
-from swarm.config import LLMConfig
-from swarm.llm import Budget, DEFAULT_PRICING, LLMClient, LLMConnectionError
+from erebor.config import LLMConfig
+from erebor.llm import Budget, DEFAULT_PRICING, LLMClient, LLMConnectionError
 
 
 def test_on_record_fires_once_per_call_with_deltas():

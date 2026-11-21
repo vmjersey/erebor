@@ -7,14 +7,14 @@ import time
 
 import pytest
 
-from swarm.client import SwarmClient, _loads
-from swarm.config import SwarmConfig
-from swarm.llm import Budget
-from swarm.logging import AuditLog
-from swarm.mcp_server import SwarmServer
-from swarm.orchestrator import Orchestrator
-from swarm.store.db import TaskStore
-from swarm.store.vectors import VectorStore
+from erebor.client import EreborClient, _loads
+from erebor.config import EreborConfig
+from erebor.llm import Budget
+from erebor.logging import AuditLog
+from erebor.mcp_server import EreborServer
+from erebor.orchestrator import Orchestrator
+from erebor.store.db import TaskStore
+from erebor.store.vectors import VectorStore
 
 
 def _mk_verify(verdict: str, note: str = "ok"):
@@ -42,7 +42,7 @@ def _free_port() -> int:
 def server_env(tmp_path):
     store = TaskStore(tmp_path / "t.db", audit=AuditLog(tmp_path / "audit.jsonl"))
     vectors = VectorStore(tmp_path / "vs", embedder=FakeEmbed())
-    server = SwarmServer(store, vectors, Budget())
+    server = EreborServer(store, vectors, Budget())
     port = _free_port()
 
     def _serve():
@@ -56,7 +56,7 @@ def server_env(tmp_path):
         try:
 
             async def _ping():
-                async with SwarmClient(f"http://127.0.0.1:{port}/mcp").connect():
+                async with EreborClient(f"http://127.0.0.1:{port}/mcp").connect():
                     pass
 
             asyncio.run(_ping())
@@ -82,12 +82,12 @@ def test_orchestrator_decomposes_question(server_env, tmp_path):
 
     async def _driver():
         _arm()
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)  # _create_work should decompose
-        async with SwarmClient(url).connect() as c:
-            return _loads(await c.resource("swarm://tasks")) or []
+        async with EreborClient(url).connect() as c:
+            return _loads(await c.resource("erebor://tasks")) or []
 
     tasks = asyncio.run(_driver())
     assert len(tasks) >= 3, f"expected decomposition, got {tasks}"
@@ -95,7 +95,7 @@ def test_orchestrator_decomposes_question(server_env, tmp_path):
 
 
 def test_decompose_fallback_no_llm():
-    orch = Orchestrator(SwarmConfig())
+    orch = Orchestrator(EreborConfig())
     sub = asyncio.run(orch._decompose_question("Is GNN the right tool for tabular data?"))
     assert len(sub) >= 3
     assert all(len(s) == 4 for s in sub)  # (title, description, agent_type, depends_on_refs)
@@ -103,8 +103,11 @@ def test_decompose_fallback_no_llm():
 
 
 def test_parse_decomposition():
-    orch = Orchestrator(SwarmConfig())
+    orch = Orchestrator(EreborConfig())
     text = (
+        "TYPE | TITLE | description | depends_on: #k\n"
+        "<think>Let's check N_{C/X} |_C -> N_{X/P^3} |_C = O_C(4)</think>\n"
+        "0 -> N_{C/X} |_C -> N_{C/P^3} |_C -> N_{X/P^3} |_C -> 0\n"
         "- research | Survey GNN methods | Find GNN approaches for tabular data. | depends_on: #2\n"
         "- synthesis | Draw conclusion | Synthesize an answer.\n"
         "- reviewer | Verify results | Check correctness | depends_on: #1,#2\n"
@@ -124,7 +127,7 @@ def test_parse_decomposition():
 
 
 def _make_decomposer():
-    from swarm.prompts import DECOMPOSE_SYSTEM, EXPAND_SYSTEM
+    from erebor.prompts import DECOMPOSE_SYSTEM, EXPAND_SYSTEM
 
     class _FakeDecomposer:
         def chat(self, messages):
@@ -151,7 +154,7 @@ def test_expansion_builds_dependency_tree_and_respects_ceiling(server_env):
     store = server_env["store"]
     _arm_running(store)
 
-    cfg = SwarmConfig()
+    cfg = EreborConfig()
     cfg.max_decomposition_tasks = 9
     cfg.max_decomposition_per_call = 3
     cfg.max_decomposition_depth = 10
@@ -160,13 +163,13 @@ def test_expansion_builds_dependency_tree_and_respects_ceiling(server_env):
         orch = Orchestrator(cfg, poll_interval=0.02)
         orch.url = url
         orch.llm = _make_decomposer()
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             for _ in range(6):
                 await orch._tick(c)
 
     asyncio.run(_driver())
     all_tasks = store.get_tasks()
-    # grew beyond the 3 roots but never past the ceiling
+    # grew beyond the 3 roots once tasks had findings, and never past the ceiling
     assert len(all_tasks) > 3
     assert len(all_tasks) <= 9
     # the DAG wired real dependencies (children depend on their batch siblings + parent)
@@ -193,10 +196,10 @@ def test_incomplete_verify_requeues_same_task_below_cap(server_env):
     t = _make_completed(store, title="Original incomplete task")
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)  # max_requeues default 3
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)  # max_requeues default 3
         orch.url = url
         orch._verify = _mk_verify("newtask", "missing the evidence section and a conclusion")
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
 
     asyncio.run(_driver())
@@ -221,7 +224,7 @@ def test_incomplete_verdicts_requeue_then_fail_and_replace(server_env):
     store = server_env["store"]
     orig = _make_completed(store, title="Original task")
 
-    cfg = SwarmConfig()
+    cfg = EreborConfig()
     cfg.max_requeues = 2  # -> requeue twice, then fail + replace on the 3rd verification failure
 
     async def _driver():
@@ -234,7 +237,7 @@ def test_incomplete_verdicts_requeue_then_fail_and_replace(server_env):
             store.transition(orig.id, "running", "tester")
             store.transition(orig.id, "completed", "agent")
 
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             # failures 1 & 2 requeue the same task; failure 3 hits the cap (fail + replace)
             for _ in range(3):
                 await orch._tick(c)
@@ -276,10 +279,10 @@ def test_all_verified_publishes_once(server_env):
     calls = {"n": 0}
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
         orch._decide_complete = _make_decision(calls, True)
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
             rs1 = store.get_run()
             await orch._tick(c)
@@ -307,10 +310,10 @@ def test_run_completes_with_permanently_blocked_dependent(server_env):
     calls = {"n": 0}
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
         orch._decide_complete = _make_decision(calls, True)
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
             return store.get_run()
 
@@ -334,12 +337,12 @@ def test_all_verified_no_judge_then_auto_publishes(server_env):
     calls = {"n": 0}
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
         orch.question = "Q?"
         orch._decomposed_question = "Q?"  # steady-state run: decomposition already happened
         orch._decide_complete = _make_decision(calls, False)  # judge says "more work needed"
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
             rs1 = store.get_run()
             await orch._tick(c)
@@ -363,7 +366,7 @@ def test_finalize_report_tool(server_env):
     _arm_running(store)
 
     async def _driver():
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             return _loads(await c.tool("finalize_report"))
 
     out = asyncio.run(_driver())
@@ -386,10 +389,10 @@ def test_verify_records_reason_history(server_env):
             return "INCOMPLETE: missing citations to back the claim"
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
         orch.llm = _FakeLLM()
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
 
     asyncio.run(_driver())
@@ -400,7 +403,7 @@ def test_verify_records_reason_history(server_env):
 
 
 def test_result_snippet_keeps_head_and_tail():
-    orch = Orchestrator(SwarmConfig())
+    orch = Orchestrator(EreborConfig())
     short = "short result"
     assert orch._result_snippet(short) == short
     # a long result keeps both its head and its closing tail (never just the head)
@@ -412,7 +415,7 @@ def test_result_snippet_keeps_head_and_tail():
 
 
 def test_parse_verdict_extracts_reason():
-    orch = Orchestrator(SwarmConfig())
+    orch = Orchestrator(EreborConfig())
     assert orch._parse_verdict("INCOMPLETE: missing citations") == ("newtask", "missing citations")
     assert orch._parse_verdict("INCOMPLETE: missing citations and a conclusion")[0] == "newtask"
     assert orch._parse_verdict("INCORRECT: wrong numbers") == ("requeue", "wrong numbers")
@@ -436,12 +439,12 @@ def test_verify_records_orchestrator_activity(server_env):
     t = _make_completed(server_env["store"])
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
-        async with SwarmClient(url).connect() as c:
-            tasks = _loads(await c.resource("swarm://tasks")) or []
+        async with EreborClient(url).connect() as c:
+            tasks = _loads(await c.resource("erebor://tasks")) or []
             detail = _loads(await c.tool("get_task_detail", task_id=t.id))
             return tasks, detail
 
@@ -459,7 +462,7 @@ def test_verify_retries_on_transient_error(server_env):
     t = _make_completed(store)
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
         calls = {"n": 0}
 
@@ -470,10 +473,10 @@ def test_verify_retries_on_transient_error(server_env):
             return ("verified", "ok")
 
         orch._verify = flaky_verify
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)  # first: raises -> not marked seen, stays completed
         first_state = store.get_task(t.id).state
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)  # second: succeeds -> verified
         second_state = store.get_task(t.id).state
         return first_state, second_state, calls["n"]
@@ -490,7 +493,7 @@ def test_requeue_cap_marks_task_failed(server_env):
     store = server_env["store"]
     orig = _make_completed(store, title="Requeue cap task")
 
-    cfg = SwarmConfig()
+    cfg = EreborConfig()
     cfg.max_requeues = 2
 
     def _recomplete(tid):
@@ -503,7 +506,7 @@ def test_requeue_cap_marks_task_failed(server_env):
         orch.url = url
         orch._verify = _mk_verify("requeue", "still incorrect")
 
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             # 1st completion: count 0 < 2 -> requeued (count 1)
             await orch._tick(c)
             assert store.get_task(orig.id).requeue_count == 1
@@ -531,13 +534,13 @@ def test_failed_task_requeued_below_cap(server_env):
     store = server_env["store"]
     t = store.add_task("Flaky", "desc", None, 0, "failed", "agent")
 
-    cfg = SwarmConfig()
+    cfg = EreborConfig()
     cfg.max_requeues = 2
 
     async def _driver():
         orch = Orchestrator(cfg, poll_interval=0.05)
         orch.url = url
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
 
     asyncio.run(_driver())
@@ -555,13 +558,13 @@ def test_failed_task_requeue_capped(server_env):
     store.incr_requeue_count(t.id)
     store.incr_requeue_count(t.id)  # already at the cap
 
-    cfg = SwarmConfig()
+    cfg = EreborConfig()
     cfg.max_requeues = 2
 
     async def _driver():
         orch = Orchestrator(cfg, poll_interval=0.05)
         orch.url = url
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
 
     asyncio.run(_driver())
@@ -580,7 +583,7 @@ def test_requeue_cap_rewrites_and_splits(server_env):
     dependent = store.add_task("Dependent", "uses output", None, 0, "queued", "o")
     store.add_dependencies(dependent.id, [orig.id])
 
-    cfg = SwarmConfig()
+    cfg = EreborConfig()
     cfg.max_requeues = 1
 
     def _recomplete(tid):
@@ -597,7 +600,7 @@ def test_requeue_cap_rewrites_and_splits(server_env):
             ("Part A", "Produce part A.", "research", set()),
             ("Part B", "Produce part B.", "research", {1}),
         ]
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)  # requeue -> count 1 (== max)
             assert store.get_task(orig.id).requeue_count == 1
             _recomplete(orig.id)
@@ -624,7 +627,7 @@ def test_requeue_cap_giveup_no_llm_fallback(server_env):
     store = server_env["store"]
     orig = _make_completed(store, title="Fallback task")
 
-    cfg = SwarmConfig()
+    cfg = EreborConfig()
     cfg.max_requeues = 1
 
     def _recomplete(tid):
@@ -638,7 +641,7 @@ def test_requeue_cap_giveup_no_llm_fallback(server_env):
         orch._verify = _mk_verify("requeue", "still unclear")
         # no LLM configured -> _rewrite_task returns [] -> single fallback rewrite
         assert orch.llm is None
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
             _recomplete(orig.id)
             await orch._tick(c)
@@ -658,7 +661,7 @@ def test_rewrite_bounded_by_followup_depth(server_env):
     orig = store.add_task("Orig", "d", None, 10, "completed", "agent", followup_of=parent.id)
     store.set_result(orig.id, "A real, sufficiently detailed result body.")
 
-    cfg = SwarmConfig()
+    cfg = EreborConfig()
     cfg.max_requeues = 1
     cfg.max_followup_depth = 1  # orig has followup_depth 1 -> at the cap, no rewrite
 
@@ -672,7 +675,7 @@ def test_rewrite_bounded_by_followup_depth(server_env):
         orch.url = url
         orch._verify = _mk_verify("requeue", "still incorrect")
         orch._rewrite_task = lambda t, reasons: [("R", "rewrite", "research", set())]
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)  # requeue -> count 1
             _recomplete(orig.id)
             await orch._tick(c)  # give up; rewrite skipped at depth cap
@@ -690,14 +693,14 @@ def test_crash_loop_giveup_rewrites(server_env):
     store.incr_requeue_count(t.id)
     store.incr_requeue_count(t.id)  # at the cap
 
-    cfg = SwarmConfig()
+    cfg = EreborConfig()
     cfg.max_requeues = 2
 
     async def _driver():
         orch = Orchestrator(cfg, poll_interval=0.05)
         orch.url = url
         orch._rewrite_task = lambda task, reasons: [("Redo", "Redo it.", "research", set())]
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
 
     asyncio.run(_driver())
@@ -715,11 +718,11 @@ def test_orchestrator_heartbeats_while_verifying(server_env):
     store.register_agent("orchestrator", "orchestrator", pid=1, workdir="/tmp", hostname="h", uid=uid)
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
         orch.agent_uid = uid
         orch._verify = _mk_verify("verified", "ok")
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
 
     asyncio.run(_driver())
@@ -742,14 +745,14 @@ def test_incomplete_verify_fails_then_rewires_dependents(server_env):
     dep2 = store.add_task("Dependent2", "depends on both", None, 0, "queued", "o")
     store.add_dependencies(dep2.id, [orig.id, other.id])
 
-    cfg = SwarmConfig()
+    cfg = EreborConfig()
     cfg.max_requeues = 2  # -> 3rd INCOMPLETE verdict fails the task and rewires its dependents
 
     async def _driver():
         orch = Orchestrator(cfg, poll_interval=0.05)
         orch.url = url
         orch._verify = _mk_verify("newtask", "missing the evidence section and a conclusion")
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             for _ in range(3):
                 await orch._tick(c)
                 cur = store.get_task(orig.id)
@@ -776,7 +779,7 @@ def test_incomplete_verify_fails_then_rewires_dependents(server_env):
 
 def test_followup_rewires_dependents_even_in_large_queue(server_env):
     """Regression: dependents must be re-wired even when they fall outside the top-500
-    tasks returned by swarm://tasks. The re-wire uses a direct dependents lookup."""
+    tasks returned by erebor://tasks. The re-wire uses a direct dependents lookup."""
     port = server_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
     store = server_env["store"]
@@ -788,14 +791,14 @@ def test_followup_rewires_dependents_even_in_large_queue(server_env):
     store.add_dependencies(dep.id, [orig.id])
     assert dep.id > 500
 
-    cfg = SwarmConfig()
+    cfg = EreborConfig()
     cfg.max_requeues = 2  # -> 3rd INCOMPLETE verdict fails the task and rewires dependents
 
     async def _driver():
         orch = Orchestrator(cfg, poll_interval=0.05)
         orch.url = url
         orch._verify = _mk_verify("newtask", "incomplete")
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             for _ in range(3):
                 await orch._tick(c)
                 cur = store.get_task(orig.id)
@@ -813,7 +816,7 @@ def test_followup_rewires_dependents_even_in_large_queue(server_env):
 
 
 def test_verify_truncates_snippet():
-    orch = Orchestrator(SwarmConfig())
+    orch = Orchestrator(EreborConfig())
     captured = {}
 
     class FakeLLM:
@@ -839,7 +842,7 @@ def test_verify_truncates_snippet():
 
 
 def test_judge_enforces_deadline_returns_requeue():
-    orch = Orchestrator(SwarmConfig())
+    orch = Orchestrator(EreborConfig())
     stop = threading.Event()
 
     class FakeLLM:
@@ -862,7 +865,7 @@ def test_judge_enforces_deadline_returns_requeue():
     assert "timed out" in note
 
 def test_decompose_prompt_types_strict_and_valid():
-    from swarm.prompts.orchestrator import (
+    from erebor.prompts.orchestrator import (
         AGENT_CAPABILITIES,
         APPROVE_SYSTEM,
         DECOMPOSE_SYSTEM,
@@ -898,7 +901,7 @@ def test_decompose_prompt_types_strict_and_valid():
 
 
 def test_verify_prompt_contract_parses_exact_format():
-    from swarm.prompts.orchestrator import AGENT_CAPABILITIES, VERIFY_SYSTEM
+    from erebor.prompts.orchestrator import AGENT_CAPABILITIES, VERIFY_SYSTEM
     assert "VERIFIED" in VERIFY_SYSTEM and "INCOMPLETE" in VERIFY_SYSTEM and "INCORRECT" in VERIFY_SYSTEM
     assert AGENT_CAPABILITIES in VERIFY_SYSTEM
     assert "Do NOT penalize an agent" in VERIFY_SYSTEM
@@ -911,7 +914,7 @@ def test_verify_prompt_contract_parses_exact_format():
 
 
 def test_verify_includes_agent_type_and_clarified_distinguishes_verdicts():
-    orch = Orchestrator(SwarmConfig())
+    orch = Orchestrator(EreborConfig())
     captured = {}
 
     class _FakeLLM:
@@ -951,9 +954,9 @@ def test_tick_line_deduped_and_question_announced_once(server_env, capsys):
     task = store.add_task("T", "desc", None, 0, "queued", "o")
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await c.tool("start_run", question="Resolve the VHC")
             await orch._tick(c)
             await orch._tick(c)               # unchanged -> no second tick line
@@ -978,10 +981,10 @@ def test_externally_requeued_task_reverified_when_completed_again(server_env):
     t = _make_completed(store, title="ReverifyMe")
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
         orch._verify = _mk_verify("verified", "ok")
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
             assert store.get_task(t.id).state == "verified"
             # Externally move back to queued -> running -> completed and tick between transitions
@@ -1006,7 +1009,7 @@ def test_incomplete_verdict_seeds_resume_context_while_incorrect_clears_it(serve
     store.set_result(t_bad.id, "Wrong output that should be discarded on INCORRECT.")
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
 
         async def _verify_by_id(task):
@@ -1015,7 +1018,7 @@ def test_incomplete_verdict_seeds_resume_context_while_incorrect_clears_it(serve
             return ("requeue", "wrong approach")
 
         orch._verify = _verify_by_id
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
 
     asyncio.run(_driver())
@@ -1028,7 +1031,7 @@ def test_incomplete_verdict_seeds_resume_context_while_incorrect_clears_it(serve
 
 
 def test_decide_complete_and_report_intro_receive_verified_findings(server_env):
-    from swarm.prompts import DECIDE_COMPLETE_SYSTEM, REPORT_INTRO_SYSTEM
+    from erebor.prompts import DECIDE_COMPLETE_SYSTEM, REPORT_INTRO_SYSTEM
 
     port = server_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
@@ -1052,10 +1055,10 @@ def test_decide_complete_and_report_intro_receive_verified_findings(server_env):
             return ""
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
         orch.llm = _FakeLLM()  # type: ignore[assignment]
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
 
     asyncio.run(_driver())
@@ -1068,7 +1071,7 @@ def test_decide_complete_and_report_intro_receive_verified_findings(server_env):
 
 
 def test_expand_topic_includes_existing_plan_titles_and_prior_findings():
-    orch = Orchestrator(SwarmConfig())
+    orch = Orchestrator(EreborConfig())
     orch.question = "How do transformers scale?"
     captured = {}
 
@@ -1091,7 +1094,7 @@ def test_expand_topic_includes_existing_plan_titles_and_prior_findings():
 
 
 def test_approve_rejects_exact_duplicate_and_passes_context():
-    orch = Orchestrator(SwarmConfig())
+    orch = Orchestrator(EreborConfig())
     orch.question = "Main question?"
     captured = {}
 
@@ -1136,11 +1139,11 @@ def test_parse_decomposition_strips_trailing_pipe_and_create_batch_rewrites_refs
     for i in range(30):
         store.add_task(f"Seed {i}", "seed", None, 0, "queued", "o")
 
-    orch = Orchestrator(SwarmConfig())
+    orch = Orchestrator(EreborConfig())
     orch.url = url
 
     async def _driver():
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._create_batch(c, parsed, parent=3)
 
     asyncio.run(_driver())
@@ -1185,10 +1188,10 @@ def test_empty_judge_output_does_not_wipe_task_or_increment_requeue(server_env):
             return "VERIFIED: looks good"
 
     async def _driver():
-        orch = Orchestrator(SwarmConfig(), poll_interval=0.05)
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
         orch.llm = _FlakyJudgeLLM()  # type: ignore[assignment]
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await orch._tick(c)
             mid = store.get_task(t.id)
             assert mid.state == "completed"

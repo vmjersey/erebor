@@ -2,7 +2,7 @@
 
 It only manages the queue. It reacts to `proposed` and `completed` tasks, checks for
 duplication via the vector store, handles failures, decides when the run is finished, and
-publishes the final report. Agents are launched independently via `swarm agent`.
+publishes the final report. Agents are launched independently via `erebor agent`.
 """
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ import socket
 import time
 from typing import Any, Callable
 
-from .client import SwarmClient, UsageReporter, _loads, load_or_create_uid, normalize_workdir
-from .config import AgentType, SwarmConfig
+from .client import EreborClient, UsageReporter, _loads, load_or_create_uid, normalize_workdir
+from .config import AgentType, EreborConfig
 from .llm import Budget, LLMClient
 from .logging import console, get_logger
 from .prompts import (
@@ -41,7 +41,7 @@ _LIVENESS_SECONDS = 30.0
 class Orchestrator:
     def __init__(
         self,
-        cfg: SwarmConfig,
+        cfg: EreborConfig,
         agent_types: list[AgentType] | None = None,
         poll_interval: float = 1.0,
         max_concurrent_judgements: int = 4,
@@ -59,6 +59,7 @@ class Orchestrator:
         self._stop = False
         self._seen_completed: set[int] = set()
         self._seen_proposed: set[int] = set()
+        self._given_up: set[int] = set()
         self._decomposed_question = ""
         self.question = ""
         self._warned_no_agents = False
@@ -71,36 +72,36 @@ class Orchestrator:
         self.agent_uid = self._load_or_create_identity()
 
     def _identity_path(self) -> str:
-        return os.path.join(self.workdir, ".swarm_orchestrator_id")
+        return os.path.join(self.workdir, ".erebor_orchestrator_id")
 
     def _load_or_create_identity(self) -> str:
         """Persist a UUID in the run directory so the orchestrator keeps the same agent id
         (and daemon row) across restarts."""
-        return load_or_create_uid(self.workdir, ".swarm_orchestrator_id")
+        return load_or_create_uid(self.workdir, ".erebor_orchestrator_id")
 
     def stop(self) -> None:
         self._stop = True
         self.usage.stop()
 
     # ------------------------------------------------ judging helpers
-    async def _hb(self, c: SwarmClient, status: str, message: str, detail: str = "") -> None:
+    async def _hb(self, c: EreborClient, status: str, message: str, detail: str = "") -> None:
         """Report orchestrator liveness + current action (best-effort)."""
         try:
             await c.tool("orchestrator_heartbeat", uid=self.agent_uid, status=status, message=message, detail=detail)
         except Exception:  # noqa: BLE001
             pass
 
-    async def _act(self, c: SwarmClient, task_id: int, stage: str, message: str, detail: str = "") -> None:
+    async def _act(self, c: EreborClient, task_id: int, stage: str, message: str, detail: str = "") -> None:
         """Record an orchestrator action on the task's live activity timeline."""
         try:
             await c.tool("report_activity", task_id=task_id, stage=stage, message=message, detail=detail)
         except Exception:  # noqa: BLE001
             pass
 
-    async def _full(self, c: SwarmClient, task_id: int) -> dict:
+    async def _full(self, c: EreborClient, task_id: int) -> dict:
         """Fetch a single task's FULL payload from the daemon.
 
-        `swarm://tasks` now ships a lean view (no `result`/`resume_context` bodies, capped
+        `erebor://tasks` now ships a lean view (no `result`/`resume_context` bodies, capped
         descriptions) so a large queue stays under the MCP SSE size limit. Anywhere the
         orchestrator needs a task's full description/result (vet, verify, follow-up seeding,
         expansion, rewrite, report) it fetches the detail on demand via this helper.
@@ -262,7 +263,7 @@ class Orchestrator:
             console(f"research question: {self.question}")
             self._announced_question = self.question
 
-    async def _check_stop_or_budget(self, c: SwarmClient, run: dict) -> bool:
+    async def _check_stop_or_budget(self, c: EreborClient, run: dict) -> bool:
         if run.get("status") in ("answered", "ended", "budget_exhausted"):
             console(f"run is {run.get('status')!r}; orchestrator winding down (set api_key in agent.toml for real research)")
             log.info("run is %s; orchestrator winding down", run.get("status"))
@@ -270,7 +271,7 @@ class Orchestrator:
             return True
         exhausted = self.budget.exhausted()
         if not exhausted and (self.cfg.budget.max_tokens or self.cfg.budget.max_money):
-            usage = _loads(await c.resource("swarm://usage")) or {}
+            usage = _loads(await c.resource("erebor://usage")) or {}
             tot_tok = int(usage.get("tokens_in", 0) or 0) + int(usage.get("tokens_out", 0) or 0)
             tot_cost = float(usage.get("cost", 0.0) or 0.0)
             if (self.cfg.budget.max_tokens and tot_tok >= self.cfg.budget.max_tokens) or (
@@ -278,7 +279,7 @@ class Orchestrator:
             ):
                 exhausted = "budget_exhausted"
         if exhausted:
-            await c.tool("end_swarm", reason=exhausted)
+            await c.tool("end_erebor", reason=exhausted)
             return True
         return False
 
@@ -293,7 +294,7 @@ class Orchestrator:
             res = await res
         return res
 
-    async def _vet_proposed_tasks(self, c: SwarmClient, tasks: list) -> None:
+    async def _vet_proposed_tasks(self, c: EreborClient, tasks: list) -> None:
         existing_titles: list[str] = [
             str(t.get("title") or "")
             for t in tasks
@@ -326,7 +327,7 @@ class Orchestrator:
                 console(f"vet: rejected #{t['id']} '{t['title']}'")
                 log.info("rejected task %s", t["id"])
 
-    async def _verify_completed_tasks(self, c: SwarmClient, tasks: list) -> None:
+    async def _verify_completed_tasks(self, c: EreborClient, tasks: list) -> None:
         candidates = [t for t in tasks if t["state"] == "completed" and t["id"] not in self._seen_completed]
         if not candidates:
             return
@@ -395,9 +396,15 @@ class Orchestrator:
                     await self._act(c, t["id"], "verify", f"requeued by orchestrator (verification failure {n + 1})", note)
                     log.warning("requeued task %s (%s)", t["id"], note)
 
-    async def _handle_failed_tasks(self, c: SwarmClient, tasks: list) -> None:
+    async def _handle_failed_tasks(self, c: EreborClient, tasks: list) -> None:
         for t in tasks:
             if t["state"] == "failed":
+                if t["id"] in self._given_up:
+                    continue
+                if t.get("unsatisfiable"):
+                    # Blocked by permanently dead parent(s); retrying cannot succeed.
+                    self._given_up.add(t["id"])
+                    continue
                 n = int(t.get("requeue_count", 0) or 0)
                 max_requeues = int(self.cfg.max_requeues or 0)
                 if t.get("followups"):
@@ -405,6 +412,7 @@ class Orchestrator:
                     # the replacements carry the work, so never requeue the dead original.
                     continue
                 if max_requeues and n >= max_requeues:
+                    self._given_up.add(t["id"])
                     await self._act(c, t["id"], "verify", f"gave up on failed task #{t['id']} after {n} requeues (max {max_requeues})")
                     await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"task failed after being requeued {n} times (max {max_requeues}); gave up")
                     console(f"failure handled: gave up on #{t['id']} after {n} requeues (max {max_requeues})")
@@ -425,7 +433,7 @@ class Orchestrator:
             return True
         return False
 
-    async def _findings_digest(self, c: SwarmClient, tasks: list, max_chars: int = 12000) -> tuple[list[dict], str]:
+    async def _findings_digest(self, c: EreborClient, tasks: list, max_chars: int = 12000) -> tuple[list[dict], str]:
         """Fetch full details for all `verified` tasks and build a bounded text digest."""
         verified = sorted(
             [t for t in tasks if t["state"] == "verified"],
@@ -445,7 +453,7 @@ class Orchestrator:
                 used += len(entry)
         return detailed, "\n\n".join(blocks)
 
-    async def _check_completion(self, c: SwarmClient, run: dict, tasks: list) -> None:
+    async def _check_completion(self, c: EreborClient, run: dict, tasks: list) -> None:
         terminal = bool(tasks) and all(self._effectively_done(t) for t in tasks)
         states = {t["state"] for t in tasks}
         if not terminal:
@@ -470,28 +478,29 @@ class Orchestrator:
                 console("final report published")
                 log.info("published final report")
 
-    async def _check_agent_availability(self, c: SwarmClient, tasks: list) -> None:
-        agents = _loads(await c.resource("swarm://agents")) or []
+    async def _check_agent_availability(self, c: EreborClient, tasks: list) -> None:
+        agents = _loads(await c.resource("erebor://agents")) or []
         runnable = [t["id"] for t in tasks if t["state"] in ("queued", "running")]
         if runnable and not agents:
             if not self._warned_no_agents:
                 self._warned_no_agents = True
                 console(
                     f"queue has unclaimed work (#{runnable}) but no agents are registered — "
-                    f"start one with `swarm agent --config agent.toml`"
+                    f"start one with `erebor agent --config agent.toml`"
                 )
         elif agents:
             self._warned_no_agents = False
 
-    async def _tick(self, c: SwarmClient) -> None:
-        tasks = _loads(await c.resource("swarm://tasks")) or []
-        run = _loads(await c.resource("swarm://run")) or {}
+    async def _tick(self, c: EreborClient) -> None:
+        tasks = _loads(await c.resource("erebor://tasks")) or []
+        run = _loads(await c.resource("erebor://run")) or {}
         self.question = run.get("question", self.question)
 
         # Keep _seen_proposed / _seen_completed bounded to tasks still in those states,
         # so an externally requeued task is verified again when it completes.
         self._seen_proposed &= {t["id"] for t in tasks if t["state"] == "proposed"}
         self._seen_completed &= {t["id"] for t in tasks if t["state"] == "completed"}
+        self._given_up &= {t["id"] for t in tasks if t["state"] == "failed"}
 
         self._log_tick_summary(run, tasks)
         if await self._check_stop_or_budget(c, run):
@@ -512,7 +521,7 @@ class Orchestrator:
         # 4. Completion / final report
         await self._check_completion(c, run, tasks)
 
-        # 5. Show agents that can work the queue (agents launch independently via `swarm agent`)
+        # 5. Show agents that can work the queue (agents launch independently via `erebor agent`)
         await self._check_agent_availability(c, tasks)
 
     # ------------------------------------------------ create work
@@ -523,31 +532,32 @@ class Orchestrator:
         tok = (tok or "").strip().lower()
         return tok if tok in Orchestrator._ALLOWED_AGENT_TYPES else "research"
 
-    async def _create_work(self, c: SwarmClient, run: dict) -> None:
+    async def _create_work(self, c: EreborClient, run: dict) -> None:
         """Create the initial decomposition (once), then iteratively expand the tree toward
         max_decomposition_tasks. Orchestrator sub-tasks are queued directly (auto-approved)."""
         if run.get("status") != "running" or not self.question:
             return
-        tasks = _loads(await c.resource("swarm://tasks")) or []
+        tasks = _loads(await c.resource("erebor://tasks")) or []
         if self._decomposed_question != self.question:
             active = [t for t in tasks if t["state"] in ("proposed", "queued", "running", "failed", "completed", "incomplete", "verified")]
             if active:
                 if not self._warned_skip:
-                    console(f"create-work: skipped (already {len(active)} active task(s))")
+                    console(f"create-work: skipped initial decomposition (already {len(active)} active task(s)); continuing expansion")
                     self._warned_skip = True
-                return  # don't decompose on top of existing work
-            self._warned_skip = False
-            items = await self._decompose_question(self.question)
-            await self._create_batch(c, items, parent=None)
-            self._decomposed_question = self.question
-            console(f"create-work: decomposed question into sub-tasks: {self.question}")
-            log.info("decomposed question into sub-tasks: %s", self.question)
+                self._decomposed_question = self.question
+            else:
+                self._warned_skip = False
+                items = await self._decompose_question(self.question)
+                await self._create_batch(c, items, parent=None)
+                self._decomposed_question = self.question
+                console(f"create-work: decomposed question into sub-tasks: {self.question}")
+                log.info("decomposed question into sub-tasks: %s", self.question)
         await self._expand_work(c)
 
-    async def _expand_work(self, c: SwarmClient) -> None:
+    async def _expand_work(self, c: EreborClient) -> None:
         """Expand one under-developed node per call, growing the DAG toward max_decomposition_tasks."""
         ceiling = int(self.cfg.max_decomposition_tasks or 0)
-        tasks = _loads(await c.resource("swarm://tasks")) or []
+        tasks = _loads(await c.resource("erebor://tasks")) or []
         if ceiling and len(tasks) >= ceiling:
             return
         per_call = max(1, int(self.cfg.max_decomposition_per_call or 15))
@@ -614,6 +624,8 @@ class Orchestrator:
                 ]
             )
         )
+        if getattr(llm, "last_from_reasoning", False):
+            return []
         return self._parse_decomposition(answer)[:per_call]
 
     @staticmethod
@@ -631,7 +643,7 @@ class Orchestrator:
         return re.sub(r"#(\d+)\b", _sub, desc)
 
     async def _wire_batch_dependencies(
-        self, c: SwarmClient, created: list[int | None], items: list, extra_parent: int | None = None
+        self, c: EreborClient, created: list[int | None], items: list, extra_parent: int | None = None
     ) -> None:
         """Wire intra-batch `#k` 1-based references and an optional shared `extra_parent`."""
         for i, (_t, desc, _a, refs) in enumerate(items):
@@ -653,7 +665,7 @@ class Orchestrator:
             if parents:
                 await c.tool("add_dependencies", task_id=tid, parent_ids=sorted(parents))
 
-    async def _create_batch(self, c: SwarmClient, items: list, parent: int | None) -> None:
+    async def _create_batch(self, c: EreborClient, items: list, parent: int | None) -> None:
         """Create a batch of tasks (directly queued) and wire depends_on (intra-batch #k refs + parent)."""
         created: list[int | None] = []
         for title, desc, agent_type, _refs in items:
@@ -674,9 +686,10 @@ class Orchestrator:
                     ]
                 )
             )
-            parsed = self._parse_decomposition(answer)[: self.cfg.max_decomposition_per_call]
-            if parsed:
-                return parsed
+            if not getattr(llm, "last_from_reasoning", False):
+                parsed = self._parse_decomposition(answer)[: self.cfg.max_decomposition_per_call]
+                if parsed:
+                    return parsed
         # heuristic fallback (no intra-batch dependencies)
         return [
             (f"Define the scope: {question}", "Restate the research question and define what an answer must cover.", "planner", set()),
@@ -702,21 +715,27 @@ class Orchestrator:
     @staticmethod
     def _parse_decomposition(answer: str) -> list[tuple[str, str, str, set[int]]]:
         out: list[tuple[str, str, str, set[int]]] = []
-        for raw in (answer or "").splitlines():
+        cleaned_answer = re.sub(r"<think>.*?</think>", "", answer or "", flags=re.DOTALL | re.IGNORECASE)
+        for raw in cleaned_answer.splitlines():
             line = raw.strip().lstrip("-•*0123456789.)")
             if not line:
                 continue
             refs: set[int] = set()
-            m = re.search(r"depends_on\s*:\s*#?[0-9][0-9#,\s\-–—]*", line, re.IGNORECASE)
+            m = re.search(r"depends_on\s*:\s*#?(?:[0-9][0-9#,\s\-–—]*|k\b)", line, re.IGNORECASE)
             if m:
                 refs = Orchestrator._extract_refs(m.group(0))
                 line = line[: m.start()].rstrip().rstrip("|").rstrip()
             parts = [p.strip() for p in line.split("|") if p.strip()]
             if len(parts) < 3:
                 continue
+            raw_type = parts[0].strip("*_` ")
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_\-]{1,24}", raw_type):
+                continue
             title = parts[1]
             desc = " | ".join(parts[2:]) or title
-            atype = Orchestrator._map_agent_type(parts[0])
+            if title.strip().upper() in ("TITLE", "<TITLE>", "[TITLE]") or desc.strip().lower() in ("description", "desc", "<description>"):
+                continue
+            atype = Orchestrator._map_agent_type(raw_type)
             refs |= Orchestrator._extract_refs(desc)
             if not refs and out and (atype in ("extraction", "reviewer", "editor") or "parent output" in desc.lower()):
                 refs = set(range(1, len(out) + 1))
@@ -742,7 +761,7 @@ class Orchestrator:
             )
         return f"{base}\n[orchestrator note: {guidance}]"
 
-    async def _replace_failed_task(self, c: SwarmClient, t: dict) -> None:
+    async def _replace_failed_task(self, c: EreborClient, t: dict) -> None:
         """After giving up on a task at the requeue cap, spawn rewritten / split
         replacement sub-task(s) and re-wire the failed task's dependents to them.
 
@@ -768,7 +787,7 @@ class Orchestrator:
         await self._create_rewrites(c, t, items)
         console(f"rewrote failed task #{t['id']} into {len(items)} replacement task(s)")
 
-    async def _failure_reasons(self, c: SwarmClient, task_id: int) -> list[str]:
+    async def _failure_reasons(self, c: EreborClient, task_id: int) -> list[str]:
         try:
             detail = _loads(await c.tool("get_task_detail", task_id=task_id)) or {}
         except Exception:  # noqa: BLE001
@@ -802,6 +821,8 @@ class Orchestrator:
         except Exception as exc:  # noqa: BLE001
             log.warning("rewrite LLM call failed for task %s: %s", t["id"], exc)
             return []
+        if getattr(llm, "last_from_reasoning", False):
+            return []
         return self._parse_decomposition(answer)
 
     def _fallback_rewrite(self, t: dict, reasons: list[str]) -> list[tuple[str, str, str, set[int]]]:
@@ -816,7 +837,7 @@ class Orchestrator:
         atype = Orchestrator._map_agent_type(t.get("required_agent_type") or "")
         return [(t["title"], desc, atype, set())]
 
-    async def _create_rewrites(self, c: SwarmClient, orig: dict, items: list[tuple[str, str, str, set[int]]]) -> None:
+    async def _create_rewrites(self, c: EreborClient, orig: dict, items: list[tuple[str, str, str, set[int]]]) -> None:
         """Create rewrite sub-tasks (queued, followup_of=orig), wire intra-batch deps,
         then re-wire the failed task's dependents to the replacements."""
         created: list[int | None] = []
@@ -848,7 +869,7 @@ class Orchestrator:
         # re-wire dependents of the failed task onto the replacements
         await self._rewire_dependents(c, orig["id"], new_ids)
 
-    async def _rewire_dependents(self, c: SwarmClient, old_task_id: int, new_ids: list[int]) -> None:
+    async def _rewire_dependents(self, c: EreborClient, old_task_id: int, new_ids: list[int]) -> None:
         """Re-point every task that depended on `old_task_id` onto the replacement `new_ids`.
 
         Used when a task is marked incomplete but replacement work was spawned (a follow-up
@@ -887,7 +908,7 @@ class Orchestrator:
         )
         return answer.strip().upper().startswith("YES")
 
-    async def _build_report(self, c: SwarmClient, tasks: list) -> str:
+    async def _build_report(self, c: EreborClient, tasks: list) -> str:
         detailed, digest = await self._findings_digest(c, tasks)
         intro = await self._call_compat(self._report_intro, digest)
         return TaskStore.format_report(detailed, intro=intro)
@@ -911,9 +932,9 @@ class Orchestrator:
         return self.question or ""
 
     async def run_forever(self) -> None:
-        console(f"swarm-orchestrator connecting to daemon at {self.url}")
+        console(f"erebor-orchestrator connecting to daemon at {self.url}")
         console("if this hangs here, the daemon isn't reachable or your endpoints don't match.")
-        async with SwarmClient(self.url).connect() as c:
+        async with EreborClient(self.url).connect() as c:
             await c.tool(
                 "register_agent",
                 agent_type="orchestrator",

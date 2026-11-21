@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from swarm.config import BudgetConfig
-from swarm.llm import Budget
+from erebor.config import BudgetConfig
+from erebor.llm import Budget
 
 
 def test_record_uses_api_cost():

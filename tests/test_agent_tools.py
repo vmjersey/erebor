@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import asyncio
 
-from swarm.agent_loop import AgentHarness
-from swarm.config import AgentConfig, LLMConfig, AgentType
-from swarm.llm import ChatResult, ChatToolCall
+from erebor.agent_loop import AgentHarness
+from erebor.config import AgentConfig, LLMConfig, AgentType
+from erebor.llm import ChatResult, ChatToolCall
 
 
 class FakeClient:

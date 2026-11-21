@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from ..config import RESUME_CONTEXT_CHARS, SWARM_STATES
+from ..config import RESUME_CONTEXT_CHARS, EREBOR_STATES
 from ..logging import AuditLog
 
 VALID_TRANSITIONS = {
@@ -118,6 +118,7 @@ class RunState:
     question: str = ""
     status: str = "idle"  # idle | running | answered | ended | budget_exhausted
     final_report: str | None = None
+    final_paper: str | None = None
     started_at: str | None = None
 
 
@@ -316,6 +317,7 @@ class TaskStore:
                 "question": state.question,
                 "status": state.status,
                 "final_report": state.final_report or "",
+                "final_paper": state.final_paper or "",
                 "started_at": state.started_at or "",
             }
             for k, v in data.items():
@@ -332,8 +334,17 @@ class TaskStore:
             question=rows.get("question", ""),
             status=rows.get("status", "idle"),
             final_report=rows.get("final_report") or None,
+            final_paper=rows.get("final_paper") or None,
             started_at=rows.get("started_at") or None,
         )
+
+    def save_paper(self, paper: str) -> RunState:
+        """Persist a generated research paper in run_state."""
+        with self._lock:
+            rs = self.get_run()
+            rs.final_paper = paper.strip() or None
+            self.set_run(rs)
+            return rs
 
     def start_run(self, question: str, if_not_running: bool = False) -> tuple[bool, RunState]:
         """Arm or start a run with `question`. Returns (started, run_state)."""
@@ -475,7 +486,7 @@ class TaskStore:
         followup_of: int | None = None,
         resume_context: str | None = None,
     ) -> Task:
-        assert state in SWARM_STATES, f"invalid state {state}"
+        assert state in EREBOR_STATES, f"invalid state {state}"
         created = _now()
         followup_depth = 0
         if followup_of is not None:
@@ -741,9 +752,15 @@ class TaskStore:
             return False  # a parent row is missing; it can never be verified
         return {r["state"] for r in rows} == {"verified"}
 
-    def unsatisfiable(self, task_id: int) -> bool:
+    def unsatisfiable(self, task_id: int, visited: set[int] | None = None) -> bool:
         """True if the task can never become runnable because at least one of its
-        depends_on parents is permanently dead (incomplete, removed, or missing)."""
+        depends_on ancestors is permanently dead (incomplete, removed, or missing)."""
+        if visited is None:
+            visited = set()
+        if task_id in visited:
+            return False
+        visited.add(task_id)
+
         deps = self.get_dependencies(task_id)
         if not deps:
             return False
@@ -757,6 +774,8 @@ class TaskStore:
             if p not in present:
                 return True  # parent row deleted
             if present[p] in ("incomplete", "removed", "failed"):
+                return True
+            if present[p] == "queued" and self.unsatisfiable(p, visited):
                 return True
         return False
 
@@ -823,18 +842,8 @@ class TaskStore:
         return [t for t in self.get_tasks(["running"]) if self.lease_expired(t.lease_until)]
 
     def reset_stuck_running(self) -> list[int]:
-        """Push orphaned `running` tasks back to queued (crash recovery on orchestrator start).
-
-        Only tasks whose lease is expired or missing are reset — a task still covered by a
-        live (unexpired) lease is being actively worked by a surviving agent and is left
-        alone, so agent work is never yanked out from under it (and its later submit_result
-        stays valid).
-        """
-        ids = [
-            t.id
-            for t in self.get_tasks(["running"])
-            if t.lease_until is None or self.lease_expired(t.lease_until)
-        ]
+        """Push all `running` tasks back to `queued` on orchestrator startup/restart."""
+        ids = [t.id for t in self.get_tasks(["running"])]
         if not ids:
             return []
         marks = ",".join("?" * len(ids))
@@ -842,8 +851,8 @@ class TaskStore:
         with self._lock, self._conn:
             self._conn.execute(
                 f"UPDATE tasks SET state='queued', lease_until=NULL, lease_owner=NULL, updated_at=?"
-                f" WHERE state='running' AND id IN ({marks}) AND (lease_until IS NULL OR lease_until <= ?)",
-                (now, *ids, now),
+                f" WHERE state='running' AND id IN ({marks})",
+                (now, *ids),
             )
             self._conn.commit()
         for tid in ids:

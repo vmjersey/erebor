@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from swarm.logging import AuditLog
-from swarm.store.db import TaskStore
+from erebor.logging import AuditLog
+from erebor.store.db import TaskStore
 
 
 def test_task_lifecycle(tmp_path):
@@ -59,12 +59,13 @@ def test_reset_stuck_running(tmp_path):
     assert store.get_task(t1.id).lease_until is None
     assert store.get_task(t2.id).state == "queued"  # untouched
 
-    # a running task with a LIVE lease (surviving agent): preserved across a reset
-    store.claim_next("alive-agent", ttl_seconds=300)  # adopts t1 with a fresh live lease
+    # a running task with a LIVE lease is also reset to queued on orchestrator restart
+    store.claim_next("alive-agent", ttl_seconds=300)
     assert store.get_task(t1.id).state == "running"
-    assert store.reset_stuck_running() == []
-    assert store.get_task(t1.id).state == "running"  # live agent's work kept
-    assert store.get_task(t1.id).lease_owner == "alive-agent"
+    assert store.reset_stuck_running() == [t1.id]
+    assert store.get_task(t1.id).state == "queued"
+    assert store.get_task(t1.id).lease_owner is None
+    assert store.get_task(t1.id).lease_until is None
 
     lines = audit.path.read_text().strip().splitlines()
     assert any("fresh-start reset" in line for line in lines)

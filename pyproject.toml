@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "swarm"
-version = "0.1.6"
-description = "Swarm Automated Research Platform - a long-running MCP-server research daemon with an agent swarm."
+name = "erebor"
+version = "0.1.7"
+description = "Erebor Automated Research Platform - a long-running MCP-server research daemon with an agent swarm."
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.3.0,<3",
@@ -25,9 +25,9 @@ dev = [
 ]
 
 [project.scripts]
-swarm = "swarm.cli:swarm_main"
-swarm-orchestrator = "swarm.cli:orchestrator_main"
-swarm-agent = "swarm.cli:agent_main"
+erebor = "erebor.cli:erebor_main"
+erebor-orchestrator = "erebor.cli:orchestrator_main"
+erebor-agent = "erebor.cli:agent_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

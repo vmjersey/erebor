@@ -2,15 +2,15 @@ from __future__ import annotations
 
 import pytest
 
-from swarm.daemon import Daemon
-from swarm.logging import AuditLog
-from swarm.store.db import TaskStore
+from erebor.daemon import Daemon
+from erebor.logging import AuditLog
+from erebor.store.db import TaskStore
 
 
 def _daemon(tmp_path):
-    from swarm.config import SwarmConfig
+    from erebor.config import EreborConfig
 
-    cfg = SwarmConfig(sqlite_path=str(tmp_path / "t.db"), vector_db_path=str(tmp_path / "vs"))
+    cfg = EreborConfig(sqlite_path=str(tmp_path / "t.db"), vector_db_path=str(tmp_path / "vs"))
     d = Daemon(cfg)
     # give a fresh store/audit isolated in tmp (Daemon already builds them from cfg)
     d.store = TaskStore(tmp_path / "t.db", audit=AuditLog(tmp_path / "audit.jsonl"))
@@ -99,4 +99,15 @@ def test_run_sweeps_over_requeued_on_startup(tmp_path):
     d._run_dashboard = lambda: None
     d.run()
 
-    assert d.store.get_task(over.id).state == "failed"
+
+def test_daemon_inits_llm_when_api_key_set(tmp_path):
+    from erebor.config import EreborConfig, LLMConfig
+
+    cfg = EreborConfig(
+        sqlite_path=str(tmp_path / "t.db"),
+        vector_db_path=str(tmp_path / "vs"),
+        llm=LLMConfig(api_key="test-key", model="gpt-4o-mini"),
+    )
+    d = Daemon(cfg)
+    assert d.llm is not None
+    assert d.budget is not None

@@ -4,8 +4,8 @@ import sys
 from contextlib import redirect_stderr
 from io import StringIO
 
-from swarm.cli import default_log_file
-from swarm.logging import setup_logging
+from erebor.cli import default_log_file
+from erebor.logging import setup_logging
 
 
 def test_console_mirrored_into_configured_log_file(tmp_path):
@@ -14,7 +14,7 @@ def test_console_mirrored_into_configured_log_file(tmp_path):
 
     err = StringIO()
     with redirect_stderr(err):
-        from swarm.logging import console
+        from erebor.logging import console
 
         console("hello progress")
 
@@ -27,7 +27,7 @@ def test_console_mirrored_into_configured_log_file(tmp_path):
 
 def test_console_without_setup_is_stderr_only(tmp_path):
     # Reset the module-level target first so no stale file is configured.
-    import swarm.logging as m
+    import erebor.logging as m
 
     m._LOG_FILE = None
     target = tmp_path / "should_not_exist.log"

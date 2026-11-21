@@ -7,12 +7,12 @@ import time
 
 import pytest
 
-from swarm.client import SwarmClient, UsageReporter, _loads
-from swarm.llm import Budget
-from swarm.logging import AuditLog
-from swarm.mcp_server import SwarmServer
-from swarm.store.db import TaskStore
-from swarm.store.vectors import VectorStore
+from erebor.client import EreborClient, UsageReporter, _loads
+from erebor.llm import Budget
+from erebor.logging import AuditLog
+from erebor.mcp_server import EreborServer
+from erebor.store.db import TaskStore
+from erebor.store.vectors import VectorStore
 
 
 class FakeEmbed:
@@ -29,7 +29,7 @@ def _free_port() -> int:
 
 
 @pytest.fixture()
-def swarm_env(tmp_path):
+def erebor_env(tmp_path):
     audit = AuditLog(tmp_path / "audit.jsonl")
     store = TaskStore(tmp_path / "t.db", audit=audit)
     vectors = VectorStore(tmp_path / "vs", embedder=FakeEmbed())
@@ -45,7 +45,7 @@ def swarm_env(tmp_path):
             store.bump_counter(f"cost.{model}", cost)
 
     budget.on_record = _persist
-    server = SwarmServer(store, vectors, budget, artefacts_path=str(tmp_path / "art"))
+    server = EreborServer(store, vectors, budget, artefacts_path=str(tmp_path / "art"))
     port = _free_port()
 
     def _serve():
@@ -69,13 +69,13 @@ def swarm_env(tmp_path):
 
 
 async def connect_and_ping(port: int):
-    async with SwarmClient(f"http://127.0.0.1:{port}/mcp").connect():
+    async with EreborClient(f"http://127.0.0.1:{port}/mcp").connect():
         pass
 
 
 async def _full_flow(port: int):
     url = f"http://127.0.0.1:{port}/mcp"
-    async with SwarmClient(url).connect() as c:
+    async with EreborClient(url).connect() as c:
         # propose
         proposed = _loads(await c.tool("propose_task", title="T1", description="Research causal ML methods.", required_agent_type="research", priority=5))
         tid = proposed["task"]["id"]
@@ -89,25 +89,29 @@ async def _full_flow(port: int):
         assert claimed["task"]["id"] == tid
         assert claimed["task"]["state"] == "running"
 
-        # submit
+        # submit (not embedded in ChromaDB yet while awaiting verification)
         await c.tool("submit_result", task_id=tid, result="A genuine completed research result with enough detail.")
+        hits_before = _loads(await c.tool("search_context", query="causal ML", k=5))
+        assert hits_before == []
 
-        # verify
+        # verify (now embedded in ChromaDB)
         await c.tool("verify_task", task_id=tid)
+        hits_after = _loads(await c.tool("search_context", query="causal ML", k=5))
+        assert len(hits_after) == 1 and hits_after[0]["task_id"] == tid
 
         # report usage + resources
         await c.tool("report_usage", input_tokens=10, output_tokens=5, cost=0.001, model="m-alpha")
 
-        tasks_text = await c.resource("swarm://tasks")
+        tasks_text = await c.resource("erebor://tasks")
         tasks = _loads(tasks_text)
         assert tasks[0]["state"] == "verified"
 
-        usage = _loads(await c.resource("swarm://usage"))
+        usage = _loads(await c.resource("erebor://usage"))
         return usage
 
 
-def test_full_mcp_flow(swarm_env):
-    port = swarm_env["port"]
+def test_full_mcp_flow(erebor_env):
+    port = erebor_env["port"]
     usage = asyncio.run(_full_flow(port))
     assert usage["tokens_in"] == 10
     assert usage["tokens_out"] == 5
@@ -116,12 +120,12 @@ def test_full_mcp_flow(swarm_env):
     assert by_model["m-alpha"]["tokens_in"] == 10
     assert by_model["m-alpha"]["cost"] == 0.001
     # the submit embedded the completed task into the vector store
-    assert swarm_env["store"].get_tasks(["verified"])[0].state == "verified"
+    assert erebor_env["store"].get_tasks(["verified"])[0].state == "verified"
 
 
 async def _drilldown_flow(port: int, tmp_path):
     url = f"http://127.0.0.1:{port}/mcp"
-    async with SwarmClient(url).connect() as c:
+    async with EreborClient(url).connect() as c:
         prop = _loads(await c.tool("propose_task", title="T", description="A research task description."))
         tid = prop["task"]["id"]
         await c.tool("approve_task", task_id=tid)
@@ -133,8 +137,8 @@ async def _drilldown_flow(port: int, tmp_path):
         return tid, detail
 
 
-def test_drilldown_tools(swarm_env, tmp_path):
-    port = swarm_env["port"]
+def test_drilldown_tools(erebor_env, tmp_path):
+    port = erebor_env["port"]
     tid, detail = asyncio.run(_drilldown_flow(port, tmp_path))
     assert tid is not None
     assert len(detail["activity"]) == 1
@@ -145,10 +149,10 @@ def test_drilldown_tools(swarm_env, tmp_path):
     assert detail["artefacts"][0]["name"] == "result.md"
 
 
-def test_claim_adopts_expired_lease(swarm_env, tmp_path):
-    port = swarm_env["port"]
+def test_claim_adopts_expired_lease(erebor_env, tmp_path):
+    port = erebor_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
-    store = swarm_env["store"]
+    store = erebor_env["store"]
     t = store.add_task("T", "desc", None, 0, "queued", "o")
     # first agent claims it, then its lease is manually lapsed (simulated crash)
     store.claim_next("dead-agent", ttl_seconds=5)
@@ -156,7 +160,7 @@ def test_claim_adopts_expired_lease(swarm_env, tmp_path):
     store._conn.commit()
 
     async def _drive():
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             claimed = _loads(await c.tool("claim_task", agent_id="alive-agent"))
             return claimed
 
@@ -167,15 +171,15 @@ def test_claim_adopts_expired_lease(swarm_env, tmp_path):
     assert store.get_task(t.id).lease_owner == "alive-agent"
 
 
-def test_release_saves_partial_result(swarm_env, tmp_path):
-    port = swarm_env["port"]
+def test_release_saves_partial_result(erebor_env, tmp_path):
+    port = erebor_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
-    store = swarm_env["store"]
+    store = erebor_env["store"]
     t = store.add_task("T", "desc", None, 0, "queued", "o")
     g, _ = store.claim_next("agent-1", ttl_seconds=5)
 
     async def _drive():
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await c.tool("release_task", task_id=t.id, actor="agent-1", partial_result="my draft work")
 
     asyncio.run(_drive())
@@ -188,15 +192,15 @@ def test_release_saves_partial_result(swarm_env, tmp_path):
     assert p.is_file() and "my draft work" in p.read_text()
 
 
-def test_renew_lease_roundtrip(swarm_env, tmp_path):
-    port = swarm_env["port"]
+def test_renew_lease_roundtrip(erebor_env, tmp_path):
+    port = erebor_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
-    store = swarm_env["store"]
+    store = erebor_env["store"]
     store.add_task("T", "desc", None, 0, "queued", "o")
     g, _ = store.claim_next("agent-1", ttl_seconds=5)
 
     async def _drive():
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             ok1 = _loads(await c.tool("renew_lease", task_id=g.id, agent_id="agent-1"))
             ok2 = _loads(await c.tool("renew_lease", task_id=g.id, agent_id="intruder"))
             return ok1, ok2
@@ -206,13 +210,13 @@ def test_renew_lease_roundtrip(swarm_env, tmp_path):
     assert ok2["ok"] is False
 
 
-def test_agent_graceful_close_releases_task(swarm_env, tmp_path):
-    from swarm.agent_loop import AgentHarness
-    from swarm.config import AgentConfig
+def test_agent_graceful_close_releases_task(erebor_env, tmp_path):
+    from erebor.agent_loop import AgentHarness
+    from erebor.config import AgentConfig
 
-    port = swarm_env["port"]
+    port = erebor_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
-    store = swarm_env["store"]
+    store = erebor_env["store"]
     t = store.add_task("T", "desc", None, 0, "queued", "o")
 
     cfg = AgentConfig(daemon_endpoint=url)
@@ -226,7 +230,7 @@ def test_agent_graceful_close_releases_task(swarm_env, tmp_path):
     h._stop = True  # simulate close request mid-task
 
     async def _drive():
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             return await h._run_once(c)
 
     asyncio.run(_drive())
@@ -238,8 +242,8 @@ def test_agent_graceful_close_releases_task(swarm_env, tmp_path):
 
 
 def test_agent_resume_context_builds_hint():
-    from swarm.agent_loop import AgentHarness
-    from swarm.config import AgentConfig
+    from erebor.agent_loop import AgentHarness
+    from erebor.config import AgentConfig
 
     h = AgentHarness(AgentConfig(), name="x")
     claimed = {"recovered": True, "prior_transcript": ["old ", "output"], "prior_artefacts": ["partial_result.md"]}
@@ -253,15 +257,15 @@ def test_agent_resume_context_builds_hint():
     assert "parent work abc" in hint
     assert "follow-up #2 of task #5" in hint
 
-def test_requeue_running_tasks_mcp(swarm_env):
-    store = swarm_env["store"]
+def test_requeue_running_tasks_mcp(erebor_env):
+    store = erebor_env["store"]
     t = store.add_task("T", "desc", None, 0, "queued", "o")
     g, _ = store.claim_next("agent-1", ttl_seconds=-5)  # lapsed lease -> orphan
     assert store.get_task(t.id).state == "running"
-    url = f"http://127.0.0.1:{swarm_env['port']}/mcp"
+    url = f"http://127.0.0.1:{erebor_env['port']}/mcp"
 
     async def _drive():
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             out = _loads(await c.tool("requeue_running_tasks"))
 
     asyncio.run(_drive())
@@ -269,12 +273,12 @@ def test_requeue_running_tasks_mcp(swarm_env):
     assert store.get_task(t.id).lease_owner is None
 
 
-def test_report_usage_persists_across_restart(swarm_env):
-    store = swarm_env["store"]
-    url = f"http://127.0.0.1:{swarm_env['port']}/mcp"
+def test_report_usage_persists_across_restart(erebor_env):
+    store = erebor_env["store"]
+    url = f"http://127.0.0.1:{erebor_env['port']}/mcp"
 
     async def _drive():
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await c.tool("report_usage", input_tokens=7, output_tokens=3, cost=0.004)
 
     asyncio.run(_drive())
@@ -291,12 +295,12 @@ def test_report_usage_persists_across_restart(swarm_env):
     assert abs(b2.cost - 0.004) < 1e-9
 
 
-def test_report_usage_with_task_id_tracks_per_task(swarm_env):
-    store = swarm_env["store"]
-    url = f"http://127.0.0.1:{swarm_env['port']}/mcp"
+def test_report_usage_with_task_id_tracks_per_task(erebor_env):
+    store = erebor_env["store"]
+    url = f"http://127.0.0.1:{erebor_env['port']}/mcp"
 
     async def _drive():
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             await c.tool("report_usage", input_tokens=100, output_tokens=50, cost=0.001, model="m1", task_id=7)
             await c.tool("report_usage", input_tokens=20, output_tokens=10, cost=0.002, model="m1", task_id=7)
             await c.tool("report_usage", input_tokens=300, output_tokens=0, cost=0.05, model="m2", task_id=9)
@@ -315,10 +319,10 @@ def test_report_usage_with_task_id_tracks_per_task(swarm_env):
 
 
 def test_orchestrator_pushes_usage_per_record():
-    from swarm.config import SwarmConfig
-    from swarm.orchestrator import Orchestrator
+    from erebor.config import EreborConfig
+    from erebor.orchestrator import Orchestrator
 
-    cfg = SwarmConfig()
+    cfg = EreborConfig()
     cfg.llm.api_key = "x"
     o = Orchestrator(cfg)
     assert o.budget.on_record is not None  # wired by default
@@ -337,9 +341,9 @@ def test_orchestrator_pushes_usage_per_record():
     o.stop()
 
 
-def test_usage_reporter_persists_to_store(swarm_env):
-    store = swarm_env["store"]
-    url = f"http://127.0.0.1:{swarm_env['port']}/mcp"
+def test_usage_reporter_persists_to_store(erebor_env):
+    store = erebor_env["store"]
+    url = f"http://127.0.0.1:{erebor_env['port']}/mcp"
     r = UsageReporter(url)
     r.push(11, 6, 0.01)
     r.stop()
@@ -354,10 +358,10 @@ def test_usage_reporter_persists_to_store(swarm_env):
 
 
 @pytest.fixture()
-def swarm_env_no_embedder(tmp_path):
+def erebor_env_no_embedder(tmp_path):
     store = TaskStore(tmp_path / "t.db")
     vectors = VectorStore(tmp_path / "vs")  # no embedder (e.g. no embeddings api_key)
-    server = SwarmServer(store, vectors, Budget())
+    server = EreborServer(store, vectors, Budget())
     port = _free_port()
 
     def _serve():
@@ -371,7 +375,7 @@ def swarm_env_no_embedder(tmp_path):
     for _ in range(50):
         try:
             async def _ping():
-                async with SwarmClient(f"http://127.0.0.1:{port}/mcp").connect():
+                async with EreborClient(f"http://127.0.0.1:{port}/mcp").connect():
                     pass
             asyncio.run(_ping())
             break
@@ -382,15 +386,15 @@ def swarm_env_no_embedder(tmp_path):
 
 def _submit(url, task_id, result):
     async def _drive():
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             return _loads(await c.tool("submit_result", task_id=task_id, result=result))
     return asyncio.run(_drive())
 
 
-def test_submit_result_rejected_when_not_running(swarm_env):
-    store = swarm_env["store"]
+def test_submit_result_rejected_when_not_running(erebor_env):
+    store = erebor_env["store"]
     t = store.add_task("T", "desc", None, 0, "queued", "o")  # not running
-    url = f"http://127.0.0.1:{swarm_env['port']}/mcp"
+    url = f"http://127.0.0.1:{erebor_env['port']}/mcp"
 
     resp = _submit(url, t.id, "a result")
     assert resp.get("ok") is False  # graceful, no crash
@@ -398,25 +402,33 @@ def test_submit_result_rejected_when_not_running(swarm_env):
     assert store.get_task(t.id).state == "queued"  # unchanged
 
 
-def test_submit_result_without_embedder_still_completes(swarm_env_no_embedder):
-    store = swarm_env_no_embedder["store"]
+def test_submit_and_verify_without_embedder_still_succeeds(erebor_env_no_embedder):
+    store = erebor_env_no_embedder["store"]
     t = store.add_task("T", "desc", None, 0, "queued", "o")
     store.claim_next("agent-1", ttl_seconds=300)
-    url = f"http://127.0.0.1:{swarm_env_no_embedder['port']}/mcp"
+    url = f"http://127.0.0.1:{erebor_env_no_embedder['port']}/mcp"
 
     resp = _submit(url, t.id, "a real, sufficiently detailed result body.")
     assert resp.get("ok") is True
     assert store.get_task(t.id).state == "completed"
     assert store.get_task(t.id).result  # result saved despite no embedder running
 
+    async def _verify():
+        async with EreborClient(url).connect() as c:
+            return _loads(await c.tool("verify_task", task_id=t.id))
 
-def test_mark_failed_tolerant_when_state_moved(swarm_env):
-    store = swarm_env["store"]
+    v_resp = asyncio.run(_verify())
+    assert v_resp.get("ok") is True
+    assert store.get_task(t.id).state == "verified"
+
+
+def test_mark_failed_tolerant_when_state_moved(erebor_env):
+    store = erebor_env["store"]
     t = store.add_task("T", "desc", None, 0, "queued", "o")  # not running
-    url = f"http://127.0.0.1:{swarm_env['port']}/mcp"
+    url = f"http://127.0.0.1:{erebor_env['port']}/mcp"
 
     async def _drive():
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             return _loads(await c.tool("mark_failed", task_id=t.id, detail="boom"))
 
     resp = asyncio.run(_drive())
@@ -424,11 +436,11 @@ def test_mark_failed_tolerant_when_state_moved(swarm_env):
     assert store.get_task(t.id).state == "queued"
 
 
-def test_swarm_tasks_lean_list_and_full_detail(swarm_env):
-    """swarm://tasks must stay under the SSE size limit and drop heavy bodies, while
+def test_erebor_tasks_lean_list_and_full_detail(erebor_env):
+    """erebor://tasks must stay under the SSE size limit and drop heavy bodies, while
     get_task_detail still returns the full result/description."""
-    port = swarm_env["port"]
-    store = swarm_env["store"]
+    port = erebor_env["port"]
+    store = erebor_env["store"]
     # seed a large queue with a fat result so a non-lean list would blow the 1 MiB SSE cap
     completed = None
     for i in range(1500):
@@ -440,8 +452,8 @@ def test_swarm_tasks_lean_list_and_full_detail(swarm_env):
     assert completed is not None
 
     async def _go():
-        async with SwarmClient(f"http://127.0.0.1:{port}/mcp").connect() as c:
-            raw = await c.resource("swarm://tasks")
+        async with EreborClient(f"http://127.0.0.1:{port}/mcp").connect() as c:
+            raw = await c.resource("erebor://tasks")
             tasks = _loads(raw)
             # payload is a single SSE event; assert it stays well under 1 MiB
             assert len(raw) < 1_000_000, f"lean payload {len(raw)} bytes exceeds the SSE cap"
@@ -461,14 +473,14 @@ def test_swarm_tasks_lean_list_and_full_detail(swarm_env):
 
 
 def test_report_usage_triggers_budget_exhausted_on_daemon(tmp_path):
-    from swarm.config import BudgetConfig
-    from swarm.store.db import RunState
+    from erebor.config import BudgetConfig
+    from erebor.store.db import RunState
 
     store = TaskStore(tmp_path / "t.db")
     store.set_run(RunState(question="Q?", status="running"))
     vectors = VectorStore(tmp_path / "vs", embedder=FakeEmbed())
     budget = Budget(caps=BudgetConfig(max_tokens=100))
-    server = SwarmServer(store, vectors, budget)
+    server = EreborServer(store, vectors, budget)
     port = _free_port()
 
     def _serve():
@@ -487,20 +499,20 @@ def test_report_usage_triggers_budget_exhausted_on_daemon(tmp_path):
             time.sleep(0.1)
 
     async def _drive():
-        async with SwarmClient(f"http://127.0.0.1:{port}/mcp").connect() as c:
+        async with EreborClient(f"http://127.0.0.1:{port}/mcp").connect() as c:
             await c.tool("report_usage", input_tokens=60, output_tokens=50, model="m")
 
     asyncio.run(_drive())
     assert store.get_run().status == "budget_exhausted"
 
 
-def test_claim_task_injects_verified_parent_results(swarm_env):
-    from swarm.agent_loop import AgentHarness
-    from swarm.config import AgentConfig
+def test_claim_task_injects_verified_parent_results(erebor_env):
+    from erebor.agent_loop import AgentHarness
+    from erebor.config import AgentConfig
 
-    port = swarm_env["port"]
+    port = erebor_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
-    store = swarm_env["store"]
+    store = erebor_env["store"]
 
     parent = store.add_task("Survey papers", "Find papers.", "research", 10, "verified", "o")
     store.set_result(parent.id, "Parent result: Paper A (2024) and Paper B (2025) establish X.")
@@ -508,7 +520,7 @@ def test_claim_task_injects_verified_parent_results(swarm_env):
     store.add_dependencies(child.id, [parent.id])
 
     async def _drive():
-        async with SwarmClient(url).connect() as c:
+        async with EreborClient(url).connect() as c:
             return _loads(await c.tool("claim_task", agent_id="agent-1"))
 
     claimed = asyncio.run(_drive())

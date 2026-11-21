@@ -20,7 +20,7 @@ def clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
 
 # Some search engines (e.g. DuckDuckGo) return a challenge page for non-browser
 # user agents; send a realistic one while still marking the request as ours.
-BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0 swarm-research/0.1"
+BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0 erebor-research/0.1"
 
 
 def http_get(
