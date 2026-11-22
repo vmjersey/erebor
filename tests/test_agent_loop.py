@@ -211,4 +211,26 @@ def test_work_final_turn_disables_reasoning_fallback():
     assert out == draft
 
 
+def test_agent_inherits_daemon_podman_config_with_local_override():
+    from erebor.config import PodmanConfig
+
+    cfg = AgentConfig(podman=PodmanConfig(images={"research": "custom-research:1"}))
+    h = AgentHarness(cfg, name="test", workdir="/tmp/opencode")
+    try:
+        h._merge_daemon_podman(
+            {
+                "images": {"default": "erebor-sandbox:latest", "code": "erebor-sandbox:latest", "research": "ignored"},
+                "run_flags": ["--memory=1g"],
+            }
+        )
+        assert h.podman._image_for("code") == "erebor-sandbox:latest"
+        assert h.podman._image_for("default") == "erebor-sandbox:latest"
+        # Local agent.toml override wins over daemon default
+        assert h.podman._image_for("research") == "custom-research:1"
+        assert "--memory=1g" in h.podman._effective_flags()
+    finally:
+        h.shutdown()
+
+
+
 

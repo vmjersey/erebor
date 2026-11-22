@@ -16,7 +16,12 @@ def run_execute(ctx, args: dict) -> str:
         ctx.podman = ctx.podman or PodmanConfig()
         ctx.runner = PodmanRunner(ctx.podman)
     runner = ctx.runner
-    res = runner.run_script(code, ctx.agent_type, workdir=ctx.workdir or None)
+    res = runner.run_script(
+        code,
+        ctx.agent_type,
+        workdir=ctx.workdir or None,
+        parent_workdirs=ctx.parent_workdirs or None,
+    )
     parts = [f"exit_code: {res.exit_code}"]
     if res.stdout.strip():
         parts.append(f"stdout:\n{res.stdout[:MAX_TOOL_OUTPUT_CHARS]}")

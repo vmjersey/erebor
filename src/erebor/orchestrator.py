@@ -107,7 +107,10 @@ class Orchestrator:
         expansion, rewrite, report) it fetches the detail on demand via this helper.
         """
         info = _loads(await c.tool("get_task_detail", task_id=task_id)) or {}
-        return info.get("task") or {}
+        task = info.get("task") or {}
+        if task and info.get("execution_log"):
+            task["execution_log"] = info["execution_log"]
+        return task
 
     def _judge_timeout(self) -> float:
         """Hard deadline for a single orchestrator LLM judgement call.
@@ -216,6 +219,17 @@ class Orchestrator:
         shown = self._result_snippet(result, 8000)
         atype = task.get("required_agent_type") or "research"
         attempt = int(task.get("requeue_count", 0) or 0) + 1
+        exec_block = ""
+        if task.get("execution_log"):
+            exec_block = (
+                "\n\nGROUND-TRUTH PODMAN EXECUTION LOG (recorded by daemon from container):\n"
+                f"{str(task['execution_log'])[:3000]}"
+            )
+        elif atype == "code":
+            exec_block = (
+                "\n\nGROUND-TRUTH PODMAN EXECUTION LOG: (none recorded — the agent did NOT call "
+                "`execute` in Podman; reject as INCORRECT if the task required running code)"
+            )
         llm = self.llm
         answer = ""
         for _ in range(2):
@@ -229,7 +243,7 @@ class Orchestrator:
                                 "content": (
                                     f"AGENT TYPE: {atype} (attempt #{attempt})\n"
                                     f"DESCRIPTION:\n{task['description']}\n\n"
-                                    f"RESULT:\n{shown}"
+                                    f"RESULT:\n{shown}{exec_block}"
                                 ),
                             },
                         ]

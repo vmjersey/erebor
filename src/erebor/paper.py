@@ -927,7 +927,7 @@ class PaperAgentLoop:
                 {"role": "user", "content": outline_prompt},
             ]
         )
-        title = "On the Deformation Invariance of Algebraic Cycles and the Variational Hodge Problem"
+        title = "Research Synthesis"
         if self.question:
             q_clean = self.question.strip().rstrip("?.")
             if len(q_clean) > 5:
@@ -955,12 +955,11 @@ class PaperAgentLoop:
 
         if not planned_sections:
             planned_sections = [
-                {"heading": "Introduction and Problem Formulation", "query": "Hodge conjecture baseline question"},
-                {"heading": "Theoretical Framework and Coefficient Fields", "query": "rational integral polarization Kahler"},
-                {"heading": "Moduli Loci and Deformation Behavior", "query": "Noether-Lefschetz Hodge loci Cattani Deligne Kaplan Voisin"},
-                {"heading": "Specialization and Degeneration Principles", "query": "specialization DVR Chow groups generic special fiber"},
-                {"heading": "Computational Verifications and Synthesis", "query": "python compute Hodge numbers dimension count table"},
-                {"heading": "Conclusion", "query": "conclusion overall persistence negative"},
+                {"heading": "Introduction and Problem Formulation", "query": self.question or "introduction problem formulation"},
+                {"heading": "Prior Art and Baseline Bottlenecks", "query": "baseline prior work limitations"},
+                {"heading": "Proposed Methods and Theoretical Constructions", "query": "proposed algorithm method construction theorem"},
+                {"heading": "Experimental Evaluation and Analysis", "query": "benchmark experiment table evaluation"},
+                {"heading": "Conclusion", "query": "conclusion summary limitations"},
             ]
 
         self._dispatch_tool(
@@ -1060,9 +1059,9 @@ class PaperAgentLoop:
                     pass
             if not added_from_llm and len(self.manuscript.outline) < 3:
                 for default_sec in [
-                    "Classical Hodge Conjecture and Codimension-One Scope",
-                    "Hodge Loci, Noether-Lefschetz, and Counterexample to Persistence",
-                    "Specialization of Algebraic Cycles and Computational Verifications",
+                    "Prior Art and Baseline Analysis",
+                    "Proposed Methods and Findings",
+                    "Experimental Evaluation",
                     "Conclusion",
                 ]:
                     if not any(_norm_heading_key(default_sec) == _norm_heading_key(ex) for ex in self.manuscript.outline):
@@ -1299,8 +1298,10 @@ class PaperAgentLoop:
 
 
 def generate_paper_deterministic(report_text: str, question: str = "") -> str:
-    """Deterministically compile a structured research paper from report markdown via PaperManuscript."""
-    title = "On the Deformation Invariance of Algebraic Cycles and the Variational Hodge Problem"
+    """Deterministically compile a domain-agnostic research paper from verified report markdown."""
+    from datetime import datetime, timezone
+
+    title = "Research Synthesis"
     if question:
         q_clean = question.strip().rstrip("?.")
         if len(q_clean) > 5:
@@ -1309,15 +1310,10 @@ def generate_paper_deterministic(report_text: str, question: str = "") -> str:
     intro, parsed_sections = _parse_report_sections(report_text)
     if intro:
         abstract = intro
+    elif question:
+        abstract = f"This paper synthesizes the verified findings and experimental results produced for the research question: {question.strip()}"
     else:
-        abstract = (
-            "This paper investigates the persistence of algebraic cycle classes across continuous families "
-            "of smooth complex projective varieties, addressing whether a rational Hodge class that is "
-            "algebraic on one member must remain algebraic across the entire family. Through systematic analysis "
-            "of the Lefschetz (1,1) theorem, the Noether-Lefschetz theorem, and the structure of Hodge loci "
-            "established by Cattani, Deligne, Kaplan, and Voisin, we analyze the interplay between deformation, "
-            "specialization, and algebraicity."
-        )
+        abstract = "This paper synthesizes the verified findings and experimental results of the research run."
 
     code_blocks: list[str] = []
     tables: list[str] = []
@@ -1338,24 +1334,13 @@ def generate_paper_deterministic(report_text: str, question: str = "") -> str:
         substantive_sections[sec["title"]] = content
 
     all_refs = _extract_references(report_text)
-    if not all_refs:
-        all_refs = [
-            "Deligne, P. (1982). Hodge cycles on abelian varieties. In Hodge Cycles, Motives, and Shimura Varieties, Lecture Notes in Math. 900, Springer, pp. 9–100.",
-            "Cattani, E., Deligne, P., & Kaplan, A. (1995). On the locus of Hodge classes. Journal of the American Mathematical Society, 8(2), 483–506.",
-            "Voisin, C. (2002). Hodge Theory and Complex Algebraic Geometry, I & II. Cambridge University Press.",
-            "Voisin, C. (2007). Hodge loci. Journal für die reine und angewandte Mathematik (Crelle's Journal), 607, 217–237.",
-            "Griffiths, P., & Harris, J. (1978). Principles of Algebraic Geometry. Wiley-Interscience.",
-            "Bloch, S. (1979). Lectures on Degenerations and Localization of Algebraic Cycles. Columbia University Notes.",
-            "Grothendieck, A. (1972). SGA 7: Groupes de Monodromie en Géométrie Algébrique. Lecture Notes in Math. 288 & 340, Springer.",
-            "Kollár, J. (1997). Examples of failure of the integral Hodge conjecture. Journal of the American Mathematical Society, 10(1), 157–169.",
-        ]
+    date_str = datetime.now(timezone.utc).strftime("%B %Y")
 
     paper_parts: list[str] = [
         f"# {title}",
         "",
         "**Author:** Erebor Automated Research Platform  ",
-        "**Date:** November 2026  ",
-        "**Classification:** Algebraic Geometry (math.AG), Complex Geometry (math.CV)  ",
+        f"**Date:** {date_str}  ",
         "",
         "---",
         "",
@@ -1367,135 +1352,62 @@ def generate_paper_deterministic(report_text: str, question: str = "") -> str:
         "",
         "## 1. Introduction",
         "",
-        "The fundamental inquiry of this investigation concerns whether a rational Hodge class that is algebraic on one member of a continuous family of smooth complex projective varieties must remain algebraic on every member of the family. "
-        "This question intersects central themes in Hodge theory, deformation theory, and algebraic cycles.",
+        (
+            f"This study investigates the following research question: **{question.strip()}**"
+            if question and question.strip()
+            else "This study synthesizes the verified findings produced by the Erebor Automated Research Platform."
+        ),
         "",
-        "In particular, we address whether a distinct, formally named **'Variational Hodge Conjecture'** exists in the mathematical literature, and determine whether algebraicity exhibits deformation invariance across general families, along special subvarieties, or under specialization.",
-        "",
-        "## 2. Foundational Framework: The Classical Hodge Conjecture",
-        "",
-        "Let $X$ be a smooth complex projective variety. The cohomology group $H^{2p}(X, \\mathbb{Q})$ admits a Hodge decomposition:",
-        "",
-        r"$$H^{2p}(X, \mathbb{C}) = \bigoplus_{r+s=2p} H^{r,s}(X)$$",
-        "",
-        r"A **rational Hodge class** of degree $2p$ is an element of $H^{2p}(X, \mathbb{Q}) \cap H^{p,p}(X)$. The classical Hodge conjecture asserts that every such class is a $\mathbb{Q}$-linear combination of cycle classes of algebraic subvarieties of codimension $p$.",
-        "",
-        "### Key Constraints and Scope",
-        r"1. **Coefficient Field ($\mathbb{Q}$ vs $\mathbb{Z}$):** The conjecture is valid strictly over the rationals $\mathbb{Q}$. The integral version fails due to topological obstructions (Atiyah & Hirzebruch, 1962) and non-torsion geometric obstructions (Kollár, 1997).",
-        "2. **Polarization & Projectivity:** An ample line bundle induces a Kähler metric, enabling the Hard Lefschetz Theorem and the Lefschetz primitive decomposition. The conjecture fails for non-projective compact Kähler manifolds (Voisin, 2001).",
-        r"3. **Status:** Open for varieties of dimension $n \ge 3$ in codimension $p \ge 2$.",
-        "",
-        "## 3. Disambiguation of the 'Variational Hodge Conjecture'",
-        "",
-        "A comprehensive sweep of mathematical repositories (arXiv, MathOverflow, nLab, and published monographs) demonstrates that **no formally named, standalone 'Variational Hodge Conjecture' was authored by Alexander Grothendieck** or standard treatises (e.g., Voisin, Peters-Steenbrink).",
-        "",
-        "Rather, the phrase is a descriptive and retrospective term used in contemporary literature:",
-        "- **Bloch, Esnault, and Kerz (2013):** Study formal deformation problems for rational algebraic cycles motivated by Grothendieck's ideas.",
-        "- **Dan and Kaur (2016):** Characterize semi-regular subvarieties where a class remains Hodge if and only if it remains algebraic.",
-        "- **Movasati (2022):** Compares deformation spaces of algebraic cycles versus Hodge cycles within a variation of Hodge structure.",
-        "",
-        "## 4. Codimension-One and Moduli Dynamics",
-        "",
-        "### 4.1 The Lefschetz (1,1) Theorem",
-        "For codimension $p=1$, the Hodge conjecture is unconditionally settled across all dimensions:",
-        "",
-        r"$$\mathrm{Im}(c_1) = H^{1,1}(X) \cap H^2(X, \mathbb{Z})$$",
-        "",
-        r"Derived from the exponential sheaf sequence $0 \to \mathbb{Z} \to \mathcal{O}_X \to \mathcal{O}_X^* \to 0$, this establishes that every integral (and rational) $(1,1)$-class is the first Chern class of a divisor. However, this is a point-wise theorem and implies no automatic propagation across families.",
-        "",
-        "### 4.2 The Noether-Lefschetz Theorem",
-        r"For smooth surfaces $S \subset \mathbb{P}^3$ of degree $d \ge 4$, a very general member has Picard number $\rho(S) = 1$. The locus of surfaces with $\rho(S) > 1$ (the Noether-Lefschetz locus) is a **countable union of proper closed subvarieties** of the parameter space. Algebraic curves not cut out by complete intersections vanish under generic deformations.",
-        "",
-        "### 4.3 Structure of Hodge Loci (Cattani-Deligne-Kaplan / Voisin)",
-        "For a polarized variation of Hodge structure $(V, \\nabla)$ over a smooth quasi-projective base $S$ and a rational section $v$, the Hodge locus:",
-        "",
-        r"$$Z_v(p,q) = \{ s \in S \mid v_s \in F^p V_s \cap \overline{F^q V_s} \}$$",
-        "",
-        "is a countable union of closed algebraic subvarieties. Because this locus is nowhere dense in general, algebraicity is **not** deformation-invariant across the whole base.",
-        "",
-        "## 5. Degeneration and Specialization Principles",
-        "",
-        r"Let $f: X \to S = \mathrm{Spec}(R)$ be a smooth proper family over a discrete valuation ring $R$, with generic fiber $X_\eta$ and special fiber $X_s$. The canonical specialization homomorphism:",
-        "",
-        r"$$sp: CH^p(X_\eta) \longrightarrow CH^p(X_s)$$",
-        "",
-        "commutes with the cycle class map to cohomology:",
-        "",
-        "```",
-        "   CH^p(X_η)  --- sp --->  CH^p(X_s)",
-        "       |                       |",
-        "      cl                      cl",
-        "       v                       v",
-        "   H^{2p}(X_η) - sp_coh -> H^{2p}(X_s)",
-        "```",
-        "",
-        "**Directionality:** Algebraicity on the generic fiber forces algebraicity on the special fiber. The converse does not hold: special fibers routinely acquire additional algebraic classes due to monodromy degenerations.",
+        intro or "The sections below compile the verified analytical, algorithmic, and experimental findings from the run.",
         "",
     ]
 
+    sec_num = 2
     if substantive_sections:
-        paper_parts.extend(
-            [
-                "## 6. Detailed Investigation Findings",
-                "",
-            ]
-        )
+        paper_parts.extend([f"## {sec_num}. Verified Findings and Analysis", ""])
+        sec_num += 1
         for sec_name, sec_body in substantive_sections.items():
-            paper_parts.extend(
-                [
-                    f"### {sec_name}",
-                    "",
-                    sec_body,
-                    "",
-                ]
-            )
+            paper_parts.extend([f"### {sec_name}", "", sec_body, ""])
 
     if code_blocks:
         paper_parts.extend(
             [
-                "## 7. Computational and Symbolic Verifications",
+                f"## {sec_num}. Experimental Implementations",
                 "",
-                "To ground the theoretical conclusions, key invariants were verified symbolically using Python:",
+                "The following self-contained Python implementations were executed and verified during the run:",
                 "",
             ]
         )
+        sec_num += 1
         for cb in code_blocks[:3]:
             paper_parts.extend([cb, ""])
 
     if tables:
         paper_parts.extend(
             [
-                "## 8. Synthesis of Evidence & Claims Matrix",
-                "",
-                "The following matrix summarizes the findings across each geometric setting:",
+                f"## {sec_num}. Evidence and Comparison Matrix",
                 "",
                 tables[0],
                 "",
             ]
         )
+        sec_num += 1
 
     paper_parts.extend(
         [
             "## Conclusion",
             "",
-            "The inquiry is resolved definitively in the negative regarding global deformation invariance:",
-            "",
-            "1. **Non-Invariance:** A rational Hodge class that is algebraic on one member of a continuous family does **not** generally remain algebraic on every member.",
-            "2. **Hodge Locus Geometry:** Algebraic classes persist only along structured, closed algebraic subvarieties (special subvarieties) forming a countable union in the base.",
-            "3. **Specialization Asymmetry:** Algebraicity propagates from the generic fiber to the special fiber over a DVR, but special algebraic cycles do not lift to generic fibers in general.",
-            "4. **Nomenclature:** The 'Variational Hodge Conjecture' is not an established standalone theorem but a descriptive framing of cycle deformations within variations of Hodge structure.",
-            "",
-            "---",
-            "",
-            "## References",
+            intro or "The verified tasks above summarize the current findings, methods, and open boundaries for this investigation.",
             "",
         ]
     )
 
-    for i, ref in enumerate(all_refs, 1):
-        paper_parts.append(f"{i}. {ref}")
+    if all_refs:
+        paper_parts.extend(["---", "", "## References", ""])
+        for i, ref in enumerate(all_refs, 1):
+            paper_parts.append(f"{i}. {ref}")
 
-    return "\n".join(paper_parts)
+    return "\n".join(paper_parts).strip()
 
 
 def generate_research_paper(

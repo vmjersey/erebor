@@ -44,6 +44,7 @@ class Daemon:
             artefacts_path=cfg.artefacts_path,
             lease_ttl_seconds=cfg.lease_ttl_seconds,
             llm=self.llm,
+            podman=cfg.podman,
         )
 
     def load_problem(self, problem_path: str) -> bool:

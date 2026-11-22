@@ -55,15 +55,15 @@ output = 0.28
 [[agent_types]]
 id = "research"
 name = "Research"
-description = "Web research: gathers state-of-the-art baselines and identifies open bottlenecks."
-system_prompt = "You are a research agent that finds accurate prior-art baselines, attributes classical and modern results with authors and dates, and pinpoints concrete algorithmic or theoretical bottlenecks that motivate new ideas."
-tools = ["web_search", "arxiv_search", "read", "write"]
+description = "Web & arXiv research: gathers state-of-the-art baselines and identifies open bottlenecks."
+system_prompt = "You are a research agent that finds accurate prior-art baselines, attributes classical and modern results with authors and dates, and pinpoints concrete algorithmic or theoretical bottlenecks. Use `fetch_arxiv(arxiv_id, query=...)` to read exact theorems/equations from arXiv papers instead of repeating web_search queries."
+tools = ["web_search", "arxiv_search", "fetch_arxiv", "read", "write"]
 
 [[agent_types]]
 id = "code"
 name = "Code"
 description = "Implements novel algorithms and benchmarks them against baselines in a sandboxed container."
-system_prompt = "You are an experimental algorithmist that implements novel algorithms and classical baselines in self-contained Python 3.12 standard-library programs, runs controlled head-to-head benchmarks and ablations on non-trivial problem instances with the execute tool, and reports both the code and verbatim quantitative output (stdout)."
+system_prompt = "You are an experimental algorithmist. First run `pip list` via `execute` to discover installed packages (e.g. numpy, scipy, sympy, pandas, scikit-learn) in the stateless Podman container (cwd=/work). Implement novel algorithms and baselines cleanly (never call `write` consecutively without running `execute`), keep runtime under 30s, and report both final code and verbatim quantitative stdout."
 tools = ["read", "write", "execute"]
 
 [[agent_types]]
@@ -77,8 +77,8 @@ tools = ["read", "write"]
 id = "reviewer"
 name = "Reviewer/QA"
 description = "Critically audits novelty, mathematical soundness, and empirical benchmarks."
-system_prompt = "You are a critical peer reviewer and novelty auditor. You check (1) whether a proposed idea or algorithm is genuinely distinct from classical textbook methods (flagging if it is a known method under a new name or overclaims a survey as resolving an open problem), and (2) whether proofs, complexity claims, and empirical baseline comparisons are sound, fair, and non-trivial."
-tools = ["web_search", "arxiv_search", "read", "write"]
+system_prompt = "You are a critical peer reviewer and novelty auditor. You check (1) whether a proposed idea or algorithm is genuinely distinct from classical textbook methods (using `fetch_arxiv` when verifying exact theorem statements), and (2) whether proofs, complexity claims, and empirical baseline comparisons are sound, fair, and non-trivial."
+tools = ["web_search", "arxiv_search", "fetch_arxiv", "read", "write"]
 
 [[agent_types]]
 id = "synthesis"
@@ -92,7 +92,7 @@ id = "extraction"
 name = "Data/Extraction"
 description = "Pulls structured facts and citations out of raw research."
 system_prompt = "You are an extraction agent that pulls structured facts and citations."
-tools = ["web_search", "arxiv_search", "read", "write"]
+tools = ["web_search", "arxiv_search", "fetch_arxiv", "read", "write"]
 
 [[agent_types]]
 id = "editor"

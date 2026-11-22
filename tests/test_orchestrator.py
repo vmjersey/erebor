@@ -934,6 +934,13 @@ def test_verify_includes_agent_type_and_clarified_distinguishes_verdicts():
     verdict, _note = asyncio.run(orch._verify(task))
     assert verdict == "verified"
     assert "AGENT TYPE: code (attempt #3)" in captured["user"]
+    assert "GROUND-TRUTH PODMAN EXECUTION LOG:" in captured["user"]
+
+    # When a real execution_log is attached, the verifier sees the verbatim container output
+    task["execution_log"] = "exit_code: 0\nstdout:\nmean=0.501"
+    verdict2, _note2 = asyncio.run(orch._verify(task))
+    assert verdict2 == "verified"
+    assert "exit_code: 0\nstdout:\nmean=0.501" in captured["user"]
 
     c_inc = orch._clarified(task, "missing confidence interval", verdict="newtask")
     assert "Previous attempt was incomplete: missing confidence interval" in c_inc

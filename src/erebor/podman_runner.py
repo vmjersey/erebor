@@ -46,12 +46,19 @@ class PodmanRunner:
         return flags
 
     def run_script(
-        self, code: str, agent_type: str | None = None, workdir: str | None = None
+        self,
+        code: str,
+        agent_type: str | None = None,
+        workdir: str | None = None,
+        parent_workdirs: dict[str, str] | None = None,
     ) -> RunResult:
         """Run Python source inside a container; returns stdout/stderr/exit code.
 
         When `workdir` is provided, it is bind-mounted at `/work` (with `-w /work`) so scripts can
         read/write task artefacts alongside the mounted script at `/tmp/script.py`.
+        Any `parent_workdirs` (`{parent_id: host_dir}`) are mounted read-only at
+        `/work/parents/task-<parent_id>` so downstream `code` tasks can import parent modules
+        or read parent datasets directly.
         """
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
             fh.write(code)
@@ -67,6 +74,10 @@ class PodmanRunner:
             else:
                 cmd += ["-v", f"{tmp}:/work/script.py:ro,z", "-w", "/work"]
                 script_target = "/work/script.py"
+            for pid, pdir in sorted((parent_workdirs or {}).items()):
+                ppath = Path(pdir).resolve()
+                if ppath.is_dir():
+                    cmd += ["-v", f"{ppath}:/work/parents/task-{pid}:ro,z"]
             image = self._image_for(agent_type)
             flags = self._effective_flags()
             cmd += flags

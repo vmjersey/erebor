@@ -8,10 +8,14 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "function",
         "function": {
             "name": "search_context",
-            "description": "Semantic search over previously completed research context.",
+            "description": "Semantic search over previously verified research context (optionally filtered by agent_type).",
             "parameters": {
                 "type": "object",
-                "properties": {"query": {"type": "string"}, "k": {"type": "integer"}},
+                "properties": {
+                    "query": {"type": "string"},
+                    "k": {"type": "integer"},
+                    "agent_type": {"type": "string", "description": "Optional filter (e.g. 'code', 'planner', 'research')."},
+                },
                 "required": ["query"],
             },
         },

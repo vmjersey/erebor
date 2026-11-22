@@ -85,15 +85,22 @@ def test_extract_references():
 
 def test_generate_paper_deterministic_structure():
     paper = generate_paper_deterministic(SAMPLE_REPORT, question="Does a Hodge class remain algebraic?")
-    assert "# Investigation into Does a Hodge class remain algebraic" in paper or "# On the Deformation Invariance" in paper
+    assert "# Investigation into Does a Hodge class remain algebraic" in paper
     assert "## Abstract" in paper
     assert "## 1. Introduction" in paper
-    assert "## 2. Foundational Framework" in paper
+    assert "## 2. Verified Findings and Analysis" in paper
     assert "```python" in paper
     assert "check_hodge()" in paper
     assert "## References" in paper
     assert "[orchestrator note:" not in paper
     assert "Success criterion:" not in paper
+
+    # Domain-agnostic check: an unrelated topic must never leak Hodge Conjecture text
+    ml_report = "# Research Report\n\nQuestion: Streaming triangle counting.\n\nWe propose a reservoir estimator.\n\n## Reservoir Estimator\n\nVariance bound proved.\n"
+    ml_paper = generate_paper_deterministic(ml_report, question="Streaming triangle counting")
+    assert "Hodge" not in ml_paper
+    assert "Deligne" not in ml_paper
+    assert "Reservoir Estimator" in ml_paper
 
 
 def test_generate_research_paper_empty_and_fallback():

@@ -24,6 +24,7 @@ NAV = [
     ("/report", "Report", "report"),
     ("/paper", "Paper", "paper"),
     ("/usage", "Usage", "usage"),
+    ("/analytics", "Analytics", "analytics"),
 ]
 
 
@@ -530,6 +531,67 @@ def build_app(
             f"<tbody><tr><td>{tin}</td><td>{tout}</td><td>{cost:.4f}</td></tr></tbody></table></div>"
             f"{breakdown}"
             f"{by_task}"
+        ) + _end_html()
+
+    @app.get("/analytics", response_class=HTMLResponse)
+    def analytics(request: Request) -> str:
+        all_tasks = store.get_tasks()
+        by_task_usage = {int(u["task_id"]): u for u in store.get_usage_by_task()}
+        total_tasks = len(all_tasks)
+        verified_tasks = [t for t in all_tasks if t.state == "verified"]
+        failed_tasks = [t for t in all_tasks if t.state == "failed"]
+        first_pass = [t for t in verified_tasks if (t.requeue_count or 0) == 0]
+        judged = len(verified_tasks) + len(failed_tasks)
+        pass_rate = (100.0 * len(verified_tasks) / judged) if judged else 0.0
+        first_pass_rate = (100.0 * len(first_pass) / len(verified_tasks)) if verified_tasks else 0.0
+
+        productive_cost = sum(float(by_task_usage.get(t.id, {}).get("cost", 0.0)) for t in verified_tasks)
+        wasted_cost = sum(float(by_task_usage.get(t.id, {}).get("cost", 0.0)) for t in failed_tasks)
+        cost_per_verified = (productive_cost / len(verified_tasks)) if verified_tasks else 0.0
+        avg_requeues = (sum(int(t.requeue_count or 0) for t in all_tasks) / total_tasks) if total_tasks else 0.0
+
+        by_type: dict[str, dict] = {}
+        for t in all_tasks:
+            at = t.required_agent_type or "(unassigned)"
+            row = by_type.setdefault(
+                at, {"total": 0, "verified": 0, "first_pass": 0, "failed": 0, "requeues": 0, "cost": 0.0}
+            )
+            row["total"] += 1
+            if t.state == "verified":
+                row["verified"] += 1
+                if (t.requeue_count or 0) == 0:
+                    row["first_pass"] += 1
+            elif t.state == "failed":
+                row["failed"] += 1
+            row["requeues"] += int(t.requeue_count or 0)
+            row["cost"] += float(by_task_usage.get(t.id, {}).get("cost", 0.0))
+
+        type_rows = "".join(
+            f"<tr><td>{_escape(at)}</td><td>{d['total']}</td><td>{d['verified']}</td><td>{d['failed']}</td>"
+            f"<td>{(100.0 * d['first_pass'] / d['verified']):.0f}%</td>"
+            f"<td>{(d['requeues'] / d['total']):.2f}</td>"
+            f"<td>${d['cost']:.4f}</td></tr>"
+            if d["verified"]
+            else f"<tr><td>{_escape(at)}</td><td>{d['total']}</td><td>{d['verified']}</td><td>{d['failed']}</td>"
+            f"<td>-</td><td>{(d['requeues'] / d['total']):.2f}</td><td>${d['cost']:.4f}</td></tr>"
+            for at, d in sorted(by_type.items(), key=lambda kv: (-kv[1]["total"], kv[0]))
+        ) or _empty_row(7)
+
+        summary_cards = (
+            f"<div style='display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:.75rem; margin-bottom:1.25rem'>"
+            f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>Verification pass rate</div><div class='sw-stat-value ok'>{pass_rate:.1f}%</div><small>{len(verified_tasks)}/{judged} terminal judged</small></div>"
+            f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>First-pass verified</div><div class='sw-stat-value ok'>{first_pass_rate:.1f}%</div><small>{len(first_pass)}/{len(verified_tasks)} zero-requeue</small></div>"
+            f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>Cost / verified task</div><div class='sw-stat-value'>${cost_per_verified:.4f}</div><small>avg {avg_requeues:.2f} requeues/task</small></div>"
+            f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>Productive vs Failed spend</div><div class='sw-stat-value'>${productive_cost:.4f}</div><small class='bad'>${wasted_cost:.4f} on failed tasks</small></div>"
+            f"</div>"
+        )
+        return _base_html("analytics") + (
+            f"<div class='sw-card'><h1>Run Analytics</h1><p class='dim'>Verification efficiency, retry rates, and cost attribution across agent types.</p></div>"
+            f"{summary_cards}"
+            f"<div class='sw-card'><h3>Performance by Agent Type</h3>"
+            f"<div class='sw-table-wrap'><table><thead><tr>"
+            f"<th>Agent Type</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Attributed Cost</th>"
+            f"</tr></thead><tbody>{type_rows}</tbody></table></div></div>"
         ) + _end_html()
 
     @app.get("/report", response_class=HTMLResponse)

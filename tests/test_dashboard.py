@@ -366,4 +366,24 @@ def test_publish_report_and_artefact_endpoints(tmp_path):
     assert "Re-create Paper" in r_rep_post.text
 
 
+def test_analytics_page_computes_verification_and_cost_metrics(client):
+    tc, store = client
+    t1 = store.add_task("Code OK", "d", "code", 10, "verified", "o")
+    t2 = store.add_task("Code Retry", "d", "code", 10, "verified", "o")
+    store.incr_requeue_count(t2.id)
+    t3 = store.add_task("Planner Fail", "d", "planner", 10, "failed", "o")
+    store.record_task_usage(t1.id, "m1", 100, 50, 0.02)
+    store.record_task_usage(t2.id, "m1", 200, 100, 0.04)
+    store.record_task_usage(t3.id, "m1", 300, 150, 0.06)
+
+    r = tc.get("/analytics")
+    assert r.status_code == 200
+    assert "Run Analytics" in r.text
+    assert "66.7%" in r.text  # 2 verified / 3 terminal judged
+    assert "50.0%" in r.text  # 1 first-pass / 2 verified
+    assert "$0.0600" in r.text  # productive spend and failed spend
+    assert "code" in r.text and "planner" in r.text
+
+
+
 

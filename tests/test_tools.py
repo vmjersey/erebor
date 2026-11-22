@@ -75,6 +75,64 @@ def test_read_rejects_path_escape(tmp_path):
     assert "outside task workdir" in out
 
 
+def test_read_parent_artefact_exact_file_and_rejects_escape(tmp_path):
+    cur = tmp_path / "task-10"
+    parent = tmp_path / "task-7"
+    cur.mkdir()
+    parent.mkdir()
+    (parent / "benchmarks.py").write_text("VALUE = 42\n")
+
+    ctx = ToolContext(workdir=str(cur), parent_workdirs={"7": str(parent)})
+    rc = ToolConfig(name="read")
+
+    ok = run_tool(rc, ctx, {"path": "/work/parents/task-7/benchmarks.py"})
+    assert "VALUE = 42" in ok
+
+    # Unmounted parent ID rejected
+    bad_id = run_tool(rc, ctx, {"path": "/work/parents/task-99/benchmarks.py"})
+    assert "ERROR:" in bad_id
+
+    # Directory listing under /work/parents/task-7 rejected (exact file path required)
+    bad_dir = run_tool(rc, ctx, {"path": "/work/parents/task-7/."})
+    assert "ERROR:" in bad_dir
+
+    # Path traversal rejected
+    bad_esc = run_tool(rc, ctx, {"path": "/work/parents/task-7/../../etc/passwd"})
+    assert "ERROR:" in bad_esc
+
+    # Write into parent mount rejected
+    wc = ToolConfig(name="write")
+    bad_write = run_tool(wc, ctx, {"path": "/work/parents/task-7/hack.py", "content": "x"})
+    assert "ERROR:" in bad_write
+
+
+def test_fetch_arxiv_html_and_pdf_fallback(monkeypatch):
+    from erebor.tools import fetch_arxiv
+
+    # 1. ar5iv HTML path with query excerpting
+    html_body = (
+        "<html><body><h1>Conformal Prediction Beyond Exchangeability</h1>"
+        + ("<p>Background intro text. " * 40)
+        + "</p><p>Theorem 1: The coverage gap is bounded by the sum of total variation distances.</p></body></html>"
+    )
+    monkeypatch.setattr(fetch_arxiv, "http_get", lambda url, timeout=30, user_agent=None: (200, html_body, "text/html"))
+    out = run_tool(ToolConfig(name="fetch_arxiv"), ToolContext(), {"arxiv_id": "2202.13415", "query": "Theorem 1"})
+    assert "source=ar5iv-html" in out
+    assert "total variation distances" in out
+
+    # 2. PDF fallback when ar5iv returns 404
+    monkeypatch.setattr(fetch_arxiv, "http_get", lambda url, timeout=30, user_agent=None: (404, "", "text/html"))
+    monkeypatch.setattr(fetch_arxiv, "_download_bytes", lambda url, timeout=45, max_bytes=12_000_000: (200, b"%PDF-1.4 fake"))
+    monkeypatch.setattr(
+        fetch_arxiv,
+        "_parse_pdf_bytes",
+        lambda data: "Algorithm 1: Adaptive Conformal Inference\nalpha_{t+1} = alpha_t + gamma * (alpha - err_t).",
+    )
+    out2 = run_tool(ToolConfig(name="fetch_arxiv"), ToolContext(), {"arxiv_id": "arXiv:2106.00170", "query": "Algorithm 1"})
+    assert "source=arxiv-pdf" in out2
+    assert "alpha_{t+1} = alpha_t + gamma" in out2
+
+
 def test_spec_for_wires_registry_and_config():
     from erebor.agents import spec_for
     from erebor.config import AgentType
@@ -172,5 +230,11 @@ def test_podman_runner_mounts_workdir_and_enforces_default_sandbox_flags(tmp_pat
     # Explicit --memory=1g override is preserved without duplicating --memory=512m
     assert "--memory=1g" in cmd
     assert "--memory=512m" not in cmd
+
+    # Parent workdirs are mounted read-only at /work/parents/task-<pid>
+    parent_dir = tmp_path / "parent-7"
+    parent_dir.mkdir()
+    runner.run_script("print('hi')", agent_type="code", workdir=str(tmp_path), parent_workdirs={"7": str(parent_dir)})
+    assert f"{parent_dir.resolve()}:/work/parents/task-7:ro,z" in captured["cmd"]
 
 

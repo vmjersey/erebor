@@ -132,3 +132,36 @@ def test_llm_stream_drain_aborts_on_stop(tmp_path):
 
     result = asyncio.run(_drive())
     assert result == ""  # abandoned stream returns nothing rather than hanging forever
+
+
+def test_duplicate_search_query_guard(tmp_path, monkeypatch):
+    from erebor.tools import web_search
+
+    calls = {"n": 0}
+
+    def fake_search(ctx, args):
+        calls["n"] += 1
+        return f"Results for {args['query']}"
+
+    monkeypatch.setattr(web_search, "run_web_search", fake_search)
+    # Also patch BUILTIN_TOOLS entry
+    from erebor import tools as tools_mod
+
+    orig_schema, orig_fn = tools_mod.BUILTIN_TOOLS["web_search"]
+    tools_mod.BUILTIN_TOOLS["web_search"] = (orig_schema, fake_search)
+    try:
+        h, _llm = _harness(tmp_path)
+        task = {"id": 1, "title": "T", "description": "d", "required_agent_type": "research"}
+
+        async def _drive():
+            out1 = await h._run_llm_tool(FakeClient(), 1, task, "web_search", {"query": "Barber 2023 NexCP"})
+            out2 = await h._run_llm_tool(FakeClient(), 1, task, "web_search", {"query": "  barber   2023 nexcP "})
+            return out1, out2
+
+        o1, o2 = asyncio.run(_drive())
+        assert "Results for Barber 2023 NexCP" in o1
+        assert "ALREADY SEARCHED (web_search)" in o2
+        assert calls["n"] == 1
+    finally:
+        tools_mod.BUILTIN_TOOLS["web_search"] = (orig_schema, orig_fn)
+

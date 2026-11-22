@@ -1,0 +1,18 @@
+# Optional Scientific Python sandbox image for Erebor `code` agents.
+# Build with:
+#   podman build -t erebor-sandbox:latest -f Containerfile.sandbox .
+# Then set in agent.toml / erebor.toml:
+#   [podman.images]
+#   code = "erebor-sandbox:latest"
+FROM python:3.12-slim
+
+RUN pip install --no-cache-dir \
+    numpy \
+    scipy \
+    sympy \
+    pandas \
+    networkx \
+    scikit-learn \
+    matplotlib
+
+WORKDIR /work

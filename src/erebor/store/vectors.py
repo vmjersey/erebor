@@ -1,4 +1,4 @@
-"""Embedded ChromaDB vector store for semantic search over completed task descriptions and results."""
+"""Embedded ChromaDB vector store for semantic search over verified task descriptions and results."""
 from __future__ import annotations
 
 import threading
@@ -9,6 +9,37 @@ import chromadb
 
 from ..config import EmbeddingsConfig
 from ..llm import embeddings_client
+
+DEFAULT_CHUNK_CHARS = 1500
+DEFAULT_CHUNK_OVERLAP = 200
+DEFAULT_MAX_DISTANCE = 0.75
+
+
+def chunk_text(text: str, chunk_chars: int = DEFAULT_CHUNK_CHARS, overlap: int = DEFAULT_CHUNK_OVERLAP) -> list[str]:
+    """Split long task outputs into overlapping chunks aligned on paragraph/line boundaries."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    if len(text) <= chunk_chars:
+        return [text]
+    chunks: list[str] = []
+    start = 0
+    n = len(text)
+    while start < n:
+        end = min(n, start + chunk_chars)
+        if end < n:
+            split_at = text.rfind("\n\n", start + chunk_chars // 2, end)
+            if split_at == -1:
+                split_at = text.rfind("\n", start + chunk_chars // 2, end)
+            if split_at != -1 and split_at > start:
+                end = split_at
+        piece = text[start:end].strip()
+        if piece:
+            chunks.append(piece)
+        if end >= n:
+            break
+        start = max(end - overlap, start + 1)
+    return chunks
 
 
 class VectorStore:
@@ -30,33 +61,86 @@ class VectorStore:
         return self._ef.embed_query(text) if hasattr(self._ef, "embed_query") else self._ef(text)
 
     def upsert(self, chroma_id: str, text: str, metadata: dict[str, Any] | None = None) -> list[float]:
-        vec = self._embed(text)
-        md = metadata or {}
+        """Upsert a single document or chunked document set (clearing prior chunks for the same task_id)."""
+        chunks = chunk_text(text)
+        if not chunks:
+            return []
+        base_md = dict(metadata or {})
+        if len(chunks) == 1:
+            vec = self._embed(chunks[0])
+            md = {**base_md, "chunk_idx": 0}
+            with self._lock:
+                self._col.upsert(ids=[chroma_id], documents=[chunks[0]], embeddings=[vec], metadatas=[md])
+            return vec
+        ids: list[str] = []
+        vecs: list[list[float]] = []
+        metas: list[dict[str, Any]] = []
+        for idx, ch in enumerate(chunks):
+            cid = chroma_id if idx == 0 else f"{chroma_id}#c{idx}"
+            ids.append(cid)
+            vecs.append(self._embed(ch))
+            metas.append({**base_md, "chunk_idx": idx})
         with self._lock:
-            self._col.upsert(ids=[chroma_id], documents=[text], embeddings=[vec], metadatas=[md])
-        return vec
+            if "task_id" in base_md:
+                try:
+                    self._col.delete(where={"task_id": base_md["task_id"]})
+                except Exception:  # noqa: BLE001
+                    pass
+            self._col.upsert(ids=ids, documents=chunks, embeddings=vecs, metadatas=metas)
+        return vecs[0]
 
-    def delete(self, chroma_id: str) -> None:
+    def delete(self, chroma_id: str, task_id: int | None = None) -> None:
         with self._lock:
+            if task_id is not None:
+                try:
+                    self._col.delete(where={"task_id": int(task_id)})
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
             self._col.delete(ids=[chroma_id])
 
-    def search(self, query: str, k: int = 5) -> list[dict[str, Any]]:
-        if self._col.count() == 0:
+    def search(
+        self,
+        query: str,
+        k: int = 5,
+        max_distance: float | None = DEFAULT_MAX_DISTANCE,
+        agent_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        total = self._col.count()
+        if total == 0:
             return []
+        n_results = min(max(1, int(k)), total)
+        where = {"agent_type": agent_type} if agent_type else None
+        kwargs: dict[str, Any] = {"n_results": n_results}
+        if where:
+            kwargs["where"] = where
         if self._ef is not None:
             qvec = self._embed(query)
-            res = self._col.query(query_embeddings=[qvec], n_results=k)
+            res = self._col.query(query_embeddings=[qvec], **kwargs)
         else:
-            res = self._col.query(query_texts=[query], n_results=k)
-        return [
-            {
-                "id": (res["ids"][0][i] if res.get("ids") else None),
-                "task_id": (res["metadatas"][0][i].get("task_id") if res.get("metadatas") else None),
-                "text": (res["documents"][0][i] if res.get("documents") else ""),
-                "distance": (res["distances"][0][i] if res.get("distances") else None),
-            }
-            for i in range(len(res.get("metadatas", [[]])[0] or []))
-        ]
+            res = self._col.query(query_texts=[query], **kwargs)
+        hits: list[dict[str, Any]] = []
+        metas = (res.get("metadatas") or [[]])[0] or []
+        ids = (res.get("ids") or [[]])[0] or []
+        docs = (res.get("documents") or [[]])[0] or []
+        dists = (res.get("distances") or [[]])[0] or []
+        for i in range(len(metas)):
+            dist = dists[i] if i < len(dists) else None
+            if max_distance is not None and dist is not None and float(dist) > max_distance:
+                continue
+            md = metas[i] or {}
+            hits.append(
+                {
+                    "id": ids[i] if i < len(ids) else None,
+                    "task_id": md.get("task_id"),
+                    "title": md.get("title"),
+                    "agent_type": md.get("agent_type"),
+                    "chunk_idx": md.get("chunk_idx", 0),
+                    "text": docs[i] if i < len(docs) else "",
+                    "distance": dist,
+                }
+            )
+        return hits
 
     def count(self) -> int:
         with self._lock:

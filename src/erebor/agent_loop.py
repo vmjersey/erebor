@@ -51,6 +51,8 @@ class AgentHarness:
         self.agent_types_by_id = {t.id: t for t in cfg.agent_types}
         self._current_tid: int | None = None
         self._current_workdir: str | None = None
+        self._current_parent_workdirs: dict[str, str] = {}
+        self._seen_queries: set[tuple[str, str]] = set()
         self._lease_thread: threading.Thread | None = None
         self._agent_id: int | None = None
 
@@ -151,6 +153,10 @@ class AgentHarness:
                     "Verified findings from parent dependency task(s) (use these directly to complete this task):\n"
                     + "\n\n".join(p_blocks)
                 )
+        pdirs = claimed.get("parent_workdirs") or {}
+        if pdirs:
+            mounted = ", ".join(f"/work/parents/task-{pid}" for pid in sorted(pdirs))
+            parts.append(f"Parent task artefact directories mounted read-only in Podman: {mounted}")
         if claimed.get("recovered"):
             prior_text = "".join(claimed.get("prior_transcript") or [])
             prior_arts = ", ".join(claimed.get("prior_artefacts") or [])
@@ -173,6 +179,7 @@ class AgentHarness:
         tid = task["id"]
         workdir = claimed.get("workdir")
         self._current_workdir = workdir
+        self._current_parent_workdirs = dict(claimed.get("parent_workdirs") or {})
         console(f"erebor-agent {self.name}: claimed #{tid} '{task['title']}' (workdir={workdir})")
         log.info("agent %s claimed task %s (%s)", self.name, tid, task["title"])
         await self._act(c, tid, "claim", f"{self.name} claimed task", task["title"])
@@ -299,6 +306,7 @@ class AgentHarness:
             c, tid, "llm_start",
             f"calling model {self.cfg.llm.model} (base={self.cfg.llm.base_url}, timeout={self.cfg.llm.timeout}s)",
         )
+        self._seen_queries = set()
         messages, tools = self._build_initial_messages(task, context, resume)
         use_tools = bool(tools)
         if use_tools:
@@ -402,9 +410,26 @@ class AgentHarness:
 
     async def _run_llm_tool(self, c: EreborClient, tid: int, task: dict, name: str, args: dict) -> str:
         """Execute one LLM-requested tool call; returns a string for the model."""
+        if name in ("web_search", "arxiv_search"):
+            norm_q = " ".join(str(args.get("query", "")).lower().split())
+            if norm_q and (name, norm_q) in self._seen_queries:
+                return (
+                    f"ALREADY SEARCHED ({name}): you already ran this exact query in this task. "
+                    "Use `fetch_arxiv` if you need full paper equations/theorems, try a distinct query, "
+                    "or synthesize from the results already returned."
+                )
+            if norm_q:
+                self._seen_queries.add((name, norm_q))
         if name == "search_context":
             try:
-                hits = _loads(await c.tool("search_context", query=str(args.get("query", "")), k=int(args.get("k") or 4)))
+                hits = _loads(
+                    await c.tool(
+                        "search_context",
+                        query=str(args.get("query", "")),
+                        k=int(args.get("k") or 4),
+                        agent_type=str(args.get("agent_type") or ""),
+                    )
+                )
                 return json.dumps(hits, default=str)[:12000]
             except Exception as exc:  # noqa: BLE001
                 return f"ERROR (search_context): {type(exc).__name__}: {exc}"
@@ -414,12 +439,21 @@ class AgentHarness:
         ctx = ToolContext(
             agent_type=task.get("required_agent_type"),
             workdir=self._current_workdir or self.workdir,
+            parent_workdirs=self._current_parent_workdirs,
             runner=self.podman,
         )
         try:
-            return await asyncio.to_thread(run_tool, tc, ctx, args)
+            out = await asyncio.to_thread(run_tool, tc, ctx, args)
         except Exception as exc:  # noqa: BLE001
             return f"ERROR ({name}): {type(exc).__name__}: {exc}"
+        if name == "execute":
+            # Persist ground-truth Podman execution log so the orchestrator verifier can audit
+            # real container exit codes / stdout rather than trusting self-reported prose.
+            code_src = str(args.get("code", ""))
+            if code_src.strip():
+                await self._save(c, tid, "last_execute.py", code_src, "code")
+            await self._save(c, tid, "last_execute.log", out, "log")
+        return out
 
     async def _llm_stream(self, c: EreborClient, tid: int, messages: list) -> str:
         """Stream the LLM response and push transcript deltas to the daemon near-live."""
@@ -502,6 +536,18 @@ class AgentHarness:
         except ValueError:
             pass  # not the main thread
 
+    def _merge_daemon_podman(self, daemon_podman: dict | None) -> None:
+        """Inherit [podman] images/run_flags from the daemon (erebor.toml), with local agent.toml taking precedence."""
+        if not isinstance(daemon_podman, dict):
+            return
+        d_images = daemon_podman.get("images") or {}
+        d_flags = daemon_podman.get("run_flags") or []
+        merged_images = {**d_images, **(self.cfg.podman.images or {})}
+        merged_flags = list(self.cfg.podman.run_flags) if self.cfg.podman.run_flags else list(d_flags)
+        if merged_images != self.cfg.podman.images or merged_flags != self.cfg.podman.run_flags:
+            self.cfg.podman = PodmanConfig(images=merged_images, run_flags=merged_flags)
+            self.podman = PodmanRunner(self.cfg.podman)
+
     async def run_forever(self) -> None:
         self._install_signal_handlers()
         self._ping_llm()
@@ -518,6 +564,8 @@ class AgentHarness:
             if reg and reg.get("agent"):
                 self._agent_id = reg["agent"].get("id")
                 self._persist_agent_id(self._agent_id)
+            if reg and reg.get("podman"):
+                self._merge_daemon_podman(reg["podman"])
             console(
                 f"erebor-agent {self.name}: connected to daemon at {self.url} "
                 f"[uid={self.agent_uid[:8]} id={self._agent_id} workdir={self.workdir}]"

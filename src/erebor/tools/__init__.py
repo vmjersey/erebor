@@ -20,6 +20,7 @@ from ..config import PodmanConfig, ToolConfig
 from ._http import MAX_TOOL_OUTPUT_CHARS
 from .arxiv import run_arxiv_search
 from .execute import run_execute
+from .fetch_arxiv import run_fetch_arxiv
 from .http import run_http
 from .readwrite import run_read, run_write
 from .web_search import run_web_search
@@ -32,6 +33,7 @@ class ToolContext:
     podman: PodmanConfig | None = None
     agent_type: str | None = None
     workdir: str | None = None
+    parent_workdirs: dict[str, str] = field(default_factory=dict)
     daemon_url: str | None = None
     client: Any = None
     extra: dict[str, Any] = field(default_factory=dict)
@@ -57,6 +59,27 @@ BUILTIN_TOOLS: dict[str, tuple[dict[str, Any], Callable[[ToolContext, dict[str, 
             },
         },
         run_arxiv_search,
+    ),
+    "fetch_arxiv": (
+        {
+            "type": "function",
+            "function": {
+                "name": "fetch_arxiv",
+                "description": (
+                    "Fetch full paper text for an arXiv ID via ar5iv HTML with automatic arXiv PDF download/parse fallback. "
+                    "Pass an optional `query` (e.g. 'Theorem 1' or 'Algorithm 1') to extract matching passages."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "arxiv_id": {"type": "string", "description": "arXiv identifier, e.g. '2202.13415' or '2106.00170'."},
+                        "query": {"type": "string", "description": "Optional keywords or theorem/section name to focus excerpts."},
+                    },
+                    "required": ["arxiv_id"],
+                },
+            },
+        },
+        run_fetch_arxiv,
     ),
     "web_search": (
         {
@@ -96,10 +119,18 @@ BUILTIN_TOOLS: dict[str, tuple[dict[str, Any], Callable[[ToolContext, dict[str, 
             "type": "function",
             "function": {
                 "name": "read",
-                "description": "Read a file from this task's working directory (artefacts/task-<id>).",
+                "description": (
+                    "Read a file from this task's working directory (artefacts/task-<id>), or read an exact "
+                    "parent task artefact file via `/work/parents/task-<pid>/<filename>`."
+                ),
                 "parameters": {
                     "type": "object",
-                    "properties": {"path": {"type": "string", "description": "File path relative to the task workdir."}},
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Relative path in task workdir, or exact `/work/parents/task-<pid>/<filename>`.",
+                        }
+                    },
                     "required": ["path"],
                 },
             },

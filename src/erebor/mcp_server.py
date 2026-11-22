@@ -11,7 +11,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from .config import RESUME_CONTEXT_CHARS, AgentType
+from .config import RESUME_CONTEXT_CHARS, AgentType, PodmanConfig
 from .llm import Budget
 from .logging import get_logger
 from .store.db import Agent, Task, TaskStore
@@ -67,6 +67,7 @@ class EreborServer:
         artefacts_path: str = "artefacts",
         lease_ttl_seconds: float = 240.0,
         llm: Any = None,
+        podman: PodmanConfig | None = None,
     ) -> None:
         self.store = store
         self.vectors = vectors
@@ -75,6 +76,7 @@ class EreborServer:
         self.artefacts_path = artefacts_path
         self.lease_ttl_seconds = lease_ttl_seconds
         self.llm = llm
+        self.podman = podman or PodmanConfig()
         self.server = MCPServer("erebor", instructions="Erebor Automated Research Platform MCP interface.")
         self._register_tools()
         self._register_resources()
@@ -102,8 +104,12 @@ class EreborServer:
             os.makedirs(workdir, exist_ok=True)
             detail = self.store.task_detail(task.id)
             parent_results = []
+            parent_workdirs: dict[str, str] = {}
             for pid in self.store.get_dependencies(task.id):
                 pt = self.store.get_task(pid)
+                pdir = os.path.join(self.artefacts_path, f"task-{pid}")
+                if os.path.isdir(pdir):
+                    parent_workdirs[str(pid)] = os.path.abspath(pdir)
                 if pt and (pt.result or "").strip():
                     parent_results.append(
                         {
@@ -117,6 +123,7 @@ class EreborServer:
                     "claimed": True,
                     "recovered": recovered,
                     "workdir": workdir,
+                    "parent_workdirs": parent_workdirs,
                     "lease_ttl": self.lease_ttl_seconds,
                     "task": _task_dict(task, self.store),
                     "prior_activity": detail["activity"] if detail else [],
@@ -203,11 +210,11 @@ class EreborServer:
                     self.store.set_run(rs)
             return json.dumps({"total_tokens": self.budget.total_tokens, "cost": self.budget.cost})
 
-        @s.tool(name="search_context", description="Semantic search over previously completed task context.")
-        def search_context(query: str, k: int = 5) -> str:
+        @s.tool(name="search_context", description="Semantic search over verified task context (optionally filtered by agent_type).")
+        def search_context(query: str, k: int = 5, agent_type: str = "") -> str:
             if self.vectors is None:
                 return json.dumps([])
-            return json.dumps(self.vectors.search(query, k))
+            return json.dumps(self.vectors.search(query, k=k, agent_type=agent_type or None))
 
         @s.tool(name="propose_task", description="Place a new task into the queue as 'proposed' for approval.")
         def propose_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, created_by: str = "") -> str:
@@ -255,7 +262,12 @@ class EreborServer:
             if t and self.vectors is not None:
                 try:
                     cid = f"task-{task_id}"
-                    self.vectors.upsert(cid, f"{t.description}\n===RESULT===\n{t.result or ''}", {"task_id": task_id})
+                    meta = {
+                        "task_id": task_id,
+                        "title": (t.title or "")[:120],
+                        "agent_type": t.required_agent_type or "research",
+                    }
+                    self.vectors.upsert(cid, f"{t.title}\n{t.description}\n===RESULT===\n{t.result or ''}", meta)
                     self.store.register_embedding(task_id, cid)
                 except Exception as exc:  # noqa: BLE001 - embedding must never block verification
                     log.warning("verify_task: embedding failed for task %s (%s); task still verified", task_id, type(exc).__name__)
@@ -273,7 +285,7 @@ class EreborServer:
                 return json.dumps({"ok": False, "error": "no such task"})
             cid = self.store.forget_embedding(task_id)
             if cid and self.vectors is not None:
-                self.vectors.delete(cid)
+                self.vectors.delete(cid, task_id=task_id)
             if cur.state == "failed":
                 return json.dumps({"ok": True, "state": "failed"})
             try:
@@ -296,7 +308,7 @@ class EreborServer:
                 self.store.set_result(task_id, "")
             cid = self.store.forget_embedding(task_id)
             if cid and self.vectors is not None:
-                self.vectors.delete(cid)
+                self.vectors.delete(cid, task_id=task_id)
             self.store.transition(task_id, "queued", actor="orchestrator", detail="requeued")
             self.store.incr_requeue_count(task_id)
             return json.dumps({"ok": True})
@@ -310,7 +322,7 @@ class EreborServer:
         def mark_final_retry(task_id: int, new_description: str = "") -> str:
             cid = self.store.forget_embedding(task_id)
             if cid and self.vectors is not None:
-                self.vectors.delete(cid)
+                self.vectors.delete(cid, task_id=task_id)
             t = self.store.final_retry_task(task_id, new_description)
             return json.dumps({"ok": True, "state": t.state if t else None})
 
@@ -371,7 +383,16 @@ class EreborServer:
         @s.tool(name="register_agent", description="Register an agent harness with the daemon. Agent identity is anchored by workdir/agent_uid, so reconnecting from the same run directory reuses the same agent id.")
         def register_agent(name: str, agent_type: str, workdir: str = "", hostname: str = "", agent_uid: str = "", pid: int | None = None) -> str:
             a = self.store.register_agent(name, agent_type, pid=pid, workdir=workdir, hostname=hostname, uid=agent_uid)
-            return json.dumps({"ok": True, "agent": _agent_dict(a)})
+            return json.dumps(
+                {
+                    "ok": True,
+                    "agent": _agent_dict(a),
+                    "podman": {
+                        "images": dict(self.podman.images or {}),
+                        "run_flags": list(self.podman.run_flags or []),
+                    },
+                }
+            )
 
         @s.tool(name="orchestrator_heartbeat", description="Orchestrator: report liveness and the action it is currently performing.")
         def orchestrator_heartbeat(uid: str, status: str, message: str, detail: str = "") -> str:
@@ -383,6 +404,19 @@ class EreborServer:
             detail = self.store.task_detail(task_id)
             if not detail:
                 return json.dumps({"error": "no such task", "id": task_id})
+            exec_log = ""
+            for a in reversed(detail.get("artefacts") or []):
+                if a.get("name") in ("last_execute.log", "exec_stdout.txt") and a.get("relpath"):
+                    fpath = os.path.join(self.artefacts_path, a["relpath"])
+                    if os.path.isfile(fpath):
+                        try:
+                            with open(fpath, encoding="utf-8", errors="replace") as fh:
+                                exec_log = fh.read(4000)
+                        except OSError:
+                            pass
+                        break
+            if exec_log:
+                detail["execution_log"] = exec_log
             return json.dumps(detail)
 
     # ---------------------------------------------------------- resources
