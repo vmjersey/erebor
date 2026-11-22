@@ -238,3 +238,15 @@ def test_podman_runner_mounts_workdir_and_enforces_default_sandbox_flags(tmp_pat
     assert f"{parent_dir.resolve()}:/work/parents/task-7:ro,z" in captured["cmd"]
 
 
+def test_execute_head_tail_preserves_end_summary():
+    from erebor.tools.execute import _head_tail
+
+    head = "HEADER_START\n" + ("x" * 2000)
+    tail = "\nFINAL_SWEEP_SUMMARY: cov=0.95 miw=1.23"
+    out = _head_tail(head + tail, 500)
+    assert "HEADER_START" in out
+    assert "FINAL_SWEEP_SUMMARY: cov=0.95 miw=1.23" in out
+    assert "showing head and tail" in out
+
+
+

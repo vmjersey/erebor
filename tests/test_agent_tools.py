@@ -165,3 +165,55 @@ def test_duplicate_search_query_guard(tmp_path, monkeypatch):
     finally:
         tools_mod.BUILTIN_TOOLS["web_search"] = (orig_schema, orig_fn)
 
+
+def test_code_agent_nudged_when_write_not_followed_by_execute(tmp_path):
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="sk-test", base_url="http://localhost:9999/v1"),
+        agent_types=[
+            AgentType(
+                id="code", name="Code", description="", system_prompt="",
+                tools=["read", "write", "execute"],
+            )
+        ],
+        daemon_endpoint="http://127.0.0.1:9998/mcp",
+    )
+    h = AgentHarness(cfg, name="t", workdir=str(tmp_path))
+    h._current_workdir = str(tmp_path)
+
+    class WriteNoExecLLM:
+        last_finish_reason = "stop"
+
+        def __init__(self):
+            self.turns = 0
+            self.seen_nudges: list[str] = []
+
+        def chat_tools(self, messages, tools, temperature=0.2):
+            self.turns += 1
+            if self.turns == 1:
+                return ChatResult(
+                    content="",
+                    tool_calls=[ChatToolCall(id="w1", name="write", arguments={"path": "sim.py", "content": "print(1)\n"})],
+                )
+            if self.turns == 2:
+                # Tries to finish without calling execute
+                return ChatResult(content="Done writing sim.py.", tool_calls=[])
+            # Turn 3 should see the nudge
+            self.seen_nudges.append(messages[-1]["content"])
+            return ChatResult(content="Executed and verified.", tool_calls=[])
+
+        def chat(self, messages, tools=None, temperature=0.2):
+            if messages[-1]["content"].startswith("Is the task complete?"):
+                return "YES"
+            return "Final code + stdout."
+
+    llm = WriteNoExecLLM()
+    h.llm = llm
+    task = {"id": 7, "title": "Sim", "description": "run sim", "required_agent_type": "code"}
+
+    result = asyncio.run(h._work(FakeClient(), task, 7, [], resume=""))
+    assert result == "Final code + stdout."
+    assert llm.turns == 3
+    assert len(llm.seen_nudges) == 1
+    assert "modified files with `write`" in llm.seen_nudges[0]
+
+

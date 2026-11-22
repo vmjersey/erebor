@@ -198,7 +198,7 @@ class Orchestrator:
         return ("", raw)
 
     @staticmethod
-    def _result_snippet(result: str, limit: int = 16000) -> str:
+    def _result_snippet(result: str, limit: int = 16000, tail_ratio: float = 0.25) -> str:
         """Return `result` for the judge, keeping both the head and the tail so a long
         answer's closing/main block (which is exactly what's most often on the line) is
         never cut off. Blindly taking the first N chars hides the end of long results and
@@ -206,7 +206,7 @@ class Orchestrator:
         result = result or ""
         if len(result) <= limit:
             return result
-        tail = max(limit // 4, 1)
+        tail = max(int(limit * tail_ratio), 1)
         return result[: limit - tail] + "\n......[truncated; see tail below]......\n" + result[-tail:]
 
     async def _verify(self, task: dict) -> tuple[str, str]:
@@ -223,7 +223,7 @@ class Orchestrator:
         if task.get("execution_log"):
             exec_block = (
                 "\n\nGROUND-TRUTH PODMAN EXECUTION LOG (recorded by daemon from container):\n"
-                f"{str(task['execution_log'])[:3000]}"
+                f"{self._result_snippet(str(task['execution_log']), 6000, tail_ratio=0.5)}"
             )
         elif atype == "code":
             exec_block = (

@@ -309,6 +309,10 @@ class AgentHarness:
         self._seen_queries = set()
         messages, tools = self._build_initial_messages(task, context, resume)
         use_tools = bool(tools)
+        has_exec_tool = any(s.get("function", {}).get("name") == "execute" for s in tools)
+        wrote_since_exec = False
+        ran_exec = False
+        exec_nudged = False
         if use_tools:
             console(f"  -> tool-capable turn ({len(tools)} schema(s): {[s['function']['name'] for s in tools]})")
 
@@ -355,8 +359,30 @@ class AgentHarness:
 
             if tool_calls:
                 tool_turns += 1
+                for tc in tool_calls:
+                    if tc.name == "write":
+                        wrote_since_exec = True
+                    elif tc.name == "execute":
+                        ran_exec = True
+                        wrote_since_exec = False
                 await self._execute_tool_calls(c, tid, task, result, tool_calls, messages)
                 continue  # another model turn with tool results folded in
+
+            if has_exec_tool and (wrote_since_exec or not ran_exec) and not exec_nudged:
+                exec_nudged = True
+                nudge = (
+                    "You modified files with `write` after your last `execute` call. "
+                    "Run `execute` now on your exact final script so the ground-truth stdout is captured, "
+                    "then report the final code and verbatim quantitative stdout."
+                    if wrote_since_exec
+                    else "You have not called `execute` yet for this code task. "
+                    "Run your script with `execute` now to produce real quantitative stdout, "
+                    "then report the final code and verbatim stdout."
+                )
+                await self._act(c, tid, "nudge", "nudging code agent to run execute before finishing")
+                messages.append({"role": "assistant", "content": result})
+                messages.append({"role": "user", "content": nudge})
+                continue
 
             iters += 1
             ran_inline = False
