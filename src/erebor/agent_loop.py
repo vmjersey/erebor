@@ -53,6 +53,7 @@ class AgentHarness:
         self._current_workdir: str | None = None
         self._current_parent_workdirs: dict[str, str] = {}
         self._seen_queries: set[tuple[str, str]] = set()
+        self._last_ok_exec_log: str = ""
         self._lease_thread: threading.Thread | None = None
         self._agent_id: int | None = None
 
@@ -239,11 +240,17 @@ class AgentHarness:
         return True
 
     def _build_initial_messages(self, task: dict, context: list, resume: str = "") -> tuple[list[dict], list[dict]]:
+        from .skills import load_skills
+
         atype_cfg = self.agent_types_by_id.get(task.get("required_agent_type") or "")
         system = AGENT_SYSTEM
         if atype_cfg and atype_cfg.system_prompt.strip():
             # Compose the universal output rules with the type-specific role/instructions.
             system = f"{AGENT_SYSTEM}\n\n{atype_cfg.system_prompt.strip()}"
+        if atype_cfg and getattr(atype_cfg, "skills", None):
+            skills_text = load_skills(atype_cfg.skills, base_dir=self.cfg.config_dir or self.workdir)
+            if skills_text:
+                system = f"{system}\n\n{skills_text}"
         messages: list[dict] = [
             {"role": "system", "content": system},
             {"role": "user", "content": f"TASK: {task['title']}\n\n{task['description']}\n\nPrior context:\n{json.dumps(context, indent=2)[:RESUME_CONTEXT_CHARS]}\n\n{resume}\n\nWrite the finished result for this task."},
@@ -307,6 +314,7 @@ class AgentHarness:
             f"calling model {self.cfg.llm.model} (base={self.cfg.llm.base_url}, timeout={self.cfg.llm.timeout}s)",
         )
         self._seen_queries = set()
+        self._last_ok_exec_log = ""
         messages, tools = self._build_initial_messages(task, context, resume)
         use_tools = bool(tools)
         has_exec_tool = any(s.get("function", {}).get("name") == "execute" for s in tools)
@@ -368,7 +376,8 @@ class AgentHarness:
                 await self._execute_tool_calls(c, tid, task, result, tool_calls, messages)
                 continue  # another model turn with tool results folded in
 
-            if has_exec_tool and (wrote_since_exec or not ran_exec) and not exec_nudged:
+            is_code_task = (task.get("required_agent_type") or "") == "code"
+            if has_exec_tool and (wrote_since_exec or (is_code_task and not ran_exec)) and not exec_nudged:
                 exec_nudged = True
                 nudge = (
                     "You modified files with `write` after your last `execute` call. "
@@ -475,10 +484,28 @@ class AgentHarness:
         if name == "execute":
             # Persist ground-truth Podman execution log so the orchestrator verifier can audit
             # real container exit codes / stdout rather than trusting self-reported prose.
+            # Keep the last substantive successful run alongside a trailing failed/trivial check
+            # so a late `ls`/`pip` call cannot overwrite the real benchmark output.
             code_src = str(args.get("code", ""))
             if code_src.strip():
                 await self._save(c, tid, "last_execute.py", code_src, "code")
-            await self._save(c, tid, "last_execute.log", out, "log")
+            is_ok = out.startswith("exit_code: 0")
+            if is_ok and (
+                not self._last_ok_exec_log
+                or len(out) >= 500
+                or len(out) >= len(self._last_ok_exec_log) // 2
+            ):
+                self._last_ok_exec_log = out
+            if self._last_ok_exec_log and self._last_ok_exec_log != out:
+                saved_log = (
+                    "=== LAST SUBSTANTIVE SUCCESSFUL EXECUTE (exit_code: 0) ===\n"
+                    f"{self._last_ok_exec_log}\n\n"
+                    "=== LATEST EXECUTE ===\n"
+                    f"{out}"
+                )
+            else:
+                saved_log = out
+            await self._save(c, tid, "last_execute.log", saved_log, "log")
         return out
 
     async def _llm_stream(self, c: EreborClient, tid: int, messages: list) -> str:

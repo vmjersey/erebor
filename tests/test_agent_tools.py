@@ -217,3 +217,76 @@ def test_code_agent_nudged_when_write_not_followed_by_execute(tmp_path):
     assert "modified files with `write`" in llm.seen_nudges[0]
 
 
+def test_last_execute_log_preserves_prior_successful_run(tmp_path):
+    from erebor import tools as tools_mod
+
+    outputs = [
+        "exit_code: 0\nstdout:\n" + ("BENCHMARK_ROW " * 60),
+        "exit_code: 1\nstderr:\nls: cannot access 'missing'",
+    ]
+    idx = {"i": 0}
+
+    def fake_exec(ctx, args):
+        out = outputs[idx["i"]]
+        idx["i"] += 1
+        return out
+
+    saved: dict[str, str] = {}
+
+    class RecordingClient:
+        async def tool(self, _tool_name, **kwargs):
+            if _tool_name == "save_artefact":
+                saved[kwargs["name"]] = kwargs["content"]
+            return "{}"
+
+    orig_schema, orig_fn = tools_mod.BUILTIN_TOOLS["execute"]
+    tools_mod.BUILTIN_TOOLS["execute"] = (orig_schema, fake_exec)
+    try:
+        h, _llm = _harness(tmp_path)
+        task = {"id": 12, "title": "Bench", "description": "run", "required_agent_type": "code"}
+
+        async def _drive():
+            c = RecordingClient()
+            await h._run_llm_tool(c, 12, task, "execute", {"code": "print('bench')"})
+            await h._run_llm_tool(c, 12, task, "execute", {"code": "import os; os.listdir('missing')"})
+
+        asyncio.run(_drive())
+        assert "LAST SUBSTANTIVE SUCCESSFUL EXECUTE (exit_code: 0)" in saved["last_execute.log"]
+        assert "BENCHMARK_ROW" in saved["last_execute.log"]
+        assert "LATEST EXECUTE" in saved["last_execute.log"]
+        assert "exit_code: 1" in saved["last_execute.log"]
+    finally:
+        tools_mod.BUILTIN_TOOLS["execute"] = (orig_schema, orig_fn)
+
+
+def test_skills_loaded_into_system_prompt(tmp_path):
+    custom = tmp_path / "my_skill.md"
+    custom.write_text("SKILL: Custom Check\n- Always verify units.\n")
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="sk-test", base_url="http://localhost:9999/v1"),
+        agent_types=[
+            AgentType(
+                id="planner",
+                name="Planner",
+                description="",
+                system_prompt="Design algorithms.",
+                tools=["read", "write", "execute"],
+                skills=["prior_context_check", "proof_sanity_check", "my_skill.md"],
+            )
+        ],
+        config_dir=str(tmp_path),
+    )
+    h = AgentHarness(cfg, name="t", workdir=str(tmp_path))
+    msgs, tools = h._build_initial_messages(
+        {"id": 1, "title": "Lemma", "description": "prove bound", "required_agent_type": "planner"},
+        [],
+    )
+    sys_prompt = msgs[0]["content"]
+    assert "SKILL: Prior Verified Context Check" in sys_prompt
+    assert "SKILL: Proof & Formula Sanity Check" in sys_prompt
+    assert "SKILL: Custom Check" in sys_prompt
+    assert any(t["function"]["name"] == "execute" for t in tools)
+
+
+
+

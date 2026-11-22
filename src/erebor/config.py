@@ -131,6 +131,7 @@ class AgentType:
     description: str
     system_prompt: str
     tools: list[str] = field(default_factory=list)
+    skills: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -143,6 +144,7 @@ class AgentConfig:
     tools: dict[str, ToolConfig] = field(default_factory=dict)  # name -> tool definition
     daemon_endpoint: str = "http://127.0.0.1:8000/mcp"
     workdir: str = ""  # optional explicit run directory (defaults to the process cwd)
+    config_dir: str = ""  # directory containing agent.toml (for resolving relative skill files)
     pricing: dict[str, tuple[float, float]] = field(default_factory=dict)  # model -> (in,out) per 1M tokens
 
 
@@ -256,6 +258,7 @@ def load_problem(path: str | Path) -> Problem:
 def load_agent_config(path: str | Path) -> AgentConfig:
     data = tomllib.loads(Path(path).read_text())
     cfg = AgentConfig()
+    cfg.config_dir = str(_base(path))
 
     if "llm" in data:
         cfg.llm = parse_llm(data["llm"])
@@ -271,6 +274,7 @@ def load_agent_config(path: str | Path) -> AgentConfig:
                 description=raw.get("description", ""),
                 system_prompt=raw.get("system_prompt", ""),
                 tools=list(raw.get("tools", [])),
+                skills=list(raw.get("skills", [])),
             )
         )
 
