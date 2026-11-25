@@ -28,106 +28,237 @@ NAV = [
 ]
 
 
+def _render_md(text: str) -> str:
+    """Lightweight, XSS-safe Markdown-to-HTML renderer for /report and /paper editorial views."""
+    import re
+
+    src = text or ""
+    if not src.strip():
+        return ""
+    lines = src.splitlines()
+    out: list[str] = []
+    in_code = False
+    code_buf: list[str] = []
+    in_list = False
+
+    def _inline(s: str) -> str:
+        s = html.escape(s)
+        s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+        s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
+        return s
+
+    for raw in lines:
+        if raw.strip().startswith("```"):
+            if in_list:
+                out.append("</ul>")
+                in_list = False
+            if in_code:
+                out.append("<pre class='result'>" + html.escape("\n".join(code_buf)) + "</pre>")
+                code_buf = []
+                in_code = False
+            else:
+                in_code = True
+            continue
+        if in_code:
+            code_buf.append(raw)
+            continue
+        s = raw.strip()
+        if not s:
+            if in_list:
+                out.append("</ul>")
+                in_list = False
+            continue
+        m_h = re.match(r"^(#{1,4})\s+(.*)$", s)
+        if m_h:
+            if in_list:
+                out.append("</ul>")
+                in_list = False
+            lvl = min(4, len(m_h.group(1)))
+            out.append(f"<h{lvl}>{_inline(m_h.group(2))}</h{lvl}>")
+            continue
+        if s.startswith(("- ", "* ")):
+            if not in_list:
+                out.append("<ul>")
+                in_list = True
+            out.append(f"<li>{_inline(s[2:])}</li>")
+            continue
+        if in_list:
+            out.append("</ul>")
+            in_list = False
+        out.append(f"<p>{_inline(s)}</p>")
+    if in_code and code_buf:
+        out.append("<pre class='result'>" + html.escape("\n".join(code_buf)) + "</pre>")
+    if in_list:
+        out.append("</ul>")
+    return "\n".join(out)
+
+
 def _base_html(current: str = "queue") -> str:
     nav_items = "".join(
         f"<a class='sw-nav' href='{href}' data-active='{'on' if key == current else ''}'>{label}</a>"
         for href, label, key in NAV
     )
     return f"""
-    <!doctype html><html lang="en"><head><meta charset="utf-8">
+    <!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Erebor Dashboard</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23121b28' stroke='%23d4a035' stroke-width='1.5'/%3E%3Cpolygon points='4,25 11,13 16,6 21,13 28,25' fill='%232e3d54' stroke='%23d4a035' stroke-width='1.2'/%3E%3Cpolygon points='12,25 12,19 14.5,16.5 17.5,16.5 20,19 20,25' fill='%230c121b' stroke='%23d4a035' stroke-width='1'/%3E%3Cpolygon points='16,18 18.2,21.2 16,24.2 13.8,21.2' fill='%238bd8ff'/%3E%3C/svg%3E">
+    <script>
+      (function(){{
+        try {{
+          if (localStorage.getItem('erebor_theme') === 'light') {{
+            document.documentElement.removeAttribute('data-theme');
+          }}
+        }} catch(e){{}}
+      }})();
+    </script>
     <style>
       :root{{
-        --bg:#f6f7f9; --surface:#ffffff; --ink:#1c2127; --muted:#6b7480;
-        --border:#e3e6ea; --accent:#118ee9; --ok:#1a7f37; --bad:#c62828; --radius:10px;
+        --bg:#f1f4f9; --surface:#ffffff; --surface-2:#f8fafc; --ink:#0f172a; --muted:#64748b;
+        --border:#e2e8f0; --accent:#0284c7; --accent-hover:#0369a1; --gold:#d4a035;
+        --ok:#15803d; --ok-bg:#dcfce7; --bad:#b91c1c; --bad-bg:#fee2e2;
+        --warn:#a16207; --warn-bg:#fef3c7; --radius:12px;
+        --shadow:0 1px 2px rgba(15,23,42,.05), 0 4px 12px rgba(15,23,42,.03);
+        --header-bg:rgba(255,255,255,.86); --row-hover:#f8fbff; --th-bg:#f8fafc;
+        --code-bg:#f1f5f9;
+      }}
+      html[data-theme="dark"]{{
+        --bg:#0b111b; --surface:#111a28; --surface-2:#162234; --ink:#e2e8f0; --muted:#94a3b8;
+        --border:#223047; --accent:#38bdf8; --accent-hover:#7dd3fc; --gold:#e6b74c;
+        --ok:#4ade80; --ok-bg:rgba(34,197,94,.16); --bad:#f87171; --bad-bg:rgba(239,68,68,.18);
+        --warn:#fbbf24; --warn-bg:rgba(245,158,11,.16);
+        --shadow:0 1px 2px rgba(0,0,0,.35), 0 8px 24px rgba(0,0,0,.22);
+        --header-bg:rgba(17,26,40,.85); --row-hover:rgba(56,189,248,.06); --th-bg:#142032;
+        --code-bg:#0d1522;
       }}
       *{{box-sizing:border-box}}
       html,body{{margin:0;padding:0}}
       body{{
-        font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
-        background:var(--bg); color:var(--ink); line-height:1.55; font-size:15px;
+        font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+        background:var(--bg); color:var(--ink); line-height:1.55; font-size:14.5px;
+        -webkit-font-smoothing:antialiased; font-variant-numeric:tabular-nums;
       }}
       a{{color:var(--accent); text-decoration:none}}
       a:hover{{text-decoration:underline}}
       .sw-header{{
-        background:var(--surface); border-bottom:1px solid var(--border);
-        padding:.9rem 1.5rem; position:sticky; top:0; z-index:10;
+        background:var(--header-bg); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px);
+        border-bottom:1px solid var(--border);
+        padding:.75rem 1.5rem; position:sticky; top:0; z-index:20;
       }}
-      .sw-header-inner{{max-width:1400px; margin:0 auto; display:flex; align-items:center; gap:1.25rem; flex-wrap:wrap}}
-      .sw-brand{{font-weight:700; font-size:1.05rem; color:var(--ink); display:flex; align-items:center; gap:.5rem}}
+      .sw-header-inner{{max-width:1600px; margin:0 auto; display:flex; align-items:center; gap:1rem; flex-wrap:wrap}}
+      .sw-brand{{font-weight:700; font-size:1.05rem; color:var(--ink); display:flex; align-items:center; gap:.55rem; margin-right:.5rem}}
       .sw-brand svg{{flex:none}}
-      .sw-nav{{padding:.35rem .85rem; border-radius:999px; color:var(--muted); font-size:.9rem}}
-      .sw-nav:hover{{text-decoration:none; color:var(--ink); background:#eef1f4}}
-      .sw-nav[data-active="on"]{{background:var(--accent); color:#fff}}
-      .sw-main{{max-width:none; width:100%; margin:0 auto; padding:1.5rem}}
+      .sw-nav-wrap{{display:flex; gap:.25rem; flex-wrap:wrap; align-items:center}}
+      .sw-nav{{padding:.38rem .85rem; border-radius:999px; color:var(--muted); font-size:.88rem; font-weight:500; transition:all .15s ease}}
+      .sw-nav:hover{{text-decoration:none; color:var(--ink); background:var(--surface-2)}}
+      .sw-nav[data-active="on"]{{background:var(--accent); color:#0b111b; font-weight:600}}
+      html:not([data-theme="dark"]) .sw-nav[data-active="on"]{{color:#fff}}
+      .sw-header-controls{{margin-left:auto; display:flex; align-items:center; gap:.5rem}}
+      .sw-main{{max-width:1600px; width:100%; margin:0 auto; padding:1.35rem 1.5rem 2.5rem}}
       .sw-card{{
         background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
-        padding:1.25rem 1.5rem; margin-bottom:1.25rem;
+        padding:1.15rem 1.35rem; margin-bottom:1.15rem; box-shadow:var(--shadow);
       }}
-      h1{{font-size:1.5rem; margin:0 0 .35rem}}
-      h2{{font-size:1.25rem; margin:0 0 .75rem}}
-      h3{{font-size:1.05rem; margin:1.25rem 0 .5rem}}
+      .sw-kpi{{border-top:3px solid var(--accent)}}
+      .sw-kpi.kpi-ok{{border-top-color:var(--ok)}}
+      .sw-kpi.kpi-gold{{border-top-color:var(--gold)}}
+      .sw-kpi.kpi-bad{{border-top-color:var(--bad)}}
+      .sw-banner{{
+        background:linear-gradient(135deg, var(--surface) 0%, var(--surface-2) 100%);
+        border:1px solid var(--border); border-left:4px solid var(--gold);
+        border-radius:var(--radius); padding:1rem 1.35rem; margin-bottom:1.15rem; box-shadow:var(--shadow);
+      }}
+      .sw-pulse{{display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--ok); margin-right:.4rem; box-shadow:0 0 0 0 rgba(34,197,94,.6); animation:swpulse 2s infinite}}
+      @keyframes swpulse{{0%{{box-shadow:0 0 0 0 rgba(34,197,94,.55)}} 70%{{box-shadow:0 0 0 7px rgba(34,197,94,0)}} 100%{{box-shadow:0 0 0 0 rgba(34,197,94,0)}}}}
+      .sw-pbar{{display:flex; height:10px; border-radius:999px; overflow:hidden; background:var(--surface-2); border:1px solid var(--border); margin:.6rem 0 .35rem}}
+      .sw-pbar-seg{{height:100%; transition:width .3s ease}}
+      .seg-verified{{background:#16a34a}} .seg-running{{background:#0ea5e9}} .seg-completed{{background:#eab308}}
+      .seg-queued{{background:#94a3b8}} .seg-failed{{background:#dc2626}}
+      .seg-easy{{background:#16a34a}} .seg-medium{{background:#d97706}} .seg-hard{{background:#dc2626}}
+      .sw-hbar-wrap{{display:flex; align-items:center; gap:.5rem}}
+      .sw-hbar{{flex:1; max-width:110px; height:7px; border-radius:999px; background:var(--surface-2); border:1px solid var(--border); overflow:hidden}}
+      .sw-hbar-fill{{height:100%; border-radius:999px; background:var(--accent)}}
+      .sw-hbar-fill.ok{{background:var(--ok)}} .sw-hbar-fill.gold{{background:var(--gold)}}
+      h1{{font-size:1.4rem; margin:0 0 .3rem; letter-spacing:-.01em}}
+      h2{{font-size:1.18rem; margin:0 0 .7rem}}
+      h3{{font-size:.98rem; margin:1rem 0 .5rem; letter-spacing:.01em}}
       p{{margin:.35rem 0}}
       small{{color:var(--muted)}}
-      table{{border-collapse:collapse; width:100%; font-size:.92rem}}
-      th,td{{padding:.55rem .75rem; text-align:left; vertical-align:top; border-bottom:1px solid var(--border)}}
-      th{{font-weight:600; color:var(--muted); font-size:.78rem; text-transform:uppercase; letter-spacing:.04em; background:#fafbfc}}
+      table{{border-collapse:collapse; width:100%; font-size:.88rem}}
+      th,td{{padding:.55rem .7rem; text-align:left; vertical-align:top; border-bottom:1px solid var(--border)}}
+      th{{font-weight:600; color:var(--muted); font-size:.74rem; text-transform:uppercase; letter-spacing:.05em; background:var(--th-bg); position:sticky; top:0; z-index:2}}
       tr:last-child td{{border-bottom:none}}
-      tbody tr:hover td{{background:#fafcff}}
+      tbody tr:hover td{{background:var(--row-hover)}}
+      .sw-desc-clamp{{display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; max-width:440px; color:var(--muted); font-size:.85rem}}
       .sw-empty{{text-align:center; color:var(--muted); padding:2rem 0; font-style:italic}}
-      .pill{{display:inline-block; padding:.12rem .55rem; border-radius:999px; font-size:.8rem; font-weight:600}}
+      .pill{{display:inline-block; padding:.14rem .55rem; border-radius:999px; font-size:.76rem; font-weight:600; white-space:nowrap}}
       .ok{{color:var(--ok)}} .bad{{color:var(--bad)}} .dim{{color:var(--muted); font-weight:400}}
-      .pill.ok{{background:#e8f6ee}} .pill.bad{{background:#fdeaea}}
-      .pill.diff-easy{{background:#e8f6ee; color:#1b7f46}}
-      .pill.diff-medium{{background:#fff4db; color:#9a6700}}
-      .pill.diff-hard{{background:#fdeaea; color:#b42318}}
-      .sw-stat-value.warn{{color:#9a6700}}
-      .sw-stat-pct{{font-size:.78rem; font-weight:500; color:var(--muted); margin-left:.2rem}}
+      .pill.ok{{background:var(--ok-bg); color:var(--ok)}} .pill.bad{{background:var(--bad-bg); color:var(--bad)}}
+      .pill.diff-easy{{background:var(--ok-bg); color:var(--ok)}}
+      .pill.diff-medium{{background:var(--warn-bg); color:var(--warn)}}
+      .pill.diff-hard{{background:var(--bad-bg); color:var(--bad)}}
+      .chip{{display:inline-block; padding:.12rem .5rem; border-radius:6px; font-size:.76rem; font-weight:600; background:var(--surface-2); border:1px solid var(--border); color:var(--ink)}}
+      .chip-research{{border-color:#38bdf8; color:#0284c7}} .chip-planner{{border-color:#a855f7; color:#7e22ce}}
+      .chip-code{{border-color:#10b981; color:#047857}} .chip-reviewer{{border-color:#f59e0b; color:#b45309}}
+      html[data-theme="dark"] .chip-research{{color:#38bdf8}} html[data-theme="dark"] .chip-planner{{color:#c084fc}}
+      html[data-theme="dark"] .chip-code{{color:#34d399}} html[data-theme="dark"] .chip-reviewer{{color:#fbbf24}}
+      .sw-stat-value.warn{{color:var(--warn)}}
+      .sw-stat-pct{{font-size:.76rem; font-weight:500; color:var(--muted); margin-left:.2rem}}
       .sw-form{{display:inline}}
       input,select,.sw-btn{{
-        font:inherit; font-size:.85rem; padding:.3rem .5rem; border:1px solid var(--border);
-        border-radius:6px; background:#fff; color:var(--ink); text-decoration:none; display:inline-block;
+        font:inherit; font-size:.84rem; padding:.34rem .6rem; border:1px solid var(--border);
+        border-radius:8px; background:var(--surface); color:var(--ink); text-decoration:none; display:inline-block;
       }}
-      .sw-btn{{background:#fff; cursor:pointer}}
-      .sw-btn:hover{{border-color:var(--accent); color:var(--accent)}}
+      .sw-btn{{cursor:pointer; font-weight:500; transition:all .15s ease}}
+      .sw-btn:hover{{border-color:var(--accent); color:var(--accent); text-decoration:none}}
       .sw-btn-primary{{background:var(--accent); border-color:var(--accent); color:#fff}}
-      .sw-btn-primary:hover{{color:#fff; background:#0e7bd0}}
-      .sw-table-wrap{{overflow-x:auto; border:1px solid var(--border); border-radius:var(--radius)}}
-      .sw-layout{{display:flex; gap:1.5rem; align-items:flex-start}}
-      .sw-sidebar{{flex:0 0 210px; position:sticky; top:78px}}
+      html[data-theme="dark"] .sw-btn-primary{{color:#0b111b; font-weight:600}}
+      .sw-btn-primary:hover{{opacity:.92; color:#fff}}
+      html[data-theme="dark"] .sw-btn-primary:hover{{color:#0b111b}}
+      .sw-table-wrap{{overflow-x:auto; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface)}}
+      .sw-layout{{display:flex; gap:1.35rem; align-items:flex-start}}
+      .sw-sidebar{{flex:0 0 220px; position:sticky; top:72px}}
       .sw-content{{flex:1; min-width:0}}
       .sw-stat{{
-        background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
-        padding:.9rem 1.1rem; margin-bottom:.75rem; display:flex; align-items:baseline; justify-content:space-between; gap:.5rem;
-        text-decoration:none; color:var(--ink); cursor:pointer; position:relative;
+        background:var(--surface); border:1px solid var(--border); border-radius:10px;
+        padding:.65rem .95rem; margin-bottom:.5rem; display:flex; align-items:baseline; justify-content:space-between; gap:.5rem;
+        text-decoration:none; color:var(--ink); cursor:pointer; position:relative; transition:all .15s ease; box-shadow:var(--shadow);
       }}
-      .sw-stat:hover{{border-color:var(--accent); text-decoration:none}}
+      .sw-stat:hover{{border-color:var(--accent); text-decoration:none; transform:translateX(2px)}}
       .sw-stat.active{{border-color:var(--accent); box-shadow:0 0 0 1px var(--accent)}}
       .sw-stat[data-tooltip]::after{{
         content:attr(data-tooltip);
         position:absolute; left:calc(100% + 10px); top:50%; transform:translateY(-50%);
         width:250px; padding:.55rem .75rem; border-radius:8px;
-        background:#1c2127; color:#fff; font-size:.78rem; font-weight:400; line-height:1.4;
-        box-shadow:0 4px 14px rgba(0,0,0,.18);
+        background:#0f172a; color:#f8fafc; font-size:.76rem; font-weight:400; line-height:1.4;
+        box-shadow:0 6px 20px rgba(0,0,0,.28); border:1px solid #334155;
         opacity:0; visibility:hidden; pointer-events:none;
         transition:opacity .15s ease, visibility .15s ease; z-index:30;
       }}
       .sw-stat[data-tooltip]:hover::after{{opacity:1; visibility:visible}}
-      .sw-stat-label{{color:var(--muted); font-size:.82rem}}
-      .sw-stat-value{{font-size:1.35rem; font-weight:700}}
+      .sw-stat-label{{color:var(--muted); font-size:.8rem; font-weight:500}}
+      .sw-stat-value{{font-size:1.25rem; font-weight:700}}
       .sw-stat-value.ok{{color:var(--ok)}} .sw-stat-value.bad{{color:var(--bad)}}
       .sw-fields{{display:flex; gap:.5rem; align-items:center; flex-wrap:wrap}}
+      .sw-drawer summary{{cursor:pointer; font-weight:600; color:var(--accent); list-style:none; user-select:none}}
+      .sw-drawer summary::-webkit-details-marker{{display:none}}
+      .sw-drawer[open] summary{{margin-bottom:.75rem}}
       .result{{
-        background:#f7f8f9; border:1px solid var(--border); border-radius:8px;
-        padding:1rem; white-space:pre-wrap; word-break:break-word; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:.85rem;
+        background:var(--code-bg); border:1px solid var(--border); border-radius:8px;
+        padding:1rem; white-space:pre-wrap; word-break:break-word; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:.84rem;
       }}
-      .view{{max-height:420px; overflow-y:auto; padding:.75rem; border:1px solid var(--border); border-radius:8px; background:#fbfcfd}}
-      .line{{padding:.35rem 0; border-bottom:1px dotted var(--border)}}
+      .sw-prose{{max-width:860px; margin:0 auto; line-height:1.72; font-size:15.5px}}
+      .sw-prose h1{{font-size:1.65rem; border-bottom:1px solid var(--border); padding-bottom:.4rem; margin:1.2rem 0 .8rem}}
+      .sw-prose h2{{font-size:1.3rem; margin:1.4rem 0 .6rem}}
+      .sw-prose h3{{font-size:1.08rem; margin:1.1rem 0 .45rem}}
+      .sw-prose code{{background:var(--code-bg); padding:.1rem .35rem; border-radius:4px; font-size:.86em}}
+      .sw-prose ul{{padding-left:1.4rem}} .sw-prose li{{margin:.25rem 0}}
+      .view{{max-height:440px; overflow-y:auto; padding:.75rem; border:1px solid var(--border); border-radius:8px; background:var(--surface-2)}}
+      .line{{padding:.4rem 0; border-bottom:1px dotted var(--border)}}
       .line:last-child{{border-bottom:none}}
-      .line code{{color:var(--muted); margin-right:.5rem; font-size:.8rem}}
+      .line code{{color:var(--muted); margin-right:.5rem; font-size:.78rem}}
       button{{font:inherit}}
+      @media (max-width: 900px){{ .sw-layout{{flex-direction:column}} .sw-sidebar{{width:100%; position:static}} }}
     </style></head><body>
     <header class="sw-header"><div class="sw-header-inner">
       <a class="sw-brand" href="/" style="text-decoration:none">
@@ -151,17 +282,64 @@ def _base_html(current: str = "queue") -> str:
           <polygon points="16,18.2 18.2,21.2 16,24.2 13.8,21.2" fill="url(#eb-gem)"/>
           <line x1="4.5" y1="25" x2="27.5" y2="25" stroke="url(#eb-gold)" stroke-width="1.3"/>
         </svg>
-        <span style="letter-spacing:.06em; font-family:Georgia,'Times New Roman',serif; font-size:1.12rem">EREBOR</span>
-        <span style="font-weight:400; font-size:.82rem; color:var(--muted); letter-spacing:.02em">Dashboard</span>
+        <span style="letter-spacing:.08em; font-family:Georgia,'Times New Roman',serif; font-size:1.12rem">EREBOR</span>
       </a>
-      <nav style="display:flex;gap:.25rem">{nav_items}</nav>
+      <nav class="sw-nav-wrap">{nav_items}</nav>
+      <div class="sw-header-controls">
+        <select id="sw-refresh" title="Auto-refresh interval" style="font-size:.78rem; padding:.25rem .45rem">
+          <option value="0">Auto: Off</option>
+          <option value="5" selected>Auto: 5s</option>
+          <option value="15">Auto: 15s</option>
+          <option value="30">Auto: 30s</option>
+        </select>
+        <button id="sw-theme-btn" class="sw-btn" type="button" title="Toggle dark/light theme" style="font-size:.82rem; padding:.25rem .55rem">Theme</button>
+      </div>
     </div></header>
     <main class="sw-main">
     """
 
 
 def _end_html() -> str:
-    return "</main></body></html>"
+    return """</main>
+    <script>
+      (function(){
+        var btn = document.getElementById('sw-theme-btn');
+        function syncBtn(){
+          var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+          if (btn) btn.textContent = dark ? 'Light' : 'Dark';
+        }
+        syncBtn();
+        if (btn) btn.addEventListener('click', function(){
+          var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+          if (dark) { document.documentElement.removeAttribute('data-theme'); localStorage.setItem('erebor_theme','light'); }
+          else { document.documentElement.setAttribute('data-theme','dark'); localStorage.setItem('erebor_theme','dark'); }
+          syncBtn();
+        });
+        var sel = document.getElementById('sw-refresh');
+        var timer = null;
+        function applyRefresh(sec){
+          if (timer) { clearInterval(timer); timer = null; }
+          if (sec > 0) {
+            timer = setInterval(function(){
+              var busy = document.querySelector('details.sw-drawer[open], form input:focus, form textarea:focus, form select:focus');
+              if (document.visibilityState === 'visible' && !busy) window.location.reload();
+            }, sec * 1000);
+          }
+        }
+        if (sel) {
+          var raw = localStorage.getItem('erebor_refresh');
+          var saved = raw === null ? 5 : (parseInt(raw, 10) || 0);
+          sel.value = String(saved);
+          applyRefresh(saved);
+          sel.addEventListener('change', function(){
+            var v = parseInt(sel.value, 10) || 0;
+            localStorage.setItem('erebor_refresh', String(v));
+            applyRefresh(v);
+          });
+        }
+      })();
+    </script>
+    </body></html>"""
 
 def _empty_row(span: int) -> str:
     return f"<tr><td colspan='{span}' class='sw-empty'>Nothing here yet</td></tr>"
@@ -194,9 +372,16 @@ def build_app(
     def _activity_line(r: dict) -> str:
         detail = _escape(r.get("detail") or "")[:200]
         extra = f" <span class='dim'>{detail}</span>" if detail else ""
+        st = str(r.get("stage") or "")
+        scls = (
+            "bad" if st in ("error", "retry", "stopped")
+            else "diff-medium" if st in ("nudge", "verify_start")
+            else "ok" if st in ("verify", "verify_done", "result", "claim")
+            else ""
+        )
         return (
             f"<div class='line'><code>{_escape(r['ts'])[11:19]}</code> "
-            f"<b>{_escape(r['stage'])}</b> {_escape(r['message'])}{extra}</div>"
+            f"<span class='pill {scls}'>{_escape(st)}</span> {_escape(r['message'])}{extra}</div>"
         )
 
     def _pill(state: str) -> str:
@@ -207,6 +392,13 @@ def build_app(
         d = (difficulty or "medium").strip().lower()
         cls = f"diff-{d}" if d in ("easy", "medium", "hard") else "diff-medium"
         return f"<span class='pill {cls}'>{_escape(d)}</span>"
+
+    def _agent_chip(agent_type: str | None) -> str:
+        at = (agent_type or "").strip()
+        if not at:
+            return "<span class='dim'>-</span>"
+        cls = f"chip-{at.lower()}" if at.lower() in ("research", "planner", "code", "reviewer") else ""
+        return f"<span class='chip {cls}'>{_escape(at)}</span>"
 
     _DIFF_ORDER = {"easy": 0, "medium": 1, "hard": 2}
 
@@ -275,9 +467,10 @@ def build_app(
             return "<br>".join(pieces)
 
         rows = "".join(
-            f"<tr><td>{t.id}</td><td><a href='/task/{t.id}'>{_escape(t.title)}</a>"
+            f"<tr><td>{t.id}</td><td><a href='/task/{t.id}' style='font-weight:600'>{_escape(t.title)}</a>"
             f"{' <span class=&quot;pill bad&quot;>(awaiting verification)</span>' if t.id in stale_completed else ''}</td>"
-            f"<td>{_escape(t.description)}</td><td>{_escape(t.required_agent_type or '-')}</td>"
+            f"<td><div class='sw-desc-clamp' title='{_escape(t.description)}'>{_escape(t.description)}</div></td>"
+            f"<td>{_agent_chip(t.required_agent_type)}</td>"
             f"<td>{_diff_pill(t.difficulty)}</td>"
             f"<td>{_state_cell(t)}</td>"
             f"<td>{_blocked_by(t)}</td>"
@@ -372,24 +565,58 @@ def build_app(
             f"<span class='sw-stat-pct'>({(100 * diff_counts[d] // diff_total) if diff_total else 0}%)</span></span></a>"
             for d, label, cls, desc in diff_defs
         )
+        rs_top = store.get_run()
+        non_rem = max(1, len(active_tasks))
+        pct_v = 100.0 * counts["verified"] / non_rem
+        pct_r = 100.0 * counts["running"] / non_rem
+        pct_c = 100.0 * counts["completed"] / non_rem
+        pct_q = 100.0 * counts["queued"] / non_rem
+        pct_f = 100.0 * counts["failed"] / non_rem
+        pulse = "<span class='sw-pulse'></span>" if rs_top.status == "running" else ""
+        q_preview = (rs_top.question or "No active research question").strip()
+        q_short = (q_preview[:150] + "...") if len(q_preview) > 150 else q_preview
+        run_banner = (
+            f"<div class='sw-banner'>"
+            f"<div style='display:flex; justify-content:space-between; align-items:center; gap:.75rem; flex-wrap:wrap'>"
+            f"<div style='min-width:0; flex:1'>{pulse}{_pill(rs_top.status)} "
+            f"<span style='font-weight:600; margin-left:.35rem' title='{_escape(q_preview)}'>{_escape(q_short)}</span></div>"
+            f"<div style='display:flex; gap:1rem; font-size:.84rem; color:var(--muted); white-space:nowrap'>"
+            f"<span><b style='color:var(--ok)'>{pct_v:.0f}%</b> verified ({counts['verified']}/{len(active_tasks)})</span>"
+            f"<span>Spend: <b style='color:var(--ink)'>${budget.cost:.4f}</b></span>"
+            f"</div></div>"
+            f"<div class='sw-pbar' title='Verified {counts['verified']} | Running {counts['running']} | Awaiting {counts['completed']} | Queued {counts['queued']} | Failed {counts['failed']}'>"
+            f"<div class='sw-pbar-seg seg-verified' style='width:{pct_v:.2f}%'></div>"
+            f"<div class='sw-pbar-seg seg-running' style='width:{pct_r:.2f}%'></div>"
+            f"<div class='sw-pbar-seg seg-completed' style='width:{pct_c:.2f}%'></div>"
+            f"<div class='sw-pbar-seg seg-queued' style='width:{pct_q:.2f}%'></div>"
+            f"<div class='sw-pbar-seg seg-failed' style='width:{pct_f:.2f}%'></div>"
+            f"</div></div>"
+        )
+        configured_types = [str(at.get("id")) for at in (store.get_agent_types() or []) if isinstance(at, dict) and at.get("id")]
+        agent_type_choices = configured_types or ["research", "planner", "code", "reviewer", "extraction", "editor", "synthesis"]
+        agent_type_opts = "".join(
+            f"<option value='{_escape(at)}'>{_escape(at)}</option>" for at in agent_type_choices
+        )
         return _base_html("queue") + (
+            f"{run_banner}"
             f"<div class='sw-layout'>"
             f"<aside class='sw-sidebar'>"
             f"<h3 style='margin-top:0'>Queue summary</h3>{stat_cells}"
             f"<h3 style='margin-top:1.1rem'>Difficulty</h3>{diff_cells}"
             f"</aside>"
             f"<div class='sw-content'>"
-            f"<div class='sw-card'><h1>Queue <small>({len(tasks)} shown)</small></h1>"
+            f"<div class='sw-card' style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:.75rem'>"
+            f"<h1 style='margin:0'>Queue <small>({len(tasks)} shown)</small></h1>"
             f"{filter_form}</div>"
-            f"<div class='sw-card'><h3>Add task</h3>"
+            f"<details class='sw-card sw-drawer'><summary>+ Propose Task</summary>"
             f"<form class='sw-fields' method='post' action='/add-task'>"
             f"<input name='title' placeholder='Title' required> "
             f"<input name='description' size='40' placeholder='Description' required> "
-            f"<input name='agent_type' placeholder='Agent type'> "
+            f"<select name='agent_type'><option value=''>Agent type (auto)</option>{agent_type_opts}</select> "
             f"<select name='difficulty'><option value='easy'>easy</option>"
             f"<option value='medium' selected>medium</option><option value='hard'>hard</option></select> "
             f"<button class='sw-btn sw-btn-primary'>Propose</button>"
-            f"</form></div>"
+            f"</form></details>"
             f"<div class='sw-table-wrap'><table><thead><tr><th>ID</th><th>Title</th><th>Desc</th>"
             f"<th>Agent</th><th>Difficulty</th><th>State</th><th>Blocked by</th><th>Requeues</th><th>End</th></tr></thead>"
             f"<tbody>{rows}</tbody></table></div>"
@@ -566,9 +793,11 @@ def build_app(
         tout = int(c.get("tokens_out", 0))
         cost = float(c.get("cost", 0.0)) or 0.0
         per = store.get_model_usage()
+        max_m_cost = max((float(d.get("cost", 0.0)) for d in per.values()), default=0.0) or 1.0
         model_rows = "".join(
-            f"<tr><td>{_escape(m)}</td><td>{d.get('tokens_in', 0)}</td><td>{d.get('tokens_out', 0)}</td>"
-            f"<td>{d.get('cost', 0):.4f}</td></tr>"
+            f"<tr><td><b>{_escape(m)}</b></td><td>{d.get('tokens_in', 0):,}</td><td>{d.get('tokens_out', 0):,}</td>"
+            f"<td><div class='sw-hbar-wrap'><span>{d.get('cost', 0):.4f}</span>"
+            f"<div class='sw-hbar'><div class='sw-hbar-fill gold' style='width:{min(100.0, 100.0 * float(d.get('cost', 0)) / max_m_cost):.1f}%'></div></div></div></td></tr>"
             for m, d in sorted(per.items(), key=lambda kv: -kv[1].get("cost", 0))
         ) or _empty_row(4)
         breakdown = (
@@ -734,18 +963,35 @@ def build_app(
             for it in issues
         ) or _empty_row(4)
 
+        tot_active_diff = max(1, sum(v["total"] for v in by_diff.values()))
+        e_pct = 100.0 * by_diff["easy"]["total"] / tot_active_diff
+        m_pct = 100.0 * by_diff["medium"]["total"] / tot_active_diff
+        h_pct = 100.0 * by_diff["hard"]["total"] / tot_active_diff
+        diff_bar_card = (
+            f"<div class='sw-card'><h3>Difficulty Mix (Actual vs Target)</h3>"
+            f"<div style='font-size:.82rem; color:var(--muted); display:flex; justify-content:space-between'>"
+            f"<span>Actual: Easy {e_pct:.0f}% · Medium {m_pct:.0f}% · Hard {h_pct:.0f}%</span>"
+            f"<span>Target: Easy 55% · Medium 30% · Hard 15%</span></div>"
+            f"<div class='sw-pbar'>"
+            f"<div class='sw-pbar-seg seg-easy' style='width:{e_pct:.2f}%'></div>"
+            f"<div class='sw-pbar-seg seg-medium' style='width:{m_pct:.2f}%'></div>"
+            f"<div class='sw-pbar-seg seg-hard' style='width:{h_pct:.2f}%'></div>"
+            f"</div></div>"
+        )
+
         summary_cards = (
-            f"<div style='display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:.75rem; margin-bottom:1.25rem'>"
-            f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>Verification pass rate</div><div class='sw-stat-value ok'>{pass_rate:.1f}%</div><small>{len(verified_tasks)}/{judged} terminal judged</small></div>"
-            f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>First-pass verified</div><div class='sw-stat-value ok'>{first_pass_rate:.1f}%</div><small>{len(first_pass)}/{len(verified_tasks)} zero-requeue</small></div>"
-            f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>Throughput &amp; Avg Duration</div><div class='sw-stat-value'>{verified_per_hr:.1f}/hr</div><small>avg {avg_dur_label} / task</small></div>"
-            f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>Cost / verified task</div><div class='sw-stat-value'>${cost_per_verified:.4f}</div><small>avg {avg_requeues:.2f} requeues/task</small></div>"
-            f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>Productive vs Failed spend</div><div class='sw-stat-value'>${productive_cost:.4f}</div><small class='bad'>${wasted_cost:.4f} on failed tasks</small></div>"
+            f"<div style='display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:.85rem; margin-bottom:1.15rem'>"
+            f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>Verification pass rate</div><div class='sw-stat-value ok'>{pass_rate:.1f}%</div><small>{len(verified_tasks)}/{judged} terminal judged</small></div>"
+            f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>First-pass verified</div><div class='sw-stat-value ok'>{first_pass_rate:.1f}%</div><small>{len(first_pass)}/{len(verified_tasks)} zero-requeue</small></div>"
+            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Throughput &amp; Avg Duration</div><div class='sw-stat-value'>{verified_per_hr:.1f}/hr</div><small>avg {avg_dur_label} / task</small></div>"
+            f"<div class='sw-card sw-kpi kpi-gold' style='margin:0'><div class='sw-stat-label'>Cost / verified task</div><div class='sw-stat-value'>${cost_per_verified:.4f}</div><small>avg {avg_requeues:.2f} requeues/task</small></div>"
+            f"<div class='sw-card sw-kpi kpi-bad' style='margin:0'><div class='sw-stat-label'>Productive vs Failed spend</div><div class='sw-stat-value'>${productive_cost:.4f}</div><small class='bad'>${wasted_cost:.4f} on failed tasks</small></div>"
             f"</div>"
         )
         return _base_html("analytics") + (
             f"<div class='sw-card'><h1>Run Analytics</h1><p class='dim'>Verification efficiency, throughput, retry rates, and cost attribution across agent types and difficulties.</p></div>"
             f"{summary_cards}"
+            f"{diff_bar_card}"
             f"{slow_card}"
             f"<div class='sw-card'><h3>Performance &amp; Cost by Difficulty</h3>"
             f"<div class='sw-table-wrap'><table><thead><tr>"
@@ -779,10 +1025,11 @@ def build_app(
                 else ""
             )
         )
+        report_html = f"<article class='sw-prose'>{_render_md(rs.final_report)}</article>" if rs.final_report else body
         return _base_html("report") + (
             f"<div class='sw-card'><div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:.75rem; flex-wrap:wrap; gap:.5rem'>"
             f"<h1>Final Report</h1><div style='display:flex; gap:.5rem; align-items:center'>{paper_btn}{download_btn}</div></div>"
-            f"<pre class='result'>{_escape(rs.final_report or '')}</pre>{'' if rs.final_report else body}</div>"
+            f"{report_html}</div>"
         ) + _end_html()
 
     @app.get("/report/download")
@@ -930,9 +1177,9 @@ def build_app(
             f"<div id='paper-log' class='view' style='max-height:240px'>{log_rows}</div></div>"
         )
         body = (
-            f"<pre id='paper-body' class='result'>{_escape(paper_md or '')}</pre>"
+            f"<article id='paper-body' class='sw-prose'>{_render_md(paper_md or '')}</article>"
             if (paper_md or is_running)
-            else "<div id='paper-empty' class='sw-empty'>No research paper generated yet. Click 'Create Research Paper' to compile the final report into a publication-grade paper.</div><pre id='paper-body' class='result' style='display:none'></pre>"
+            else "<div id='paper-empty' class='sw-empty'>No research paper generated yet. Click 'Create Research Paper' to compile the final report into a publication-grade paper.</div><article id='paper-body' class='sw-prose' style='display:none'></article>"
         )
         script = """
         <script>
@@ -1080,7 +1327,12 @@ def build_app(
         body = _base_html("queue") + f"""
         <div class='sw-card'>
           <h1>Task #{t.id}: {_escape(t.title)}</h1>
-          <p><b>State:</b> {_pill(t.state)}{state_marker} &nbsp; <b>Agent:</b> {_escape(t.required_agent_type or '-')} &nbsp; <b>Difficulty:</b> {_diff_pill(t.difficulty)}</p>
+          <div style='display:flex; gap:.65rem; align-items:center; flex-wrap:wrap; margin-top:.4rem'>
+            <span><b>State:</b> {_pill(t.state)}{state_marker}</span>
+            <span><b>Agent:</b> {_agent_chip(t.required_agent_type)}</span>
+            <span><b>Difficulty:</b> {_diff_pill(t.difficulty)}</span>
+            <span><b>Requeues:</b> {t.requeue_count}</span>
+          </div>
         </div>
 
         <div class='sw-card'>
@@ -1089,8 +1341,11 @@ def build_app(
         </div>
 
         <div class='sw-card'>
-          <h3>Result</h3>
-          <pre class='result'>{_escape(t.result or '(none yet)')}</pre>
+          <div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:.5rem'>
+            <h3 style='margin:0'>Result</h3>
+            <button type='button' class='sw-btn' onclick="navigator.clipboard && navigator.clipboard.writeText(document.getElementById('task-result').textContent).then(function(){{this.textContent='Copied'}}.bind(this))">Copy</button>
+          </div>
+          <pre id='task-result' class='result'>{_escape(t.result or '(none yet)')}</pre>
         </div>
 
         {usage_card}
