@@ -288,5 +288,41 @@ def test_skills_loaded_into_system_prompt(tmp_path):
     assert any(t["function"]["name"] == "execute" for t in tools)
 
 
+def test_agent_switches_llm_by_task_difficulty(tmp_path):
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="sk-base", base_url="http://localhost:9999/v1", model="base-m"),
+        llm_by_difficulty={
+            "easy": LLMConfig(api_key="sk-base", base_url="http://localhost:9999/v1", model="easy-m"),
+            "hard": LLMConfig(api_key="sk-base", base_url="http://localhost:9999/v1", model="hard-m"),
+        },
+        agent_types=[AgentType(id="planner", name="Planner", description="", system_prompt="", tools=[])],
+    )
+    h = AgentHarness(cfg, name="t", workdir=str(tmp_path))
+
+    class TagLLM:
+        last_finish_reason = "stop"
+        def __init__(self, tag):
+            self.tag = tag
+        def chat_tools(self, messages, tools, temperature=0.2):
+            return ChatResult(content=f"result-from-{self.tag}", tool_calls=[])
+        def chat(self, messages, tools=None, temperature=0.2):
+            if messages[-1]["content"].startswith("Is the task complete?"):
+                return "YES"
+            return f"result-from-{self.tag}"
+        def chat_stream(self, messages, on_delta=None, temperature=0.2):
+            return f"result-from-{self.tag}"
+
+    h.llm = TagLLM("base-m")
+    h._llm_by_difficulty = {"easy": TagLLM("easy-m"), "hard": TagLLM("hard-m")}
+
+    r_easy = asyncio.run(h._work(FakeClient(), {"id": 1, "title": "E", "description": "d", "required_agent_type": "planner", "difficulty": "easy"}, 1, []))
+    r_med = asyncio.run(h._work(FakeClient(), {"id": 2, "title": "M", "description": "d", "required_agent_type": "planner", "difficulty": "medium"}, 2, []))
+    r_hard = asyncio.run(h._work(FakeClient(), {"id": 3, "title": "H", "description": "d", "required_agent_type": "planner", "difficulty": "hard"}, 3, []))
+    assert r_easy == "result-from-easy-m"
+    assert r_med == "result-from-base-m"
+    assert r_hard == "result-from-hard-m"
+
+
+
 
 

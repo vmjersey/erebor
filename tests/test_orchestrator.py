@@ -98,32 +98,34 @@ def test_decompose_fallback_no_llm():
     orch = Orchestrator(EreborConfig())
     sub = asyncio.run(orch._decompose_question("Is GNN the right tool for tabular data?"))
     assert len(sub) >= 3
-    assert all(len(s) == 4 for s in sub)  # (title, description, agent_type, depends_on_refs)
+    assert all(len(s) == 5 for s in sub)  # (title, description, agent_type, depends_on_refs, difficulty)
     assert any("scope" in s[0].lower() for s in sub)
 
 
 def test_parse_decomposition():
     orch = Orchestrator(EreborConfig())
     text = (
+        "TYPE | DIFFICULTY | TITLE | description | depends_on: #k\n"
         "TYPE | TITLE | description | depends_on: #k\n"
         "<think>Let's check N_{C/X} |_C -> N_{X/P^3} |_C = O_C(4)</think>\n"
         "0 -> N_{C/X} |_C -> N_{C/P^3} |_C -> N_{X/P^3} |_C -> 0\n"
-        "- research | Survey GNN methods | Find GNN approaches for tabular data. | depends_on: #2\n"
-        "- synthesis | Draw conclusion | Synthesize an answer.\n"
+        "- research | easy | Survey GNN methods | Find GNN approaches for tabular data. | depends_on: #2\n"
+        "- synthesis | hard | Draw conclusion | Synthesize an answer.\n"
         "- reviewer | Verify results | Check correctness | depends_on: #1,#2\n"
         "- exotic | Odd type | A task with an unknown type label\n"
         "junk line\n"
     )
     parsed = orch._parse_decomposition(text)
     assert len(parsed) == 4
-    title, desc, atype, refs = parsed[0]
+    title, desc, atype, refs, diff = parsed[0]
     assert title == "Survey GNN methods"
     assert atype == "research"
     assert refs == {2}
-    assert any(p[2] == "synthesis" for p in parsed)
-    assert any(p[2] == "reviewer" for p in parsed)
+    assert diff == "easy"
+    assert any(p[2] == "synthesis" and p[4] == "hard" for p in parsed)
+    assert any(p[2] == "reviewer" and p[4] == "medium" for p in parsed)
     # unknown/odd TYPE is mapped to "research" rather than dropped
-    assert any(p[0] == "Odd type" and p[2] == "research" for p in parsed)
+    assert any(p[0] == "Odd type" and p[2] == "research" and p[4] == "medium" for p in parsed)
 
 
 def _make_decomposer():
@@ -1210,6 +1212,41 @@ def test_empty_judge_output_does_not_wipe_task_or_increment_requeue(server_env):
             assert final.requeue_count == 0
 
     asyncio.run(_driver())
+
+
+def test_requeue_escalates_task_difficulty(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    t = store.add_task("Easy task", "do x", "research", 10, "queued", "orchestrator", difficulty="easy")
+    store.transition(t.id, "running")
+    store.set_result(t.id, "Wrong answer with enough characters to trigger LLM verification.")
+    store.transition(t.id, "completed")
+
+    async def _driver():
+        orch = Orchestrator(EreborConfig(max_requeues=3), poll_interval=0.05)
+        orch.url = url
+
+        async def _fake_verify(task):
+            return ("requeue", "needs fix")
+
+        orch._verify = _fake_verify
+        async with EreborClient(url).connect() as c:
+            await orch._tick(c)
+            t1 = store.get_task(t.id)
+            assert t1.state == "queued"
+            assert t1.difficulty == "medium"
+
+            store.transition(t.id, "running")
+            store.set_result(t.id, "Still wrong answer with enough characters to verify.")
+            store.transition(t.id, "completed")
+            await orch._tick(c)
+            t2 = store.get_task(t.id)
+            assert t2.state == "queued"
+            assert t2.difficulty == "hard"
+
+    asyncio.run(_driver())
+
 
 
 

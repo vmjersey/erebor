@@ -1,0 +1,48 @@
+# ============================================================================
+# Erebor orchestrator configuration (orchestrator.toml)
+# NOTE: keep root-level scalar keys ABOVE any [section] headers.
+# ============================================================================
+
+# MCP endpoint of the running Erebor daemon
+daemon_endpoint = "http://127.0.0.1:8000/mcp"
+
+# Polling interval (seconds) and max concurrent LLM verification/vetting calls
+poll_interval = 1.0
+max_concurrent_judgements = 4
+
+# Max follow-up tasks the orchestrator will spawn for one original task before giving up.
+max_followup_depth = 5
+
+# Automatically bump task difficulty up one tier (easy -> medium -> hard) on requeue/rewrite.
+escalate_on_requeue = true
+
+# Decomposition: grow the research question into a dependency tree toward this ceiling,
+# adding up to ~per_call sub-tasks each expand step (until the depth cap).
+max_decomposition_tasks = 60
+max_decomposition_per_call = 15
+max_decomposition_depth = 10
+
+[llm]
+api_key = ""            # set your API key
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+timeout = 60            # per-request timeout (seconds); prevents hangs on unresponsive endpoints
+max_retries = 1
+# max_output_tokens = 8192
+
+# Target percentage mix for task difficulties assigned by the orchestrator (easy / medium / hard).
+[difficulty]
+easy = 55
+medium = 30
+hard = 15
+
+# (Global [budget] caps are configured and enforced by the daemon in erebor.toml)
+
+# Per-model pricing (USD per 1M tokens), used when the API doesn't return cost.
+[pricing."gpt-4o-mini"]
+input = 0.15
+output = 0.60
+
+[logging]
+# file = "orchestrator.log"
+level = "INFO"

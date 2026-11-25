@@ -7,6 +7,12 @@
   Decompose research problems into verified task DAGs and compile publication-grade research papers.
 </p>
 
+```bash
+Far over the Misty Mountains cold,
+To dungeons deep and caverns old,
+We must away, ere break of day,
+To seek our pale enchanted gold.
+```
 
 ## Table of Contents
 

@@ -16,7 +16,16 @@ import time
 from typing import Any, Callable
 
 from .client import EreborClient, UsageReporter, _loads, load_or_create_uid, normalize_workdir
-from .config import AgentType, EreborConfig
+from .config import (
+    DEFAULT_DIFFICULTY,
+    TASK_DIFFICULTIES,
+    AgentType,
+    EreborConfig,
+    OrchestratorConfig,
+    escalate_difficulty,
+    max_difficulty,
+    normalize_difficulty,
+)
 from .llm import Budget, LLMClient
 from .logging import console, get_logger
 from .prompts import (
@@ -41,16 +50,18 @@ _LIVENESS_SECONDS = 30.0
 class Orchestrator:
     def __init__(
         self,
-        cfg: EreborConfig,
+        cfg: OrchestratorConfig | EreborConfig,
         agent_types: list[AgentType] | None = None,
-        poll_interval: float = 1.0,
-        max_concurrent_judgements: int = 4,
+        poll_interval: float | None = None,
+        max_concurrent_judgements: int | None = None,
     ) -> None:
         self.cfg = cfg
         self.agent_types = agent_types or []
-        self.url = f"http://{cfg.mcp.host}:{cfg.mcp.port}/mcp"
-        self.poll = poll_interval
-        self.max_concurrent_judgements = max(1, int(max_concurrent_judgements))
+        ep = getattr(cfg, "daemon_endpoint", "") or ""
+        self.url = ep if ep else f"http://{cfg.mcp.host}:{cfg.mcp.port}/mcp"
+        self.poll = float(poll_interval if poll_interval is not None else getattr(cfg, "poll_interval", 1.0))
+        conc = max_concurrent_judgements if max_concurrent_judgements is not None else getattr(cfg, "max_concurrent_judgements", 4)
+        self.max_concurrent_judgements = max(1, int(conc))
         self._judge_sem = asyncio.Semaphore(self.max_concurrent_judgements)
         self.budget = Budget(caps=cfg.budget, pricing=cfg.pricing)
         self.usage = UsageReporter(self.url)
@@ -84,6 +95,16 @@ class Orchestrator:
         self.usage.stop()
 
     # ------------------------------------------------ judging helpers
+    def _max_requeues(self) -> int:
+        val = self.cfg.max_requeues
+        return 3 if val is None else int(val)
+
+    def _next_difficulty(self, current: str | None) -> str:
+        """Return escalated difficulty if escalate_on_requeue is enabled, else keep current."""
+        if getattr(self.cfg, "escalate_on_requeue", True):
+            return escalate_difficulty(current)
+        return normalize_difficulty(current)
+
     async def _hb(self, c: EreborClient, status: str, message: str, detail: str = "") -> None:
         """Report orchestrator liveness + current action (best-effort)."""
         try:
@@ -390,7 +411,7 @@ class Orchestrator:
                 # seed_resume=True preserves the partial result in resume_context so the
                 # next agent continues rather than starting from scratch.
                 n = int(t.get("requeue_count", 0) or 0)
-                max_requeues = int(self.cfg.max_requeues or 0)
+                max_requeues = self._max_requeues()
                 if max_requeues and n >= max_requeues:
                     await c.tool("fail_task", task_id=t["id"])
                     await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"failed verification {n + 1} times (max {max_requeues} requeues); gave up: {note}")
@@ -398,17 +419,20 @@ class Orchestrator:
                     log.warning("gave up on task %s after %s requeues (max %s); replacing", t["id"], n, max_requeues)
                     await self._replace_failed_task(c, t)
                 else:
+                    next_diff = self._next_difficulty(t.get("difficulty"))
                     await c.tool(
                         "requeue_task",
                         task_id=t["id"],
                         clear_result=True,
                         new_description=self._clarified(t, note, verdict=verdict),
                         seed_resume=(verdict == "newtask"),
+                        difficulty=next_diff,
                     )
                     self._seen_completed.discard(t["id"])  # it will be re-verified when completed again
                     await c.tool("add_verdict", task_id=t["id"], decision="requeued", note=note)
-                    await self._act(c, t["id"], "verify", f"requeued by orchestrator (verification failure {n + 1})", note)
-                    log.warning("requeued task %s (%s)", t["id"], note)
+                    esc_msg = f" (difficulty -> {next_diff})" if next_diff != normalize_difficulty(t.get("difficulty")) else ""
+                    await self._act(c, t["id"], "verify", f"requeued by orchestrator (verification failure {n + 1}){esc_msg}", note)
+                    log.warning("requeued task %s%s (%s)", t["id"], esc_msg, note)
 
     async def _handle_failed_tasks(self, c: EreborClient, tasks: list) -> None:
         for t in tasks:
@@ -420,7 +444,7 @@ class Orchestrator:
                     self._given_up.add(t["id"])
                     continue
                 n = int(t.get("requeue_count", 0) or 0)
-                max_requeues = int(self.cfg.max_requeues or 0)
+                max_requeues = self._max_requeues()
                 if t.get("followups"):
                     # A superseded original (already replaced by follow-up/rewrite sub-tasks):
                     # the replacements carry the work, so never requeue the dead original.
@@ -433,11 +457,12 @@ class Orchestrator:
                     log.warning("gave up on failed task %s after %s requeues (max %s)", t["id"], n, max_requeues)
                     await self._replace_failed_task(c, t)
                 else:
-                    await c.tool("requeue_task", task_id=t["id"], clear_result=True)
+                    next_diff = self._next_difficulty(t.get("difficulty"))
+                    await c.tool("requeue_task", task_id=t["id"], clear_result=True, difficulty=next_diff)
                     await c.tool("add_verdict", task_id=t["id"], decision="failed", note="task failed; requeued by orchestrator")
-                    await self._act(c, t["id"], "verify", "requeued failed task by orchestrator")
-                    console(f"failure handled: requeued #{t['id']}")
-                    log.warning("requeued failed task %s", t["id"])
+                    await self._act(c, t["id"], "verify", f"requeued failed task by orchestrator (difficulty -> {next_diff})")
+                    console(f"failure handled: requeued #{t['id']} (difficulty={next_diff})")
+                    log.warning("requeued failed task %s (difficulty=%s)", t["id"], next_diff)
 
     @staticmethod
     def _effectively_done(t: dict) -> bool:
@@ -603,7 +628,11 @@ class Orchestrator:
             for t in tasks
             if t.get("state") != "removed" and t.get("title")
         ]
-        items = await self._call_compat(self._expand_topic, target, per_call, existing_titles)
+        diff_counts = {d: 0 for d in TASK_DIFFICULTIES}
+        for t in tasks:
+            if t.get("state") != "removed":
+                diff_counts[normalize_difficulty(t.get("difficulty"))] += 1
+        items = await self._call_compat(self._expand_topic, target, per_call, existing_titles, diff_counts)
         if not items:
             await c.tool("set_children_generated", task_id=target["id"])
             return
@@ -616,7 +645,8 @@ class Orchestrator:
         topic: dict,
         per_call: int,
         existing_titles: list[str] | None = None,
-    ) -> list[tuple[str, str, str, set[int]]]:
+        difficulty_counts: dict[str, int] | None = None,
+    ) -> list[tuple[str, str, str, set[int], str]]:
         if not self.llm:
             return []
         llm = self.llm
@@ -629,6 +659,17 @@ class Orchestrator:
             lines.append(f"Prior findings on this topic:\n{self._result_snippet(str(topic['result']), limit=3000)}")
         if existing_titles:
             lines.append(f"Existing tasks in the plan (do NOT duplicate these):\n- " + "\n- ".join(existing_titles[:40]))
+        if difficulty_counts:
+            total = sum(difficulty_counts.values())
+            if total > 0:
+                e, m, h = difficulty_counts.get("easy", 0), difficulty_counts.get("medium", 0), difficulty_counts.get("hard", 0)
+                tgt = self.cfg.difficulty_target or {"easy": 55, "medium": 30, "hard": 15}
+                lines.append(
+                    f"Current plan difficulty mix ({total} tasks): "
+                    f"easy={e} ({100 * e // total}%), medium={m} ({100 * m // total}%), hard={h} ({100 * h // total}%). "
+                    f"Rebalance this batch toward the configured target: "
+                    f"~{tgt.get('easy', 55)}% easy, ~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard."
+                )
         lines.append(f"Produce up to {per_call} dependent sub-tasks in the required format.")
         answer = await self._judge(
             lambda: llm.chat(
@@ -656,11 +697,19 @@ class Orchestrator:
 
         return re.sub(r"#(\d+)\b", _sub, desc)
 
+    @staticmethod
+    def _unpack_item(item: tuple) -> tuple[str, str, str, set[int], str]:
+        """Unpack either a 4-tuple (title, desc, atype, refs) or 5-tuple (..., difficulty)."""
+        if len(item) >= 5:
+            return item[0], item[1], item[2], item[3], normalize_difficulty(item[4])
+        return item[0], item[1], item[2], item[3], DEFAULT_DIFFICULTY
+
     async def _wire_batch_dependencies(
         self, c: EreborClient, created: list[int | None], items: list, extra_parent: int | None = None
     ) -> None:
         """Wire intra-batch `#k` 1-based references and an optional shared `extra_parent`."""
-        for i, (_t, desc, _a, refs) in enumerate(items):
+        for i, item in enumerate(items):
+            _t, desc, _a, refs, _d = self._unpack_item(item)
             tid = created[i]
             if tid is None:
                 continue
@@ -682,21 +731,37 @@ class Orchestrator:
     async def _create_batch(self, c: EreborClient, items: list, parent: int | None) -> None:
         """Create a batch of tasks (directly queued) and wire depends_on (intra-batch #k refs + parent)."""
         created: list[int | None] = []
-        for title, desc, agent_type, _refs in items:
-            res = await c.tool("create_task", title=title, description=desc, required_agent_type=agent_type, priority=50)
+        for item in items:
+            title, desc, agent_type, _refs, difficulty = self._unpack_item(item)
+            res = await c.tool(
+                "create_task",
+                title=title,
+                description=desc,
+                required_agent_type=agent_type,
+                priority=50,
+                difficulty=difficulty,
+            )
             info = _loads(res) or {}
             created.append((info.get("task") or {}).get("id"))
         await self._wire_batch_dependencies(c, created, items, extra_parent=parent)
 
-    async def _decompose_question(self, question: str) -> list[tuple[str, str, str, set[int]]]:
-        """Return a list of (title, description, agent_type, depends_on_refs) sub-tasks."""
+    async def _decompose_question(self, question: str) -> list[tuple[str, str, str, set[int], str]]:
+        """Return a list of (title, description, agent_type, depends_on_refs, difficulty) sub-tasks."""
         if self.llm:
             llm = self.llm
+            tgt = self.cfg.difficulty_target or {"easy": 55, "medium": 30, "hard": 15}
             answer = await self._judge(
                 lambda: llm.chat(
                     [
                         {"role": "system", "content": DECOMPOSE_SYSTEM},
-                        {"role": "user", "content": f"Research question: {question}"},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Research question: {question}\n"
+                                f"Target difficulty mix: ~{tgt.get('easy', 55)}% easy, "
+                                f"~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard."
+                            ),
+                        },
                     ]
                 )
             )
@@ -706,10 +771,10 @@ class Orchestrator:
                     return parsed
         # heuristic fallback (no intra-batch dependencies)
         return [
-            (f"Define the scope: {question}", "Restate the research question and define what an answer must cover.", "planner", set()),
-            (f"Research background: {question}", "Gather background context and prior work relevant to the question.", "research", set()),
-            (f"Gather evidence: {question}", "Search for concrete facts, methods, and data that bear on the question.", "research", set()),
-            (f"Synthesize an answer: {question}", "Combine the gathered findings into a coherent answer to the question.", "synthesis", set()),
+            (f"Define the scope: {question}", "Restate the research question and define what an answer must cover.", "planner", set(), "medium"),
+            (f"Research background: {question}", "Gather background context and prior work relevant to the question.", "research", set(), "easy"),
+            (f"Gather evidence: {question}", "Search for concrete facts, methods, and data that bear on the question.", "research", set(), "medium"),
+            (f"Synthesize an answer: {question}", "Combine the gathered findings into a coherent answer to the question.", "synthesis", set(), "medium"),
         ]
 
     @staticmethod
@@ -727,8 +792,8 @@ class Orchestrator:
         return refs
 
     @staticmethod
-    def _parse_decomposition(answer: str) -> list[tuple[str, str, str, set[int]]]:
-        out: list[tuple[str, str, str, set[int]]] = []
+    def _parse_decomposition(answer: str) -> list[tuple[str, str, str, set[int], str]]:
+        out: list[tuple[str, str, str, set[int], str]] = []
         cleaned_answer = re.sub(r"<think>.*?</think>", "", answer or "", flags=re.DOTALL | re.IGNORECASE)
         for raw in cleaned_answer.splitlines():
             line = raw.strip().lstrip("-•*0123456789.)")
@@ -745,15 +810,24 @@ class Orchestrator:
             raw_type = parts[0].strip("*_` ")
             if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_\-]{1,24}", raw_type):
                 continue
-            title = parts[1]
-            desc = " | ".join(parts[2:]) or title
+            second_tok = parts[1].strip("*_` ").lower()
+            if second_tok in ("difficulty", "<difficulty>", "[difficulty]"):
+                continue
+            if len(parts) >= 4 and second_tok in TASK_DIFFICULTIES:
+                difficulty = second_tok
+                title = parts[2]
+                desc = " | ".join(parts[3:]) or title
+            else:
+                difficulty = DEFAULT_DIFFICULTY
+                title = parts[1]
+                desc = " | ".join(parts[2:]) or title
             if title.strip().upper() in ("TITLE", "<TITLE>", "[TITLE]") or desc.strip().lower() in ("description", "desc", "<description>"):
                 continue
             atype = Orchestrator._map_agent_type(raw_type)
             refs |= Orchestrator._extract_refs(desc)
             if not refs and out and (atype in ("extraction", "reviewer", "editor") or "parent output" in desc.lower()):
                 refs = set(range(1, len(out) + 1))
-            out.append((title[:120], desc[:500], atype, refs))
+            out.append((title[:120], desc[:500], atype, refs, difficulty))
         return out
 
     def _clarified(self, task: dict, note: str, verdict: str = "requeue") -> str:
@@ -839,7 +913,7 @@ class Orchestrator:
             return []
         return self._parse_decomposition(answer)
 
-    def _fallback_rewrite(self, t: dict, reasons: list[str]) -> list[tuple[str, str, str, set[int]]]:
+    def _fallback_rewrite(self, t: dict, reasons: list[str]) -> list[tuple[str, str, str, set[int], str]]:
         """No-LLM fallback: one clarified task carrying the original + why it failed."""
         reasons_text = "\n".join(f"- {r[:200]}" for r in reasons) or "(no prior failure notes)"
         desc = (
@@ -849,36 +923,39 @@ class Orchestrator:
             "Produce the outcome described above, addressing the noted failure reasons."
         )
         atype = Orchestrator._map_agent_type(t.get("required_agent_type") or "")
-        return [(t["title"], desc, atype, set())]
+        return [(t["title"], desc, atype, set(), self._next_difficulty(t.get("difficulty")))]
 
-    async def _create_rewrites(self, c: EreborClient, orig: dict, items: list[tuple[str, str, str, set[int]]]) -> None:
+    async def _create_rewrites(self, c: EreborClient, orig: dict, items: list) -> None:
         """Create rewrite sub-tasks (queued, followup_of=orig), wire intra-batch deps,
         then re-wire the failed task's dependents to the replacements."""
         created: list[int | None] = []
         prefix = f"REPLACES failed task #{orig['id']} ('{orig['title']}').\n"
-        for i, (title, desc, agent_type, _refs) in enumerate(items, start=1):
+        min_diff = self._next_difficulty(orig.get("difficulty"))
+        unpacked = [self._unpack_item(it) for it in items]
+        for i, (title, desc, agent_type, _refs, item_diff) in enumerate(unpacked, start=1):
             numbered = f"{orig['id']}.{i:02d} {title}"
             body = prefix + desc
             res = await c.tool(
-                "create_task", title=numbered, description=body,
-                required_agent_type=agent_type, priority=int(orig.get("priority", 0)),
+                "create_task",
+                title=numbered,
+                description=body,
+                required_agent_type=agent_type,
+                priority=int(orig.get("priority", 0)),
                 followup_of=orig["id"],
+                difficulty=max_difficulty(item_diff, min_diff),
             )
             info = _loads(res) or {}
             created.append((info.get("task") or {}).get("id"))
         new_ids = [tid for tid in created if tid is not None]
         if not new_ids:
             return
-        prefixed_items = [
-            (title, prefix + self._rewrite_batch_refs(desc, created), agent_type, refs)
-            for title, desc, agent_type, refs in items
-        ]
-        for i, (_t, new_body, _a, _refs) in enumerate(prefixed_items):
+        for i, (_t, desc, _a, _refs, _d) in enumerate(unpacked):
             tid = created[i]
-            if tid is not None and new_body != prefix + items[i][1]:
+            new_body = prefix + self._rewrite_batch_refs(desc, created)
+            if tid is not None and new_body != prefix + desc:
                 await c.tool("edit_task_description", task_id=tid, description=new_body)
         await self._wire_batch_dependencies(
-            c, created, [(t, d, a, r) for (t, d, a, r) in zip([x[0] for x in items], [""] * len(items), [x[2] for x in items], [x[3] for x in items])]
+            c, created, [(t, "", a, r, d) for (t, _desc, a, r, d) in unpacked]
         )
         # re-wire dependents of the failed task onto the replacements
         await self._rewire_dependents(c, orig["id"], new_ids)
@@ -949,15 +1026,19 @@ class Orchestrator:
         console(f"erebor-orchestrator connecting to daemon at {self.url}")
         console("if this hangs here, the daemon isn't reachable or your endpoints don't match.")
         async with EreborClient(self.url).connect() as c:
-            await c.tool(
-                "register_agent",
-                agent_type="orchestrator",
-                name="orchestrator",
-                workdir=self.workdir,
-                hostname=socket.gethostname(),
-                agent_uid=self.agent_uid,
-                pid=os.getpid(),
-            )
+            reg = _loads(
+                await c.tool(
+                    "register_agent",
+                    agent_type="orchestrator",
+                    name="orchestrator",
+                    workdir=self.workdir,
+                    hostname=socket.gethostname(),
+                    agent_uid=self.agent_uid,
+                    pid=os.getpid(),
+                )
+            ) or {}
+            if self.cfg.max_requeues is None and "max_requeues" in reg:
+                self.cfg.max_requeues = int(reg["max_requeues"])
             console(f"connected to daemon at {self.url} [uid={self.agent_uid[:8]} workdir={self.workdir}]")
             log.info("orchestrator connected to daemon at %s", self.url)
             recovery = _loads(await c.tool("requeue_running_tasks")) or {}

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from ..config import RESUME_CONTEXT_CHARS, EREBOR_STATES
+from ..config import DEFAULT_DIFFICULTY, RESUME_CONTEXT_CHARS, EREBOR_STATES, normalize_difficulty
 from ..logging import AuditLog
 
 VALID_TRANSITIONS = {
@@ -62,6 +62,7 @@ class Task:
     description: str
     result: str | None = None
     required_agent_type: str | None = None
+    difficulty: str = DEFAULT_DIFFICULTY
     priority: int = 0
     state: str = "proposed"
     created_by: str = ""
@@ -83,6 +84,7 @@ class Task:
             "description": self.description,
             "result": self.result,
             "required_agent_type": self.required_agent_type,
+            "difficulty": self.difficulty,
             "priority": self.priority,
             "state": self.state,
             "created_by": self.created_by,
@@ -148,6 +150,7 @@ class TaskStore:
                     description TEXT NOT NULL,
                     result TEXT,
                     required_agent_type TEXT,
+                    difficulty TEXT NOT NULL DEFAULT 'medium',
                     priority INTEGER DEFAULT 0,
                     state TEXT NOT NULL DEFAULT 'proposed',
                     created_by TEXT,
@@ -266,6 +269,8 @@ class TaskStore:
                 self._conn.execute("ALTER TABLE tasks ADD COLUMN resume_context TEXT")
             if "children_generated" not in tcols:
                 self._conn.execute("ALTER TABLE tasks ADD COLUMN children_generated INTEGER DEFAULT 0")
+            if "difficulty" not in tcols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN difficulty TEXT NOT NULL DEFAULT 'medium'")
             # Backfill requeue count for tasks created before the column existed, from the
             # accumulated "requeued" review verdicts (so legacy tasks honor the new cap).
             self._conn.execute(
@@ -485,8 +490,10 @@ class TaskStore:
         created_by: str = "",
         followup_of: int | None = None,
         resume_context: str | None = None,
+        difficulty: str = DEFAULT_DIFFICULTY,
     ) -> Task:
         assert state in EREBOR_STATES, f"invalid state {state}"
+        norm_diff = normalize_difficulty(difficulty)
         created = _now()
         followup_depth = 0
         if followup_of is not None:
@@ -497,10 +504,10 @@ class TaskStore:
         resume_context = resume_context or ""
         with self._lock, self._conn:
             cur = self._conn.execute(
-                "INSERT INTO tasks(title,description,required_agent_type,priority,state,created_by,created_at,updated_at,"
+                "INSERT INTO tasks(title,description,required_agent_type,difficulty,priority,state,created_by,created_at,updated_at,"
                 "followup_of,followup_depth,final_retry,resume_context) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,0,?)",
-                (title, description, required_agent_type, priority, state, created_by, created, created,
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?)",
+                (title, description, required_agent_type, norm_diff, priority, state, created_by, created, created,
                  followup_of, followup_depth, resume_context),
             )
             tid = cur.lastrowid or 0
@@ -891,6 +898,15 @@ class TaskStore:
             self._conn.commit()
         return self.get_task(task_id)
 
+    def set_difficulty(self, task_id: int, difficulty: str) -> Task | None:
+        norm_diff = normalize_difficulty(difficulty)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE tasks SET difficulty=?, updated_at=? WHERE id=?", (norm_diff, _now(), task_id)
+            )
+            self._conn.commit()
+        return self.get_task(task_id)
+
     def final_retry_task(self, task_id: int, new_description: str = "") -> Task | None:
         """Give a completed task one last requeue: clear its result, seed its own partial
         output as resume context, mark it as final-retried, and send it back to queued.
@@ -1232,6 +1248,7 @@ class TaskStore:
             description=r["description"],
             result=r["result"],
             required_agent_type=r["required_agent_type"],
+            difficulty=normalize_difficulty(r["difficulty"]) if "difficulty" in r.keys() else DEFAULT_DIFFICULTY,
             priority=r["priority"],
             state=r["state"],
             created_by=r["created_by"],

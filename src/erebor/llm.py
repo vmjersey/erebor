@@ -364,6 +364,11 @@ def embeddings_client(config: EmbeddingsConfig):
             resp = client.embeddings.create(model=model, input=[text])
             return list(resp.data[0].embedding)
 
-        embed_documents = embed_query
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            if not texts:
+                return []
+            resp = client.embeddings.create(model=model, input=list(texts))
+            ordered = sorted(resp.data, key=lambda d: getattr(d, "index", 0))
+            return [list(d.embedding) for d in ordered]
 
     return _Embed()

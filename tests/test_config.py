@@ -90,6 +90,78 @@ tools = ["web_search"]
     assert cfg.pricing["gpt-agent"] == (1.25, 5.0)
 
 
+def test_load_agent_config_llm_by_difficulty(tmp_path):
+    toml = """
+[llm]
+api_key = "sk-base"
+base_url = "https://base.example/v1"
+model = "base-model"
+timeout = 45
+
+[llm.easy]
+model = "fast-model"
+
+[llm.hard]
+model = "strong-model"
+timeout = 180
+"""
+    p = tmp_path / "agent.toml"
+    p.write_text(toml)
+    cfg = load_agent_config(p)
+    assert cfg.llm_for_difficulty("easy").model == "fast-model"
+    assert cfg.llm_for_difficulty("easy").api_key == "sk-base"
+    assert cfg.llm_for_difficulty("easy").timeout == 45.0
+    assert cfg.llm_for_difficulty("medium").model == "base-model"
+    assert cfg.llm_for_difficulty("hard").model == "strong-model"
+    assert cfg.llm_for_difficulty("hard").timeout == 180.0
+    assert cfg.llm_for_difficulty("hard").base_url == "https://base.example/v1"
+
+
+def test_load_erebor_config_difficulty_target(tmp_path):
+    p = tmp_path / "erebor.toml"
+    p.write_text("[difficulty]\neasy = 65\nmedium = 25\nhard = 10\n")
+    cfg = load_erebor_config(p)
+    assert cfg.difficulty_target == {"easy": 65, "medium": 25, "hard": 10}
+
+
+def test_load_orchestrator_config_standalone_and_legacy(tmp_path):
+    from erebor.config import load_orchestrator_config
+    from erebor.orchestrator import Orchestrator
+
+    p = tmp_path / "orchestrator.toml"
+    p.write_text(
+        'daemon_endpoint = "http://127.0.0.1:9123/mcp"\n'
+        "poll_interval = 0.5\n"
+        "max_concurrent_judgements = 6\n"
+        "max_requeues = 4\n"
+        "escalate_on_requeue = false\n"
+        "[llm]\n"
+        'api_key = "sk-orch"\n'
+        'model = "strong-judge"\n'
+        "[difficulty]\n"
+        "easy = 60\nmedium = 25\nhard = 15\n"
+    )
+    cfg = load_orchestrator_config(p)
+    assert cfg.daemon_endpoint == "http://127.0.0.1:9123/mcp"
+    assert cfg.poll_interval == 0.5
+    assert cfg.max_concurrent_judgements == 6
+    assert cfg.max_requeues == 4
+    assert cfg.escalate_on_requeue is False
+    assert cfg.llm.model == "strong-judge"
+    assert cfg.difficulty_target == {"easy": 60, "medium": 25, "hard": 15}
+    orch = Orchestrator(cfg)
+    assert orch.url == "http://127.0.0.1:9123/mcp"
+    assert orch.poll == 0.5
+    assert orch.max_concurrent_judgements == 6
+    assert orch._next_difficulty("easy") == "easy"
+
+    # Legacy erebor.toml with [mcp] section also works
+    legacy = tmp_path / "erebor.toml"
+    legacy.write_text('[mcp]\nhost = "127.0.0.1"\nport = 8765\n')
+    lcfg = load_orchestrator_config(legacy)
+    assert lcfg.daemon_endpoint == "http://127.0.0.1:8765/mcp"
+
+
 def test_load_problem(tmp_path):
     p = tmp_path / "problem.toml"
     p.write_text('question = "Is GNN the right tool for tabular data?"\n')

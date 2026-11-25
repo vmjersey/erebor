@@ -80,6 +80,11 @@ def _base_html(current: str = "queue") -> str:
       .pill{{display:inline-block; padding:.12rem .55rem; border-radius:999px; font-size:.8rem; font-weight:600}}
       .ok{{color:var(--ok)}} .bad{{color:var(--bad)}} .dim{{color:var(--muted); font-weight:400}}
       .pill.ok{{background:#e8f6ee}} .pill.bad{{background:#fdeaea}}
+      .pill.diff-easy{{background:#e8f6ee; color:#1b7f46}}
+      .pill.diff-medium{{background:#fff4db; color:#9a6700}}
+      .pill.diff-hard{{background:#fdeaea; color:#b42318}}
+      .sw-stat-value.warn{{color:#9a6700}}
+      .sw-stat-pct{{font-size:.78rem; font-weight:500; color:var(--muted); margin-left:.2rem}}
       .sw-form{{display:inline}}
       input,select,.sw-btn{{
         font:inherit; font-size:.85rem; padding:.3rem .5rem; border:1px solid var(--border);
@@ -198,14 +203,23 @@ def build_app(
         cls = "bad" if state in ("failed", "blocked") else "ok" if state in ("completed", "verified", "running", "queued") else ""
         return f"<span class='pill {cls}'>{_escape(state)}</span>"
 
+    def _diff_pill(difficulty: str) -> str:
+        d = (difficulty or "medium").strip().lower()
+        cls = f"diff-{d}" if d in ("easy", "medium", "hard") else "diff-medium"
+        return f"<span class='pill {cls}'>{_escape(d)}</span>"
+
+    _DIFF_ORDER = {"easy": 0, "medium": 1, "hard": 2}
+
     @app.get("/", response_class=HTMLResponse)
-    def index(request: Request, state: str = "", ready_only: bool = False, blocked_only: bool = False, sort: str = "", order: str = "asc") -> str:
+    def index(request: Request, state: str = "", difficulty: str = "", ready_only: bool = False, blocked_only: bool = False, sort: str = "", order: str = "asc") -> str:
         stale_completed = {t.id for t in store.get_completed_unverified(older_than_seconds=60)}
         ready = {t.id for t in store.ready_queued()}
         all_tasks = store.get_tasks()
         tasks = all_tasks
         if state:
             tasks = [t for t in tasks if t.state == state]
+        if difficulty in ("easy", "medium", "hard"):
+            tasks = [t for t in tasks if (t.difficulty or "medium") == difficulty]
         if state == "queued":
             if ready_only:
                 tasks = [t for t in tasks if t.id in ready]
@@ -214,6 +228,7 @@ def build_app(
         keys = {
             "state": lambda t: t.state,
             "agent": lambda t: t.required_agent_type or "",
+            "difficulty": lambda t: _DIFF_ORDER.get(t.difficulty or "medium", 1),
             "id": lambda t: t.id,
         }
         if sort in keys:
@@ -263,13 +278,14 @@ def build_app(
             f"<tr><td>{t.id}</td><td><a href='/task/{t.id}'>{_escape(t.title)}</a>"
             f"{' <span class=&quot;pill bad&quot;>(awaiting verification)</span>' if t.id in stale_completed else ''}</td>"
             f"<td>{_escape(t.description)}</td><td>{_escape(t.required_agent_type or '-')}</td>"
+            f"<td>{_diff_pill(t.difficulty)}</td>"
             f"<td>{_state_cell(t)}</td>"
             f"<td>{_blocked_by(t)}</td>"
             f"<td>{t.requeue_count}</td>"
             f"<td><form class='sw-form' method='post' action='/end'><input type='hidden' name='id' value='{t.id}'>"
             f"<button class='sw-btn'>End</button></form></td></tr>"
             for t in tasks
-        ) or _empty_row(8)
+        ) or _empty_row(9)
         states = sorted({t.state for t in all_tasks})
         opts = "".join(
             f"<option value='{s}'{' selected' if s == state else ''}>{s}</option>" for s in states
@@ -279,6 +295,7 @@ def build_app(
             "": "(none)",
             "state": "State",
             "agent": "Agent type",
+            "difficulty": "Difficulty",
             "id": "ID",
         }
         sort_sel = "".join(
@@ -289,15 +306,21 @@ def build_app(
             f"<option value='{o}'{' selected' if o == order else ''}>{label}</option>"
             for o, label in (("asc", "Ascending"), ("desc", "Descending"))
         )
+        diff_opts = "".join(
+            f"<option value='{d}'{' selected' if d == difficulty else ''}>{d}</option>"
+            for d in ("easy", "medium", "hard")
+        )
+        diff_sel = f"<select name='difficulty'><option value=''>all</option>{diff_opts}</select>"
         filter_form = (
             f"<form class='sw-fields' method='get' action='/'>"
             f"<label>State:</label>{sel} "
+            f"<label>Difficulty:</label>{diff_sel} "
             f"<label>Sort by:</label><select name='sort'>{sort_sel}</select> "
             f"<label>Order:</label><select name='order'>{order_sel}</select> "
             f"<button class='sw-btn'>Apply</button></form>"
         )
         current_filter = (
-            "all" if not state
+            "all" if not state and not difficulty
             else "ready" if state == "queued" and ready_only
             else "blocked" if state == "queued" and blocked_only
             else "inqueue" if state == "queued"
@@ -330,9 +353,31 @@ def build_app(
             f"<span class='sw-stat-label'>{label}</span><span class='sw-stat-value {cls}'>{n}</span></a>"
             for key, label, kw, n, cls, desc in stat_defs
         )
+        active_tasks = [t for t in all_tasks if t.state != "removed"]
+        diff_total = len(active_tasks)
+        diff_counts = {
+            d: sum(1 for t in active_tasks if (t.difficulty or "medium") == d)
+            for d in ("easy", "medium", "hard")
+        }
+        diff_defs = [
+            ("easy", "Easy", "ok", "Routine lookups, schemas, helpers, and atomic sub-tasks (target 50-60%)."),
+            ("medium", "Medium", "warn", "Multi-baseline scripts, sweeps, moderate derivations, and audits (target 20-30%)."),
+            ("hard", "Hard", "bad", "Core novel proofs, multi-mechanism algorithms, and escalated retries (target 10-20%)."),
+        ]
+        diff_cells = "".join(
+            f"<a class='sw-stat{(' active' if difficulty == d else '')}' href='{_qs(difficulty=d)}'"
+            f" title='{_escape(desc)}' data-tooltip='{_escape(desc)}'>"
+            f"<span class='sw-stat-label'>{label}</span>"
+            f"<span class='sw-stat-value {cls}'>{diff_counts[d]}"
+            f"<span class='sw-stat-pct'>({(100 * diff_counts[d] // diff_total) if diff_total else 0}%)</span></span></a>"
+            for d, label, cls, desc in diff_defs
+        )
         return _base_html("queue") + (
             f"<div class='sw-layout'>"
-            f"<aside class='sw-sidebar'><h3 style='margin-top:0'>Queue summary</h3>{stat_cells}</aside>"
+            f"<aside class='sw-sidebar'>"
+            f"<h3 style='margin-top:0'>Queue summary</h3>{stat_cells}"
+            f"<h3 style='margin-top:1.1rem'>Difficulty</h3>{diff_cells}"
+            f"</aside>"
             f"<div class='sw-content'>"
             f"<div class='sw-card'><h1>Queue <small>({len(tasks)} shown)</small></h1>"
             f"{filter_form}</div>"
@@ -341,10 +386,12 @@ def build_app(
             f"<input name='title' placeholder='Title' required> "
             f"<input name='description' size='40' placeholder='Description' required> "
             f"<input name='agent_type' placeholder='Agent type'> "
+            f"<select name='difficulty'><option value='easy'>easy</option>"
+            f"<option value='medium' selected>medium</option><option value='hard'>hard</option></select> "
             f"<button class='sw-btn sw-btn-primary'>Propose</button>"
             f"</form></div>"
             f"<div class='sw-table-wrap'><table><thead><tr><th>ID</th><th>Title</th><th>Desc</th>"
-            f"<th>Agent</th><th>State</th><th>Blocked by</th><th>Requeues</th><th>End</th></tr></thead>"
+            f"<th>Agent</th><th>Difficulty</th><th>State</th><th>Blocked by</th><th>Requeues</th><th>End</th></tr></thead>"
             f"<tbody>{rows}</tbody></table></div>"
             f"</div></div>"
         ) + _end_html()
@@ -577,6 +624,43 @@ def build_app(
             for at, d in sorted(by_type.items(), key=lambda kv: (-kv[1]["total"], kv[0]))
         ) or _empty_row(7)
 
+        by_diff: dict[str, dict] = {
+            d: {"total": 0, "verified": 0, "first_pass": 0, "failed": 0, "requeues": 0, "escalated": 0, "cost": 0.0}
+            for d in ("easy", "medium", "hard")
+        }
+        for t in all_tasks:
+            if t.state == "removed":
+                continue
+            dkey = (t.difficulty or "medium").strip().lower()
+            if dkey not in by_diff:
+                dkey = "medium"
+            drow = by_diff[dkey]
+            drow["total"] += 1
+            if t.state == "verified":
+                drow["verified"] += 1
+                if (t.requeue_count or 0) == 0:
+                    drow["first_pass"] += 1
+            elif t.state == "failed":
+                drow["failed"] += 1
+            rc = int(t.requeue_count or 0)
+            drow["requeues"] += rc
+            if rc > 0 and dkey in ("medium", "hard"):
+                drow["escalated"] += 1
+            drow["cost"] += float(by_task_usage.get(t.id, {}).get("cost", 0.0))
+
+        diff_rows = "".join(
+            f"<tr><td>{_diff_pill(d)}</td><td>{v['total']}</td><td>{v['verified']}</td><td>{v['failed']}</td>"
+            f"<td>{(100.0 * v['first_pass'] / v['verified']):.0f}%</td>"
+            f"<td>{(v['requeues'] / v['total']):.2f}</td>"
+            f"<td>{v['escalated']}</td>"
+            f"<td>${v['cost']:.4f}</td></tr>"
+            if v["verified"]
+            else f"<tr><td>{_diff_pill(d)}</td><td>{v['total']}</td><td>{v['verified']}</td><td>{v['failed']}</td>"
+            f"<td>-</td><td>{(v['requeues'] / v['total']) if v['total'] else 0.0:.2f}</td>"
+            f"<td>{v['escalated']}</td><td>${v['cost']:.4f}</td></tr>"
+            for d, v in by_diff.items()
+        )
+
         summary_cards = (
             f"<div style='display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:.75rem; margin-bottom:1.25rem'>"
             f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>Verification pass rate</div><div class='sw-stat-value ok'>{pass_rate:.1f}%</div><small>{len(verified_tasks)}/{judged} terminal judged</small></div>"
@@ -586,8 +670,12 @@ def build_app(
             f"</div>"
         )
         return _base_html("analytics") + (
-            f"<div class='sw-card'><h1>Run Analytics</h1><p class='dim'>Verification efficiency, retry rates, and cost attribution across agent types.</p></div>"
+            f"<div class='sw-card'><h1>Run Analytics</h1><p class='dim'>Verification efficiency, retry rates, and cost attribution across agent types and difficulties.</p></div>"
             f"{summary_cards}"
+            f"<div class='sw-card'><h3>Performance &amp; Cost by Difficulty</h3>"
+            f"<div class='sw-table-wrap'><table><thead><tr>"
+            f"<th>Difficulty</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Escalated</th><th>Attributed Cost</th>"
+            f"</tr></thead><tbody>{diff_rows}</tbody></table></div></div>"
             f"<div class='sw-card'><h3>Performance by Agent Type</h3>"
             f"<div class='sw-table-wrap'><table><thead><tr>"
             f"<th>Agent Type</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Attributed Cost</th>"
@@ -852,8 +940,8 @@ def build_app(
         return RedirectResponse("/", status_code=303)
 
     @app.post("/add-task")
-    def add_task(title: str = Form(...), description: str = Form(...), agent_type: str = Form(""), priority: int = Form(0)) -> RedirectResponse:
-        store.add_task(title, description, agent_type or None, priority, "proposed", "dashboard")
+    def add_task(title: str = Form(...), description: str = Form(...), agent_type: str = Form(""), priority: int = Form(0), difficulty: str = Form("medium")) -> RedirectResponse:
+        store.add_task(title, description, agent_type or None, priority, "proposed", "dashboard", difficulty=difficulty)
         return RedirectResponse("/", status_code=303)
 
     @app.post("/end")
@@ -913,7 +1001,7 @@ def build_app(
         body = _base_html("queue") + f"""
         <div class='sw-card'>
           <h1>Task #{t.id}: {_escape(t.title)}</h1>
-          <p><b>State:</b> {_pill(t.state)}{state_marker} &nbsp; <b>Agent:</b> {_escape(t.required_agent_type or '-')}</p>
+          <p><b>State:</b> {_pill(t.state)}{state_marker} &nbsp; <b>Agent:</b> {_escape(t.required_agent_type or '-')} &nbsp; <b>Difficulty:</b> {_diff_pill(t.difficulty)}</p>
         </div>
 
         <div class='sw-card'>

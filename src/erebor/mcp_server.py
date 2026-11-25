@@ -68,6 +68,7 @@ class EreborServer:
         lease_ttl_seconds: float = 240.0,
         llm: Any = None,
         podman: PodmanConfig | None = None,
+        max_requeues: int = 3,
     ) -> None:
         self.store = store
         self.vectors = vectors
@@ -77,6 +78,7 @@ class EreborServer:
         self.lease_ttl_seconds = lease_ttl_seconds
         self.llm = llm
         self.podman = podman or PodmanConfig()
+        self.max_requeues = int(max_requeues)
         self.server = MCPServer("erebor", instructions="Erebor Automated Research Platform MCP interface.")
         self._register_tools()
         self._register_resources()
@@ -217,9 +219,9 @@ class EreborServer:
             return json.dumps(self.vectors.search(query, k=k, agent_type=agent_type or None))
 
         @s.tool(name="propose_task", description="Place a new task into the queue as 'proposed' for approval.")
-        def propose_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, created_by: str = "") -> str:
+        def propose_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, created_by: str = "", difficulty: str = "medium") -> str:
             t = self.store.add_task(
-                title, description, required_agent_type or None, priority, "proposed", created_by or "dashboard"
+                title, description, required_agent_type or None, priority, "proposed", created_by or "dashboard", difficulty=difficulty
             )
             return json.dumps({"ok": True, "task": _task_dict(t)})
 
@@ -295,8 +297,8 @@ class EreborServer:
                 return json.dumps({"ok": False, "error": str(exc)})
             return json.dumps({"ok": True, "state": t.state if t else None})
 
-        @s.tool(name="requeue_task", description="Orchestrator: requeue a completed/failed task (optionally clearing its result or seeding resume_context from partial output).")
-        def requeue_task(task_id: int, clear_result: bool = True, new_description: str = "", seed_resume: bool = False) -> str:
+        @s.tool(name="requeue_task", description="Orchestrator: requeue a completed/failed task (optionally clearing its result, seeding resume_context from partial output, or updating difficulty).")
+        def requeue_task(task_id: int, clear_result: bool = True, new_description: str = "", seed_resume: bool = False, difficulty: str = "") -> str:
             cur = self.store.get_task(task_id)
             if seed_resume and cur and cur.result:
                 self.store.set_resume_context(task_id, cur.result[-RESUME_CONTEXT_CHARS:])
@@ -304,6 +306,8 @@ class EreborServer:
                 self.store.set_resume_context(task_id, "")
             if new_description:
                 self.store.set_description(task_id, new_description)
+            if difficulty:
+                self.store.set_difficulty(task_id, difficulty)
             if clear_result:
                 self.store.set_result(task_id, "")
             cid = self.store.forget_embedding(task_id)
@@ -327,8 +331,8 @@ class EreborServer:
             return json.dumps({"ok": True, "state": t.state if t else None})
 
         @s.tool(name="create_task", description="Orchestrator: create a task directly in queued state.")
-        def create_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, followup_of: int | None = None) -> str:
-            t = self.store.add_task(title, description, required_agent_type or None, priority, "queued", "orchestrator", followup_of=followup_of)
+        def create_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, followup_of: int | None = None, difficulty: str = "medium") -> str:
+            t = self.store.add_task(title, description, required_agent_type or None, priority, "queued", "orchestrator", followup_of=followup_of, difficulty=difficulty)
             return json.dumps({"ok": True, "task": _task_dict(t)})
 
         @s.tool(name="get_dependents", description="Orchestrator: ids of tasks that depend on this task (its children).")
@@ -391,6 +395,7 @@ class EreborServer:
                         "images": dict(self.podman.images or {}),
                         "run_flags": list(self.podman.run_flags or []),
                     },
+                    "max_requeues": self.max_requeues,
                 }
             )
 

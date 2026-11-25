@@ -37,6 +37,17 @@ timeout = 60            # per-request timeout (seconds); prevents hangs on unres
 max_retries = 1
 # max_output_tokens = 8192   # cap output tokens per completion (default 8192; too low truncates mid-sentence)
 
+# Optional per-difficulty LLM overrides (easy | medium | hard).
+# Any omitted field (api_key, base_url, timeout, etc.) inherits from [llm] above.
+# [llm.easy]
+# model = "gpt-4o-mini"
+#
+# [llm.medium]
+# model = "gpt-4o-mini"
+#
+# [llm.hard]
+# model = "gpt-4o"
+
 # Per-model pricing (USD per 1M tokens), used to estimate cost when the API doesn't
 # return one. Lookup order: this table -> built-in defaults -> "*" fallback.
 [pricing."gpt-4o-mini"]

@@ -28,7 +28,29 @@ class RunStatus(StrEnum):
 
 
 EREBOR_STATES = {s.value for s in TaskState}
+TASK_DIFFICULTIES = ("easy", "medium", "hard")
+DEFAULT_DIFFICULTY = "medium"
 RESUME_CONTEXT_CHARS = 4_000
+
+
+def normalize_difficulty(value: str | None, default: str = DEFAULT_DIFFICULTY) -> str:
+    """Normalize a task difficulty label to one of easy|medium|hard."""
+    tok = (value or "").strip().lower()
+    return tok if tok in TASK_DIFFICULTIES else default
+
+
+def escalate_difficulty(value: str | None) -> str:
+    """Bump a task difficulty up one tier (easy -> medium -> hard)."""
+    cur = normalize_difficulty(value)
+    idx = TASK_DIFFICULTIES.index(cur)
+    return TASK_DIFFICULTIES[min(idx + 1, len(TASK_DIFFICULTIES) - 1)]
+
+
+def max_difficulty(a: str | None, b: str | None) -> str:
+    """Return the higher of two difficulty labels."""
+    ia = TASK_DIFFICULTIES.index(normalize_difficulty(a))
+    ib = TASK_DIFFICULTIES.index(normalize_difficulty(b))
+    return TASK_DIFFICULTIES[max(ia, ib)]
 
 
 @dataclass
@@ -88,9 +110,11 @@ class EreborConfig:
     orchestrator_stale_seconds: float = 60.0  # how old a heartbeat may be before the dashboard flags the orchestrator as stuck
     max_followup_depth: int = 5
     max_requeues: int = 3  # 0 = unlimited: requeues granted per task before it's given up on
+    escalate_on_requeue: bool = True  # bump easy -> medium -> hard on requeue/rewrite
     max_decomposition_tasks: int = 60  # ceiling for the number of sub-tasks to grow toward; 0 = unlimited
     max_decomposition_per_call: int = 15  # how many sub-tasks a single decompose/expand call returns
     max_decomposition_depth: int = 10  # max depth of the sub-task dependency tree
+    difficulty_target: dict[str, int] = field(default_factory=lambda: {"easy": 55, "medium": 30, "hard": 15})
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     dashboard: ServerEndpoint = field(default_factory=ServerEndpoint)
     mcp: ServerEndpoint = field(default_factory=ServerEndpoint)
@@ -137,6 +161,7 @@ class AgentType:
 @dataclass
 class AgentConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
+    llm_by_difficulty: dict[str, LLMConfig] = field(default_factory=dict)  # easy|medium|hard -> LLMConfig
     podman: PodmanConfig = field(default_factory=PodmanConfig)
     agent_types: list[AgentType] = field(default_factory=list)
     max_loop_iterations: int = 5
@@ -146,6 +171,34 @@ class AgentConfig:
     workdir: str = ""  # optional explicit run directory (defaults to the process cwd)
     config_dir: str = ""  # directory containing agent.toml (for resolving relative skill files)
     pricing: dict[str, tuple[float, float]] = field(default_factory=dict)  # model -> (in,out) per 1M tokens
+
+    def llm_for_difficulty(self, difficulty: str | None) -> LLMConfig:
+        """Return the LLMConfig for a task's difficulty, falling back to the base `[llm]`."""
+        return self.llm_by_difficulty.get(normalize_difficulty(difficulty), self.llm)
+
+
+@dataclass
+class OrchestratorConfig:
+    """Standalone configuration for `erebor orchestrator` (orchestrator.toml).
+
+    Also compatible with `erebor.toml` via `load_orchestrator_config()`.
+    """
+
+    daemon_endpoint: str = "http://127.0.0.1:8000/mcp"
+    poll_interval: float = 1.0
+    max_concurrent_judgements: int = 4
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
+    pricing: dict[str, tuple[float, float]] = field(default_factory=dict)
+    max_followup_depth: int = 5
+    max_requeues: int | None = None  # None = inherit from daemon (erebor.toml)
+    escalate_on_requeue: bool = True
+    max_decomposition_tasks: int = 60
+    max_decomposition_per_call: int = 15
+    max_decomposition_depth: int = 10
+    difficulty_target: dict[str, int] = field(default_factory=lambda: {"easy": 55, "medium": 30, "hard": 15})
+    logging: LoggingConfig = field(default_factory=LoggingConfig)
+    mcp: ServerEndpoint = field(default_factory=ServerEndpoint)
 
 
 @dataclass
@@ -201,10 +254,19 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
     cfg.lease_ttl_seconds = float(data.get("lease_ttl_seconds", cfg.lease_ttl_seconds))
     cfg.orchestrator_stale_seconds = float(data.get("orchestrator_stale_seconds", cfg.orchestrator_stale_seconds))
     cfg.max_followup_depth = int(data.get("max_followup_depth", cfg.max_followup_depth))
-    cfg.max_requeues = int(data.get("max_requeues", cfg.max_requeues))
+    if "max_requeues" in data:
+        cfg.max_requeues = int(data["max_requeues"])
+    cfg.escalate_on_requeue = bool(data.get("escalate_on_requeue", cfg.escalate_on_requeue))
     cfg.max_decomposition_tasks = int(data.get("max_decomposition_tasks", cfg.max_decomposition_tasks))
     cfg.max_decomposition_per_call = int(data.get("max_decomposition_per_call", cfg.max_decomposition_per_call))
     cfg.max_decomposition_depth = int(data.get("max_decomposition_depth", cfg.max_decomposition_depth))
+
+    if isinstance(data.get("difficulty"), dict):
+        raw_diff = data["difficulty"]
+        cfg.difficulty_target = {
+            d: max(0, int(raw_diff.get(d, cfg.difficulty_target[d])))
+            for d in TASK_DIFFICULTIES
+        }
 
     if "logging" in data:
         lg = data["logging"]
@@ -255,13 +317,82 @@ def load_problem(path: str | Path) -> Problem:
     return Problem(question=data.get("question", ""))
 
 
+def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
+    """Load `orchestrator.toml` (or legacy `erebor.toml`) into an OrchestratorConfig."""
+    base = _base(path)
+    data = tomllib.loads(Path(path).read_text())
+    cfg = OrchestratorConfig()
+
+    def rel(p: str) -> str:
+        pth = Path(p)
+        return str(pth if pth.is_absolute() else (base / pth))
+
+    if "mcp" in data:
+        cfg.mcp = _server(data["mcp"], cfg.mcp)
+    if data.get("daemon_endpoint"):
+        cfg.daemon_endpoint = str(data["daemon_endpoint"])
+    elif "mcp" in data:
+        cfg.daemon_endpoint = f"http://{cfg.mcp.host}:{cfg.mcp.port}/mcp"
+
+    cfg.poll_interval = float(data.get("poll_interval", cfg.poll_interval))
+    cfg.max_concurrent_judgements = max(1, int(data.get("max_concurrent_judgements", cfg.max_concurrent_judgements)))
+
+    if "llm" in data:
+        cfg.llm = parse_llm(data["llm"])
+    if "budget" in data:
+        b = data["budget"]
+        cfg.budget = BudgetConfig(max_tokens=int(b.get("max_tokens", 0)), max_money=float(b.get("max_money", 0.0)))
+    if "pricing" in data:
+        cfg.pricing = parse_pricing(data["pricing"])
+
+    cfg.max_followup_depth = int(data.get("max_followup_depth", cfg.max_followup_depth))
+    if "max_requeues" in data:
+        cfg.max_requeues = int(data["max_requeues"])
+    cfg.escalate_on_requeue = bool(data.get("escalate_on_requeue", cfg.escalate_on_requeue))
+    cfg.max_decomposition_tasks = int(data.get("max_decomposition_tasks", cfg.max_decomposition_tasks))
+    cfg.max_decomposition_per_call = int(data.get("max_decomposition_per_call", cfg.max_decomposition_per_call))
+    cfg.max_decomposition_depth = int(data.get("max_decomposition_depth", cfg.max_decomposition_depth))
+
+    if isinstance(data.get("difficulty"), dict):
+        raw_diff = data["difficulty"]
+        cfg.difficulty_target = {
+            d: max(0, int(raw_diff.get(d, cfg.difficulty_target[d])))
+            for d in TASK_DIFFICULTIES
+        }
+
+    if "logging" in data:
+        lg = data["logging"]
+        cfg.logging = LoggingConfig(
+            file=rel(lg.get("file")) if lg.get("file") else None,
+            level=lg.get("level", "INFO"),
+            audit_path=rel(lg.get("audit_path", "audit.jsonl")),
+        )
+
+    return cfg
+
+
 def load_agent_config(path: str | Path) -> AgentConfig:
     data = tomllib.loads(Path(path).read_text())
     cfg = AgentConfig()
     cfg.config_dir = str(_base(path))
 
     if "llm" in data:
-        cfg.llm = parse_llm(data["llm"])
+        raw_llm = data["llm"]
+        cfg.llm = parse_llm(raw_llm)
+        base_fields = {
+            "api_key": cfg.llm.api_key,
+            "base_url": cfg.llm.base_url,
+            "model": cfg.llm.model,
+            "timeout": cfg.llm.timeout,
+            "max_retries": cfg.llm.max_retries,
+            "max_output_tokens": cfg.llm.max_output_tokens,
+        }
+        for diff in TASK_DIFFICULTIES:
+            sub = raw_llm.get(diff)
+            if isinstance(sub, dict):
+                merged = dict(base_fields)
+                merged.update(sub)
+                cfg.llm_by_difficulty[diff] = parse_llm(merged)
 
     if "podman" in data:
         cfg.podman = parse_podman(data["podman"])

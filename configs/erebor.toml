@@ -18,18 +18,11 @@ orchestrator_agent_max = 3
 # How old an orchestrator heartbeat may be before the dashboard flags it as stuck (seconds).
 orchestrator_stale_seconds = 60
 
-# Max follow-up tasks the orchestrator will spawn for one original task before giving up.
-max_followup_depth = 5
-
 # Max times a task may be requeued (retried) before the orchestrator gives up on it
-# and marks it failed (spawning rewrite sub-tasks if within max_followup_depth). 0 = unlimited.
+# and marks it failed (inherited automatically by the orchestrator). 0 = unlimited.
 max_requeues = 3
 
-# Decomposition: grow the research question into a dependency tree toward this ceiling,
-# adding up to ~per_call sub-tasks each expand step (until the depth cap).
-max_decomposition_tasks = 60
-max_decomposition_per_call = 15
-max_decomposition_depth = 10
+# (Decomposition, follow-up depth, and difficulty targets live in orchestrator.toml)
 
 [llm]
 api_key = ""            # set your API key (env or here)

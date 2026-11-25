@@ -15,7 +15,7 @@ import time
 
 from .agent_loop import AgentHarness
 from .client import _loads, call_tool_sync, read_resource_sync
-from .config import load_agent_config, load_erebor_config
+from .config import load_agent_config, load_erebor_config, load_orchestrator_config
 from .daemon import Daemon
 
 
@@ -37,8 +37,17 @@ def _add_daemon_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
     return p
 
 
+def _default_orchestrator_config() -> str:
+    env = os.environ.get("EREBOR_ORCHESTRATOR_CONFIG")
+    if env:
+        return env
+    if os.path.exists("orchestrator.toml"):
+        return "orchestrator.toml"
+    return os.environ.get("EREBOR_CONFIG", "orchestrator.toml")
+
+
 def _add_orchestrator_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    p.add_argument("--config", default=os.environ.get("EREBOR_CONFIG", "erebor.toml"))
+    p.add_argument("--config", default=_default_orchestrator_config())
     p.add_argument("--log-file", default="", help="path to the orchestrator's log file (default: orchestrator.log in the working directory)")
     return p
 
@@ -192,7 +201,7 @@ def _spawn_multi_agents(args: argparse.Namespace, base_workdir: str, daemon_endp
             base, ext = os.path.splitext(args.log_file)
             worker_log = f"{base}-{idx}{ext or '.log'}"
             cmd.extend(["--log-file", worker_log])
-        proc = subprocess.Popen(cmd)
+        proc = subprocess.Popen(cmd, start_new_session=True)
         if getattr(proc, "pid", None):
             _write_pid_file(worker_dir, proc.pid)
         procs.append((proc, worker_dir))
@@ -236,11 +245,11 @@ def agent_main(argv: list[str] | None = None) -> None:
 def orchestrator_main(argv: list[str] | None = None) -> None:
     p = _add_orchestrator_args(argparse.ArgumentParser(prog="erebor orchestrator", description="Run the orchestrator as a standalone MCP client."))
     args = p.parse_args(argv)
-    cfg = load_erebor_config(args.config)
+    cfg = load_orchestrator_config(args.config)
     from .logging import setup_logging
     from .orchestrator import Orchestrator
 
-    setup_logging(args.log_file or default_log_file("orchestrator"), cfg.logging.level)
+    setup_logging(args.log_file or cfg.logging.file or default_log_file("orchestrator"), cfg.logging.level)
     asyncio.run(Orchestrator(cfg).run_forever())
 
 
@@ -264,7 +273,8 @@ def ctl_status(args) -> None:
     _print_usage(usage, prefix="Usage: ", indent="    ")
     print(f"Tasks: {len(tasks)}")
     for t in tasks:
-        print(f"  #{t['id']} [{t['state']}] p={t['priority']} {t['title']}")
+        diff = t.get("difficulty") or "medium"
+        print(f"  #{t['id']} [{t['state']}] [{diff}] p={t['priority']} {t['title']}")
 
 
 def ctl_budget(args) -> None:

@@ -383,6 +383,8 @@ def test_analytics_page_computes_verification_and_cost_metrics(client):
     assert "50.0%" in r.text  # 1 first-pass / 2 verified
     assert "$0.0600" in r.text  # productive spend and failed spend
     assert "code" in r.text and "planner" in r.text
+    assert "Performance &amp; Cost by Difficulty" in r.text
+    assert "diff-easy" in r.text and "diff-medium" in r.text and "diff-hard" in r.text
 
 
 

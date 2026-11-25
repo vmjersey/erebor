@@ -60,6 +60,13 @@ class VectorStore:
             raise RuntimeError("no embeddings config; cannot embed")
         return self._ef.embed_query(text) if hasattr(self._ef, "embed_query") else self._ef(text)
 
+    def _embed_batch(self, texts: list[str]) -> list[list[float]]:
+        if self._ef is None:
+            raise RuntimeError("no embeddings config; cannot embed")
+        if hasattr(self._ef, "embed_documents"):
+            return list(self._ef.embed_documents(texts))
+        return [self._embed(t) for t in texts]
+
     def upsert(self, chroma_id: str, text: str, metadata: dict[str, Any] | None = None) -> list[float]:
         """Upsert a single document or chunked document set (clearing prior chunks for the same task_id)."""
         chunks = chunk_text(text)
@@ -72,14 +79,9 @@ class VectorStore:
             with self._lock:
                 self._col.upsert(ids=[chroma_id], documents=[chunks[0]], embeddings=[vec], metadatas=[md])
             return vec
-        ids: list[str] = []
-        vecs: list[list[float]] = []
-        metas: list[dict[str, Any]] = []
-        for idx, ch in enumerate(chunks):
-            cid = chroma_id if idx == 0 else f"{chroma_id}#c{idx}"
-            ids.append(cid)
-            vecs.append(self._embed(ch))
-            metas.append({**base_md, "chunk_idx": idx})
+        ids: list[str] = [chroma_id if idx == 0 else f"{chroma_id}#c{idx}" for idx in range(len(chunks))]
+        vecs: list[list[float]] = self._embed_batch(chunks)
+        metas: list[dict[str, Any]] = [{**base_md, "chunk_idx": idx} for idx in range(len(chunks))]
         with self._lock:
             if "task_id" in base_md:
                 try:

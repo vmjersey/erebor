@@ -25,7 +25,7 @@ from .client import (
     normalize_workdir,
     persist_uid,
 )
-from .config import RESUME_CONTEXT_CHARS, AgentConfig, PodmanConfig
+from .config import RESUME_CONTEXT_CHARS, AgentConfig, PodmanConfig, normalize_difficulty
 from .llm import Budget, LLMClient, LLMConnectionError
 from .logging import console, get_logger
 from .podman_runner import PodmanRunner
@@ -44,9 +44,13 @@ class AgentHarness:
         self.usage = UsageReporter(cfg.daemon_endpoint)
         self.budget.on_record = lambda inp, out, cost, model: self.usage.push(inp, out, cost, model, self._current_tid)
         self.llm = LLMClient(cfg.llm, self.budget)
+        self._llm_by_difficulty: dict[str, LLMClient] = {
+            diff: LLMClient(lcfg, self.budget) for diff, lcfg in cfg.llm_by_difficulty.items()
+        }
         self.podman = PodmanRunner(cfg.podman)
         self.url = cfg.daemon_endpoint
         self._stop = False
+        self._stop_ts = 0.0
         self._abort = False
         self.agent_types_by_id = {t.id: t for t in cfg.agent_types}
         self._current_tid: int | None = None
@@ -178,12 +182,14 @@ class AgentHarness:
             return False
         task = claimed["task"]
         tid = task["id"]
+        diff = normalize_difficulty(task.get("difficulty"))
+        llm_client, llm_cfg = self._llm_for_task(task)
         workdir = claimed.get("workdir")
         self._current_workdir = workdir
         self._current_parent_workdirs = dict(claimed.get("parent_workdirs") or {})
-        console(f"erebor-agent {self.name}: claimed #{tid} '{task['title']}' (workdir={workdir})")
-        log.info("agent %s claimed task %s (%s)", self.name, tid, task["title"])
-        await self._act(c, tid, "claim", f"{self.name} claimed task", task["title"])
+        console(f"erebor-agent {self.name}: claimed #{tid} [{diff}] '{task['title']}' (model={llm_cfg.model} workdir={workdir})")
+        log.info("agent %s claimed task %s [%s] model=%s (%s)", self.name, tid, diff, llm_cfg.model, task["title"])
+        await self._act(c, tid, "claim", f"{self.name} claimed task [{diff}] (model={llm_cfg.model})", task["title"])
         ttl = float(claimed.get("lease_ttl", 240.0))
         self._start_lease(tid, ttl)
         resume = self._resume_context(claimed)
@@ -192,7 +198,7 @@ class AgentHarness:
 
         # 2. search prior context
         context = []
-        if self.cfg.llm.api_key:
+        if llm_cfg.api_key:
             hits = _loads(await c.tool("search_context", query=task["description"], k=4)) or []
             context = hits
             await self._act(c, tid, "search", f"found {len(hits)} prior context hit(s)")
@@ -301,17 +307,26 @@ class AgentHarness:
         )
         return True
 
+    def _llm_for_task(self, task: dict):
+        """Return (llm_client, llm_cfg) selected for this task's difficulty."""
+        diff = normalize_difficulty(task.get("difficulty"))
+        llm = self._llm_by_difficulty.get(diff, self.llm)
+        lcfg = self.cfg.llm_for_difficulty(diff) if diff in self._llm_by_difficulty else self.cfg.llm
+        return llm, lcfg
+
     async def _work(self, c: EreborClient, task: dict, tid: int, context: list, resume: str = "") -> str:
         """Ask the LLM to perform the task. Produced code is executed in a podman container.
         If no LLM api_key is configured, fall back to a deterministic local result so the
         pipeline still runs end-to-end (real research requires an api_key)."""
-        if not self.cfg.llm.api_key:
+        llm, llm_cfg = self._llm_for_task(task)
+        if not llm_cfg.api_key:
             await self._act(c, tid, "synthetic", "no api_key; placeholder result")
-            console(f"  -> no LLM api_key in {self.cfg.llm.base_url}; using placeholder result (set api_key for real research)")
+            console(f"  -> no LLM api_key in {llm_cfg.base_url}; using placeholder result (set api_key for real research)")
             return self._synthetic_result(task, context)
+        diff = normalize_difficulty(task.get("difficulty"))
         await self._act(
             c, tid, "llm_start",
-            f"calling model {self.cfg.llm.model} (base={self.cfg.llm.base_url}, timeout={self.cfg.llm.timeout}s)",
+            f"calling model {llm_cfg.model} [{diff}] (base={llm_cfg.base_url}, timeout={llm_cfg.timeout}s)",
         )
         self._seen_queries = set()
         self._last_ok_exec_log = ""
@@ -339,7 +354,7 @@ class AgentHarness:
             tool_calls: list = []
             if use_tools:
                 # Native tool-calling turn (non-streaming so tool_calls are clean).
-                cr = await asyncio.to_thread(self.llm.chat_tools, messages, tools)
+                cr = await asyncio.to_thread(llm.chat_tools, messages, tools)
                 result = cr.content or ""
                 tool_calls = cr.tool_calls or []
                 if not result.strip() and not tool_calls:
@@ -347,16 +362,16 @@ class AgentHarness:
                     if attempts >= self.cfg.max_loop_iterations * 3:
                         break
                     continue
-                finish = getattr(self.llm, "last_finish_reason", "") or ""
+                finish = getattr(llm, "last_finish_reason", "") or ""
                 await self._act(c, tid, "llm_done", f"got {len(result)} chars in {time.time()-t0:.1f}s ({len(tool_calls)} tool call(s), finish={finish})")
             else:
                 if self.cfg.stream_transcript:
-                    result = await self._llm_stream(c, tid, messages)
+                    result = await self._llm_stream(c, tid, messages, llm=llm)
                 else:
-                    result = await asyncio.to_thread(self.llm.chat, messages)
-                    if getattr(self.llm, "last_from_reasoning", False):
+                    result = await asyncio.to_thread(llm.chat, messages)
+                    if getattr(llm, "last_from_reasoning", False):
                         result = ""
-                fin = getattr(self.llm, "last_finish_reason", "") or ""
+                fin = getattr(llm, "last_finish_reason", "") or ""
                 await self._act(c, tid, "llm_done", f"got {len(result)} chars in {time.time()-t0:.1f}s (finish={fin})")
                 if not (result or "").strip():
                     # Empty/truncated output: retry rather than burning a loop iteration.
@@ -399,10 +414,10 @@ class AgentHarness:
                 ran_inline = await self._maybe_run_inline_code(c, tid, task, result, messages)
             if not ran_inline:
                 messages.append({"role": "assistant", "content": result})
-            await self._act(c, tid, "llm_start", f"checking task completion via {self.cfg.llm.model} (this call can take minutes)")
+            await self._act(c, tid, "llm_start", f"checking task completion via {llm_cfg.model} (this call can take minutes)")
             t_gate = time.time()
             done_resp = await asyncio.to_thread(
-                self.llm.chat,
+                llm.chat,
                 messages + [{"role": "user", "content": "Is the task complete? Reply YES or NO."}],
             )
             done = done_resp.strip().upper()
@@ -422,21 +437,21 @@ class AgentHarness:
         if self._stop:
             # Shutdown observed: return partial work now; _run_once releases the task.
             return result or ""
-        await self._act(c, tid, "llm_start", f"writing final result via {self.cfg.llm.model} (this call can take minutes)")
+        await self._act(c, tid, "llm_start", f"writing final result via {llm_cfg.model} (this call can take minutes)")
         t_fin = time.time()
         final_prompt = "Final written result now (no preamble). Output the complete, self-contained deliverable."
         final = await asyncio.to_thread(
-            self.llm.chat,
+            llm.chat,
             messages + [{"role": "user", "content": final_prompt}],
         )
-        if getattr(self.llm, "last_from_reasoning", False):
+        if getattr(llm, "last_from_reasoning", False):
             final = ""
         if not (final or "").strip() and not result.strip():
             final = await asyncio.to_thread(
-                self.llm.chat,
+                llm.chat,
                 messages + [{"role": "user", "content": final_prompt}],
             )
-            if getattr(self.llm, "last_from_reasoning", False):
+            if getattr(llm, "last_from_reasoning", False):
                 final = ""
         await self._act(c, tid, "llm_done", f"final result: {len(final)} chars in {time.time()-t_fin:.1f}s")
         if len(result.strip()) >= 200 and len((final or "").strip()) < len(result.strip()) // 2:
@@ -508,15 +523,16 @@ class AgentHarness:
             await self._save(c, tid, "last_execute.log", saved_log, "log")
         return out
 
-    async def _llm_stream(self, c: EreborClient, tid: int, messages: list) -> str:
+    async def _llm_stream(self, c: EreborClient, tid: int, messages: list, llm=None) -> str:
         """Stream the LLM response and push transcript deltas to the daemon near-live."""
+        client = llm or self.llm
         q: queue.Queue = queue.Queue()
         holder: dict = {}
         done = threading.Event()
 
         def _run() -> None:
             try:
-                holder["result"] = self.llm.chat_stream(messages, on_delta=lambda d: q.put(d))
+                holder["result"] = client.chat_stream(messages, on_delta=lambda d: q.put(d))
             except BaseException as exc:  # noqa: BLE001
                 holder["error"] = exc
             finally:
@@ -573,14 +589,20 @@ class AgentHarness:
 
     def _install_signal_handlers(self) -> None:
         def _handler(signum, _frame):  # noqa: ANN001
+            now = time.monotonic()
             if self._stop:
-                # Second signal while already stopping: abort the current task now.
+                # Ignore duplicate signals delivered within 0.5s of the first Ctrl-C
+                # (e.g. process-group SIGINT + supervisor forwarding).
+                if now - self._stop_ts < 0.5:
+                    return
+                # Deliberate second signal while already stopping: abort the current task now.
                 # Re-raise so KeyboardInterrupt/SIGTERM semantics propagate; the
                 # task is released (partial work saved) in _run_once's finally.
                 console(f"erebor-agent {self.name}: forced stop; aborting current task")
                 self._abort = True
                 raise KeyboardInterrupt
             self._stop = True
+            self._stop_ts = now
             console(f"erebor-agent {self.name}: shutdown requested; finishing current task cleanly (press Ctrl-C again to abort)")
 
         try:

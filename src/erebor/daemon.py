@@ -45,6 +45,7 @@ class Daemon:
             lease_ttl_seconds=cfg.lease_ttl_seconds,
             llm=self.llm,
             podman=cfg.podman,
+            max_requeues=cfg.max_requeues,
         )
 
     def load_problem(self, problem_path: str) -> bool:
