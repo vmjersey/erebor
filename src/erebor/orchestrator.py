@@ -566,10 +566,17 @@ class Orchestrator:
     # ------------------------------------------------ create work
     _ALLOWED_AGENT_TYPES = {"research", "code", "planner", "reviewer", "synthesis", "extraction", "editor"}
 
+    def _effective_agent_types(self) -> set[str]:
+        """Return allowed agent type IDs from orchestrator.toml [[agent_types]] (or built-in defaults)."""
+        types_list = getattr(self.cfg, "agent_types", None) or self.agent_types or []
+        custom = {str(t.id).strip().lower() for t in types_list if getattr(t, "id", "").strip()}
+        return custom if custom else set(self._ALLOWED_AGENT_TYPES)
+
     @staticmethod
-    def _map_agent_type(tok: str) -> str:
+    def _map_agent_type(tok: str, allowed: set[str] | None = None) -> str:
         tok = (tok or "").strip().lower()
-        return tok if tok in Orchestrator._ALLOWED_AGENT_TYPES else "research"
+        pool = allowed if allowed is not None else Orchestrator._ALLOWED_AGENT_TYPES
+        return tok if tok in pool else "research"
 
     async def _create_work(self, c: EreborClient, run: dict) -> None:
         """Create the initial decomposition (once), then iteratively expand the tree toward
@@ -586,11 +593,13 @@ class Orchestrator:
                 self._decomposed_question = self.question
             else:
                 self._warned_skip = False
-                items = await self._decompose_question(self.question)
+                raw_items = await self._decompose_question(self.question)
+                items = self._apply_difficulty_curve(raw_items, existing_tasks=tasks, is_initial=True)
                 await self._create_batch(c, items, parent=None)
                 self._decomposed_question = self.question
-                console(f"create-work: decomposed question into sub-tasks: {self.question}")
-                log.info("decomposed question into sub-tasks: %s", self.question)
+                mix = self._format_batch_mix(raw_items, items)
+                console(f"create-work: decomposed question into {len(items)} sub-task(s) [{mix}]", to_log=False)
+                log.info("decomposed question into %s sub-task(s) [%s]: %s", len(items), mix, self.question)
         await self._expand_work(c)
 
     async def _expand_work(self, c: EreborClient) -> None:
@@ -632,13 +641,16 @@ class Orchestrator:
         for t in tasks:
             if t.get("state") != "removed":
                 diff_counts[normalize_difficulty(t.get("difficulty"))] += 1
-        items = await self._call_compat(self._expand_topic, target, per_call, existing_titles, diff_counts)
-        if not items:
+        raw_items = await self._call_compat(self._expand_topic, target, per_call, existing_titles, diff_counts)
+        if not raw_items:
             await c.tool("set_children_generated", task_id=target["id"])
             return
+        items = self._apply_difficulty_curve(raw_items, existing_tasks=tasks, is_initial=False)
         await self._create_batch(c, items, parent=target["id"])
         await c.tool("set_children_generated", task_id=target["id"])
-        console(f"create-work: expanded #{target['id']} '{target['title'][:40]}' into {len(items)} sub-task(s)")
+        mix = self._format_batch_mix(raw_items, items)
+        console(f"create-work: expanded #{target['id']} '{target['title'][:40]}' into {len(items)} sub-task(s) [{mix}]", to_log=False)
+        log.info("expanded task #%s '%s' into %s sub-task(s) [%s]", target["id"], target["title"][:40], len(items), mix)
 
     async def _expand_topic(
         self,
@@ -664,12 +676,24 @@ class Orchestrator:
             if total > 0:
                 e, m, h = difficulty_counts.get("easy", 0), difficulty_counts.get("medium", 0), difficulty_counts.get("hard", 0)
                 tgt = self.cfg.difficulty_target or {"easy": 55, "medium": 30, "hard": 15}
-                lines.append(
-                    f"Current plan difficulty mix ({total} tasks): "
-                    f"easy={e} ({100 * e // total}%), medium={m} ({100 * m // total}%), hard={h} ({100 * h // total}%). "
-                    f"Rebalance this batch toward the configured target: "
-                    f"~{tgt.get('easy', 55)}% easy, ~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard."
-                )
+                ceiling = int(self.cfg.max_decomposition_tasks or 0)
+                if ceiling > 0:
+                    te = round(ceiling * tgt.get("easy", 55) / 100)
+                    tm = round(ceiling * tgt.get("medium", 30) / 100)
+                    th = round(ceiling * tgt.get("hard", 15) / 100)
+                    lines.append(
+                        f"Plan progress: {total}/{ceiling} tasks (easy={e}, medium={m}, hard={h}). "
+                        f"Overall target across all {ceiling} tasks: ~{te} easy ({tgt.get('easy', 55)}%), "
+                        f"~{tm} medium ({tgt.get('medium', 30)}%), ~{th} hard ({tgt.get('hard', 15)}%). "
+                        "Individual batches do NOT need to match this ratio — keep early waves easy-heavy "
+                        "and ramp toward medium/hard in deeper waves so the full plan converges to the overall target."
+                    )
+                else:
+                    lines.append(
+                        f"Current plan difficulty counts ({total} tasks): easy={e}, medium={m}, hard={h}. "
+                        f"Overall target across the full plan (not per batch): "
+                        f"~{tgt.get('easy', 55)}% easy, ~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard."
+                    )
         lines.append(f"Produce up to {per_call} dependent sub-tasks in the required format.")
         answer = await self._judge(
             lambda: llm.chat(
@@ -681,7 +705,7 @@ class Orchestrator:
         )
         if getattr(llm, "last_from_reasoning", False):
             return []
-        return self._parse_decomposition(answer)[:per_call]
+        return self._parse_decomposition(answer, allowed_types=self._effective_agent_types())[:per_call]
 
     @staticmethod
     def _rewrite_batch_refs(desc: str, created: list[int | None]) -> str:
@@ -698,11 +722,84 @@ class Orchestrator:
         return re.sub(r"#(\d+)\b", _sub, desc)
 
     @staticmethod
+    def _format_batch_mix(raw_items: list, adjusted_items: list) -> str:
+        """Summarize easy/medium/hard counts and how many items the difficulty curve adjusted."""
+        counts = {"easy": 0, "medium": 0, "hard": 0}
+        adjusted = 0
+        for raw, adj in zip(raw_items, adjusted_items):
+            r_diff = Orchestrator._unpack_item(raw)[4]
+            a_diff = Orchestrator._unpack_item(adj)[4]
+            counts[a_diff] = counts.get(a_diff, 0) + 1
+            if r_diff != a_diff:
+                adjusted += 1
+        base = f"easy={counts['easy']}, medium={counts['medium']}, hard={counts['hard']}"
+        return f"{base}; curve_adjusted={adjusted}" if adjusted else base
+
+    @staticmethod
     def _unpack_item(item: tuple) -> tuple[str, str, str, set[int], str]:
         """Unpack either a 4-tuple (title, desc, atype, refs) or 5-tuple (..., difficulty)."""
         if len(item) >= 5:
             return item[0], item[1], item[2], item[3], normalize_difficulty(item[4])
         return item[0], item[1], item[2], item[3], DEFAULT_DIFFICULTY
+
+    def _apply_difficulty_curve(
+        self,
+        items: list,
+        existing_tasks: list | None = None,
+        is_initial: bool = False,
+    ) -> list[tuple[str, str, str, set[int], str]]:
+        """Enforce a progressive difficulty curve across `max_decomposition_tasks`.
+
+        Early waves (< 35% of the plan) stay easy-heavy with zero `hard` tasks (and root
+        `depends_on: #0` tasks in the initial wave are capped at `easy`). Mid waves
+        (35%-65%) allow at most 1 `hard` task per batch; late waves (>= 65%) allow `hard`
+        up to the overall `[difficulty]` budget across `max_decomposition_tasks`.
+        """
+        if not items:
+            return []
+        unpacked = [self._unpack_item(it) for it in items]
+        active = [t for t in (existing_tasks or []) if t.get("state") != "removed"]
+        existing_total = len(active)
+        existing_hard = sum(1 for t in active if normalize_difficulty(t.get("difficulty")) == "hard")
+
+        tgt = self.cfg.difficulty_target or {"easy": 55, "medium": 30, "hard": 15}
+        ceiling = int(self.cfg.max_decomposition_tasks or 0) or max(60, existing_total + len(unpacked))
+        progress = existing_total / max(1, ceiling)
+        hard_budget_total = round(ceiling * int(tgt.get("hard", 15)) / 100)
+        hard_remaining = max(0, hard_budget_total - existing_hard)
+
+        if is_initial or progress < 0.35:
+            batch_hard_cap = 0
+            batch_med_cap = max(1, round(len(unpacked) * 0.30))
+        elif progress < 0.65:
+            batch_hard_cap = min(1, hard_remaining)
+            batch_med_cap = max(2, round(len(unpacked) * 0.50))
+        else:
+            batch_hard_cap = hard_remaining
+            batch_med_cap = len(unpacked)
+
+        hard_used = 0
+        med_used = 0
+        adjusted: list[tuple[str, str, str, set[int], str]] = []
+        for title, desc, atype, refs, diff in unpacked:
+            if is_initial and not refs:
+                # Root tasks at t=0 are always easy foundations.
+                diff = "easy"
+            elif diff == "hard":
+                if hard_used < batch_hard_cap:
+                    hard_used += 1
+                elif med_used < batch_med_cap:
+                    diff = "medium"
+                    med_used += 1
+                else:
+                    diff = "easy"
+            elif diff == "medium":
+                if med_used < batch_med_cap:
+                    med_used += 1
+                else:
+                    diff = "easy"
+            adjusted.append((title, desc, atype, refs, diff))
+        return adjusted
 
     async def _wire_batch_dependencies(
         self, c: EreborClient, created: list[int | None], items: list, extra_parent: int | None = None
@@ -750,6 +847,8 @@ class Orchestrator:
         if self.llm:
             llm = self.llm
             tgt = self.cfg.difficulty_target or {"easy": 55, "medium": 30, "hard": 15}
+            ceiling = int(self.cfg.max_decomposition_tasks or 0)
+            plan_scope = f"all {ceiling} planned tasks" if ceiling > 0 else "the full plan"
             answer = await self._judge(
                 lambda: llm.chat(
                     [
@@ -758,15 +857,19 @@ class Orchestrator:
                             "role": "user",
                             "content": (
                                 f"Research question: {question}\n"
-                                f"Target difficulty mix: ~{tgt.get('easy', 55)}% easy, "
-                                f"~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard."
+                                "Initial wave guidance: make root (`depends_on: #0`) tasks `easy` foundational "
+                                "building blocks (~70-80% easy, ~20-30% medium, 0-1 dependent hard capstone; "
+                                "never label a `depends_on: #0` root task as `hard`). Do NOT force the final "
+                                f"ratio into this first batch — deeper expansion waves will ramp up so {plan_scope} "
+                                f"converges to ~{tgt.get('easy', 55)}% easy, "
+                                f"~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard overall."
                             ),
                         },
                     ]
                 )
             )
             if not getattr(llm, "last_from_reasoning", False):
-                parsed = self._parse_decomposition(answer)[: self.cfg.max_decomposition_per_call]
+                parsed = self._parse_decomposition(answer, allowed_types=self._effective_agent_types())[: self.cfg.max_decomposition_per_call]
                 if parsed:
                     return parsed
         # heuristic fallback (no intra-batch dependencies)
@@ -792,7 +895,7 @@ class Orchestrator:
         return refs
 
     @staticmethod
-    def _parse_decomposition(answer: str) -> list[tuple[str, str, str, set[int], str]]:
+    def _parse_decomposition(answer: str, allowed_types: set[str] | None = None) -> list[tuple[str, str, str, set[int], str]]:
         out: list[tuple[str, str, str, set[int], str]] = []
         cleaned_answer = re.sub(r"<think>.*?</think>", "", answer or "", flags=re.DOTALL | re.IGNORECASE)
         for raw in cleaned_answer.splitlines():
@@ -823,7 +926,7 @@ class Orchestrator:
                 desc = " | ".join(parts[2:]) or title
             if title.strip().upper() in ("TITLE", "<TITLE>", "[TITLE]") or desc.strip().lower() in ("description", "desc", "<description>"):
                 continue
-            atype = Orchestrator._map_agent_type(raw_type)
+            atype = Orchestrator._map_agent_type(raw_type, allowed=allowed_types)
             refs |= Orchestrator._extract_refs(desc)
             if not refs and out and (atype in ("extraction", "reviewer", "editor") or "parent output" in desc.lower()):
                 refs = set(range(1, len(out) + 1))
@@ -911,7 +1014,7 @@ class Orchestrator:
             return []
         if getattr(llm, "last_from_reasoning", False):
             return []
-        return self._parse_decomposition(answer)
+        return self._parse_decomposition(answer, allowed_types=self._effective_agent_types())
 
     def _fallback_rewrite(self, t: dict, reasons: list[str]) -> list[tuple[str, str, str, set[int], str]]:
         """No-LLM fallback: one clarified task carrying the original + why it failed."""
@@ -922,7 +1025,7 @@ class Orchestrator:
             f"Why it failed:\n{reasons_text}\n\n"
             "Produce the outcome described above, addressing the noted failure reasons."
         )
-        atype = Orchestrator._map_agent_type(t.get("required_agent_type") or "")
+        atype = Orchestrator._map_agent_type(t.get("required_agent_type") or "", allowed=self._effective_agent_types())
         return [(t["title"], desc, atype, set(), self._next_difficulty(t.get("difficulty")))]
 
     async def _create_rewrites(self, c: EreborClient, orig: dict, items: list) -> None:
@@ -1022,6 +1125,37 @@ class Orchestrator:
                 log.warning("report intro LLM call failed: %s", exc)
         return self.question or ""
 
+    def _serialize_agent_types(self) -> list[dict[str, Any]]:
+        """Serialize [[agent_types]] from orchestrator.toml (resolving relative skill paths)."""
+        from pathlib import Path
+        from .skills import BUILTIN_SKILLS
+
+        types_list = getattr(self.cfg, "agent_types", None) or self.agent_types or []
+        base_dir = getattr(self.cfg, "config_dir", "") or self.workdir
+        out: list[dict[str, Any]] = []
+        for at in types_list:
+            resolved_skills: list[str] = []
+            for sk in getattr(at, "skills", None) or []:
+                s = str(sk or "").strip()
+                if not s:
+                    continue
+                if s in BUILTIN_SKILLS or Path(s).is_absolute():
+                    resolved_skills.append(s)
+                else:
+                    cand = Path(base_dir) / s
+                    resolved_skills.append(str(cand.resolve()) if cand.is_file() else s)
+            out.append(
+                {
+                    "id": at.id,
+                    "name": at.name,
+                    "description": at.description,
+                    "system_prompt": at.system_prompt,
+                    "tools": list(at.tools or []),
+                    "skills": resolved_skills,
+                }
+            )
+        return out
+
     async def run_forever(self) -> None:
         console(f"erebor-orchestrator connecting to daemon at {self.url}")
         console("if this hangs here, the daemon isn't reachable or your endpoints don't match.")
@@ -1039,6 +1173,15 @@ class Orchestrator:
             ) or {}
             if self.cfg.max_requeues is None and "max_requeues" in reg:
                 self.cfg.max_requeues = int(reg["max_requeues"])
+            if isinstance(reg.get("pricing"), dict):
+                for m, rates in reg["pricing"].items():
+                    if isinstance(rates, dict) and m not in self.budget.pricing:
+                        self.budget.pricing[str(m)] = (float(rates.get("input", 0.0)), float(rates.get("output", 0.0)))
+            serialized_types = self._serialize_agent_types()
+            if serialized_types:
+                await c.tool("set_agent_types", agent_types=serialized_types)
+                console(f"published {len(serialized_types)} agent type definition(s) to daemon")
+                log.info("published %s agent type definition(s) to daemon", len(serialized_types))
             console(f"connected to daemon at {self.url} [uid={self.agent_uid[:8]} workdir={self.workdir}]")
             log.info("orchestrator connected to daemon at %s", self.url)
             recovery = _loads(await c.tool("requeue_running_tasks")) or {}

@@ -48,12 +48,18 @@ class VectorStore:
         path: str | Path,
         embeddings: EmbeddingsConfig | None = None,
         embedder: Any = None,
+        chunk_chars: int = DEFAULT_CHUNK_CHARS,
+        chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+        max_distance: float | None = DEFAULT_MAX_DISTANCE,
     ) -> None:
         self._lock = threading.RLock()
         self._client = chromadb.PersistentClient(path=str(path))
         self._col = self._client.get_or_create_collection("task_context", metadata={"hnsw:space": "cosine"})
         self._emb = embeddings
         self._ef = embedder or (embeddings_client(embeddings) if embeddings else None)
+        self.chunk_chars = int(chunk_chars)
+        self.chunk_overlap = int(chunk_overlap)
+        self.max_distance = max_distance
 
     def _embed(self, text: str) -> list[float]:
         if self._ef is None:
@@ -69,7 +75,7 @@ class VectorStore:
 
     def upsert(self, chroma_id: str, text: str, metadata: dict[str, Any] | None = None) -> list[float]:
         """Upsert a single document or chunked document set (clearing prior chunks for the same task_id)."""
-        chunks = chunk_text(text)
+        chunks = chunk_text(text, chunk_chars=self.chunk_chars, overlap=self.chunk_overlap)
         if not chunks:
             return []
         base_md = dict(metadata or {})
@@ -105,9 +111,10 @@ class VectorStore:
         self,
         query: str,
         k: int = 5,
-        max_distance: float | None = DEFAULT_MAX_DISTANCE,
+        max_distance: float | None = None,
         agent_type: str | None = None,
     ) -> list[dict[str, Any]]:
+        eff_max_dist = self.max_distance if max_distance is None else max_distance
         total = self._col.count()
         if total == 0:
             return []
@@ -128,7 +135,7 @@ class VectorStore:
         dists = (res.get("distances") or [[]])[0] or []
         for i in range(len(metas)):
             dist = dists[i] if i < len(dists) else None
-            if max_distance is not None and dist is not None and float(dist) > max_distance:
+            if eff_max_dist is not None and dist is not None and float(dist) > eff_max_dist:
                 continue
             md = metas[i] or {}
             hits.append(

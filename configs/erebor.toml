@@ -4,16 +4,13 @@
 # ============================================================================
 
 # SQLite path for tasks/queue state
-sqlite_path = "erebor.db"
-
-# Embedded ChromaDB vector store directory
-vector_db = { path = "vector_store" }
+sqlite_path = "./erebor.db"
 
 # Root directory where per-task artefacts are written (artefacts/task-<id>/)
-artefacts_path = "artefacts"
+artefacts_path = "./artefacts"
 
-# (retained for compatibility; the orchestrator does not spawn agents — run `erebor agent` manually)
-orchestrator_agent_max = 3
+# How long a claimed task lease lasts before crash-recovery can reclaim it (seconds).
+lease_ttl_seconds = 240
 
 # How old an orchestrator heartbeat may be before the dashboard flags it as stuck (seconds).
 orchestrator_stale_seconds = 60
@@ -24,10 +21,18 @@ max_requeues = 3
 
 # (Decomposition, follow-up depth, and difficulty targets live in orchestrator.toml)
 
+# Embedded ChromaDB vector store and semantic-search tuning
+[vector_db]
+path = "./vector_store"
+chunk_chars = 1500
+chunk_overlap = 200
+max_distance = 0.75
+
 [llm]
 api_key = ""            # set your API key (env or here)
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
+temperature = 0.2
 timeout = 60            # per-request timeout (seconds); prevents hangs on unresponsive endpoints
 max_retries = 1
 
@@ -35,8 +40,10 @@ max_retries = 1
 api_key = ""            # defaults to [llm] if empty is not enough here
 base_url = "https://api.openai.com/v1"
 model_name = "text-embedding-3-small"
+timeout = 60
 
 [podman]
+timeout = 120           # container execution timeout (seconds); inherited by worker agents
 run_flags = []
 
 [podman.images]

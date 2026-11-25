@@ -25,7 +25,7 @@ from .client import (
     normalize_workdir,
     persist_uid,
 )
-from .config import RESUME_CONTEXT_CHARS, AgentConfig, PodmanConfig, normalize_difficulty
+from .config import RESUME_CONTEXT_CHARS, AgentConfig, AgentType, PodmanConfig, normalize_difficulty
 from .llm import Budget, LLMClient, LLMConnectionError
 from .logging import console, get_logger
 from .podman_runner import PodmanRunner
@@ -105,6 +105,10 @@ class AgentHarness:
         self.usage.stop()
 
     async def _act(self, c: EreborClient, tid: int, stage: str, message: str = "", detail: str = "") -> None:
+        if stage in ("retry", "nudge", "error", "stopped"):
+            log.warning("task #%s [%s] %s", tid, stage, message)
+        elif stage == "result" or (stage == "tool" and "hit tool-call cap" in message):
+            log.info("task #%s [%s] %s", tid, stage, message)
         try:
             await c.tool("report_activity", task_id=tid, stage=stage, message=message, detail=detail)
         except Exception:  # noqa: BLE001
@@ -180,6 +184,8 @@ class AgentHarness:
         claimed = _loads(await c.tool("claim_task", agent_id=self.agent_uid))
         if not (claimed and claimed.get("claimed")):
             return False
+        if claimed.get("agent_types"):
+            self._merge_daemon_agent_types(claimed["agent_types"])
         task = claimed["task"]
         tid = task["id"]
         diff = normalize_difficulty(task.get("difficulty"))
@@ -187,7 +193,7 @@ class AgentHarness:
         workdir = claimed.get("workdir")
         self._current_workdir = workdir
         self._current_parent_workdirs = dict(claimed.get("parent_workdirs") or {})
-        console(f"erebor-agent {self.name}: claimed #{tid} [{diff}] '{task['title']}' (model={llm_cfg.model} workdir={workdir})")
+        console(f"erebor-agent {self.name}: claimed #{tid} [{diff}] '{task['title']}' (model={llm_cfg.model} workdir={workdir})", to_log=False)
         log.info("agent %s claimed task %s [%s] model=%s (%s)", self.name, tid, diff, llm_cfg.model, task["title"])
         await self._act(c, tid, "claim", f"{self.name} claimed task [{diff}] (model={llm_cfg.model})", task["title"])
         ttl = float(claimed.get("lease_ttl", 240.0))
@@ -223,8 +229,8 @@ class AgentHarness:
                 if not (resp or {}).get("ok", True):
                     raise RuntimeError((resp or {}).get("error") or "submit_result rejected")
                 submitted = True
-                console(f"erebor-agent {self.name}: completed #{tid} in {elapsed:.1f}s")
-                log.info("agent %s completed task %s", self.name, tid)
+                console(f"erebor-agent {self.name}: completed #{tid} in {elapsed:.1f}s", to_log=False)
+                log.info("agent %s completed task %s in %.1fs", self.name, tid, elapsed)
         except LLMConnectionError as exc:
             console(f"erebor-agent {self.name}: LLM COMMUNICATION FAILED — cannot reach {exc.base_url}: {exc}")
             log.warning("agent %s could not reach LLM for task %s: %s", self.name, tid, exc)
@@ -341,9 +347,10 @@ class AgentHarness:
 
         result: str | None = None
         attempts = 0
+        consecutive_empty = 0
         iters = 0
         tool_turns = 0
-        max_tool_turns = max(3, self.cfg.max_loop_iterations * 3)  # cap runaway tool loops
+        max_tool_turns = int(self.cfg.max_tool_turns or 0) or max(3, self.cfg.max_loop_iterations * 3)  # cap runaway tool loops
         while iters < self.cfg.max_loop_iterations and tool_turns < max_tool_turns:
             if self._stop:
                 await self._act(c, tid, "stopped", "shutdown requested; stopping work early", "")
@@ -357,12 +364,21 @@ class AgentHarness:
                 cr = await asyncio.to_thread(llm.chat_tools, messages, tools)
                 result = cr.content or ""
                 tool_calls = cr.tool_calls or []
+                finish = getattr(llm, "last_finish_reason", "") or ""
                 if not result.strip() and not tool_calls:
-                    await self._act(c, tid, "retry", "empty model output; retrying")
-                    if attempts >= self.cfg.max_loop_iterations * 3:
+                    consecutive_empty += 1
+                    await self._act(c, tid, "retry", f"empty model output (finish={finish}, streak={consecutive_empty}/3); retrying")
+                    if finish == "length":
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": "Your previous response hit the token limit during reasoning. Be concise and output your answer or next tool call directly.",
+                            }
+                        )
+                    if consecutive_empty >= 3 or attempts >= self.cfg.max_loop_iterations * 3:
                         break
                     continue
-                finish = getattr(llm, "last_finish_reason", "") or ""
+                consecutive_empty = 0
                 await self._act(c, tid, "llm_done", f"got {len(result)} chars in {time.time()-t0:.1f}s ({len(tool_calls)} tool call(s), finish={finish})")
             else:
                 if self.cfg.stream_transcript:
@@ -375,10 +391,12 @@ class AgentHarness:
                 await self._act(c, tid, "llm_done", f"got {len(result)} chars in {time.time()-t0:.1f}s (finish={fin})")
                 if not (result or "").strip():
                     # Empty/truncated output: retry rather than burning a loop iteration.
-                    await self._act(c, tid, "retry", f"empty model output (finish={fin}); retrying")
-                    if attempts >= self.cfg.max_loop_iterations * 3:
+                    consecutive_empty += 1
+                    await self._act(c, tid, "retry", f"empty model output (finish={fin}, streak={consecutive_empty}/3); retrying")
+                    if consecutive_empty >= 3 or attempts >= self.cfg.max_loop_iterations * 3:
                         break
                     continue
+                consecutive_empty = 0
 
             if tool_calls:
                 tool_turns += 1
@@ -447,9 +465,23 @@ class AgentHarness:
         if getattr(llm, "last_from_reasoning", False):
             final = ""
         if not (final or "").strip() and not result.strip():
+            # Trim bulky tool outputs and instruct the model to skip deliberation so it doesn't
+            # exhaust max_output_tokens inside reasoning a second time.
+            trimmed_msgs = [
+                (
+                    {**m, "content": str(m.get("content") or "")[:3000] + "\n...[trimmed for finalization]"}
+                    if m.get("role") == "tool" and len(str(m.get("content") or "")) > 3000
+                    else m
+                )
+                for m in messages
+            ]
+            recovery_prompt = (
+                "Your previous reply exhausted its token budget in reasoning without producing final text. "
+                "Do NOT deliberate further — output the concise, self-contained final deliverable directly now."
+            )
             final = await asyncio.to_thread(
                 llm.chat,
-                messages + [{"role": "user", "content": final_prompt}],
+                trimmed_msgs + [{"role": "user", "content": recovery_prompt}],
             )
             if getattr(llm, "last_from_reasoning", False):
                 final = ""
@@ -463,6 +495,7 @@ class AgentHarness:
         if name in ("web_search", "arxiv_search"):
             norm_q = " ".join(str(args.get("query", "")).lower().split())
             if norm_q and (name, norm_q) in self._seen_queries:
+                log.info("task #%s [dup_guard] blocked duplicate %s(%s)", tid, name, norm_q[:80])
                 return (
                     f"ALREADY SEARCHED ({name}): you already ran this exact query in this task. "
                     "Use `fetch_arxiv` if you need full paper equations/theorems, try a distinct query, "
@@ -470,7 +503,30 @@ class AgentHarness:
                 )
             if norm_q:
                 self._seen_queries.add((name, norm_q))
+        elif name == "fetch_arxiv":
+            norm_id = re.sub(r"v\d+$", "", str(args.get("arxiv_id", "")).strip().lower())
+            norm_q = " ".join(str(args.get("query", "")).lower().split())
+            key = ("fetch_arxiv", f"{norm_id}|{norm_q}")
+            if norm_id and key in self._seen_queries:
+                log.info("task #%s [dup_guard] blocked duplicate fetch_arxiv(%s, %s)", tid, norm_id, norm_q[:60])
+                return (
+                    f"ALREADY FETCHED (fetch_arxiv {norm_id}): you already fetched this paper with this query. "
+                    "Use a more specific `query` (e.g. 'Theorem 1') or synthesize from the excerpt already returned."
+                )
+            if norm_id:
+                self._seen_queries.add(key)
         if name == "search_context":
+            norm_q = " ".join(str(args.get("query", "")).lower().split())
+            norm_at = str(args.get("agent_type") or "").strip().lower()
+            skey = ("search_context", f"{norm_at}|{norm_q}")
+            if norm_q and skey in self._seen_queries:
+                log.info("task #%s [dup_guard] blocked duplicate search_context(%s)", tid, norm_q[:80])
+                return (
+                    "ALREADY SEARCHED (search_context): you already ran this exact context search in this task. "
+                    "Synthesize from the verified context already returned or proceed with your implementation."
+                )
+            if norm_q:
+                self._seen_queries.add(skey)
             try:
                 hits = _loads(
                     await c.tool(
@@ -480,7 +536,7 @@ class AgentHarness:
                         agent_type=str(args.get("agent_type") or ""),
                     )
                 )
-                return json.dumps(hits, default=str)[:12000]
+                return json.dumps(hits, default=str)[:4000]
             except Exception as exc:  # noqa: BLE001
                 return f"ERROR (search_context): {type(exc).__name__}: {exc}"
         from .tools import ToolConfig, ToolContext, run_tool
@@ -611,16 +667,43 @@ class AgentHarness:
         except ValueError:
             pass  # not the main thread
 
+    def _merge_daemon_agent_types(self, raw_types: list[dict] | None) -> None:
+        """Inherit [[agent_types]] published by the orchestrator via the daemon.
+        Any type explicitly defined locally in agent.toml takes precedence."""
+        if not isinstance(raw_types, list) or not raw_types:
+            return
+        local_ids = {t.id for t in self.cfg.agent_types}
+        for raw in raw_types:
+            if not isinstance(raw, dict) or not raw.get("id"):
+                continue
+            tid = str(raw["id"])
+            if tid in local_ids:
+                continue
+            self.agent_types_by_id[tid] = AgentType(
+                id=tid,
+                name=str(raw.get("name") or tid),
+                description=str(raw.get("description") or ""),
+                system_prompt=str(raw.get("system_prompt") or ""),
+                tools=list(raw.get("tools") or []),
+                skills=list(raw.get("skills") or []),
+            )
+
     def _merge_daemon_podman(self, daemon_podman: dict | None) -> None:
-        """Inherit [podman] images/run_flags from the daemon (erebor.toml), with local agent.toml taking precedence."""
+        """Inherit [podman] images/run_flags/timeout from the daemon (erebor.toml), with local agent.toml taking precedence."""
         if not isinstance(daemon_podman, dict):
             return
         d_images = daemon_podman.get("images") or {}
         d_flags = daemon_podman.get("run_flags") or []
+        d_timeout = int(daemon_podman.get("timeout") or 120)
         merged_images = {**d_images, **(self.cfg.podman.images or {})}
         merged_flags = list(self.cfg.podman.run_flags) if self.cfg.podman.run_flags else list(d_flags)
-        if merged_images != self.cfg.podman.images or merged_flags != self.cfg.podman.run_flags:
-            self.cfg.podman = PodmanConfig(images=merged_images, run_flags=merged_flags)
+        merged_timeout = self.cfg.podman.timeout if self.cfg.podman.timeout != 120 else d_timeout
+        if (
+            merged_images != self.cfg.podman.images
+            or merged_flags != self.cfg.podman.run_flags
+            or merged_timeout != self.cfg.podman.timeout
+        ):
+            self.cfg.podman = PodmanConfig(images=merged_images, run_flags=merged_flags, timeout=merged_timeout)
             self.podman = PodmanRunner(self.cfg.podman)
 
     async def run_forever(self) -> None:
@@ -641,6 +724,12 @@ class AgentHarness:
                 self._persist_agent_id(self._agent_id)
             if reg and reg.get("podman"):
                 self._merge_daemon_podman(reg["podman"])
+            if reg and isinstance(reg.get("pricing"), dict):
+                for m, rates in reg["pricing"].items():
+                    if isinstance(rates, dict) and m not in self.budget.pricing:
+                        self.budget.pricing[str(m)] = (float(rates.get("input", 0.0)), float(rates.get("output", 0.0)))
+            if reg and reg.get("agent_types"):
+                self._merge_daemon_agent_types(reg["agent_types"])
             console(
                 f"erebor-agent {self.name}: connected to daemon at {self.url} "
                 f"[uid={self.agent_uid[:8]} id={self._agent_id} workdir={self.workdir}]"

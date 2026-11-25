@@ -6,7 +6,9 @@ from the API when provided, otherwise estimated from the config pricing table (p
 from __future__ import annotations
 
 import json
+import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
@@ -14,6 +16,8 @@ import openai
 from openai import OpenAI
 
 from .config import BudgetConfig, EmbeddingsConfig, LLMConfig
+
+_log = logging.getLogger("erebor")
 
 # Fallback pricing in USD per 1M tokens, used when neither the API returns a cost nor the
 # config [pricing] table lists the model. "*" is the generic fallback so unknown models are
@@ -191,11 +195,13 @@ class LLMClient:
             )
 
     def _request_kwargs(self, messages: list[dict[str, Any]], tools: Iterable[dict[str, Any]] | None) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {"model": self.config.model, "messages": messages, "temperature": 0.2}
+        kwargs: dict[str, Any] = {"model": self.config.model, "messages": messages, "temperature": self.config.temperature}
         if tools:
             kwargs["tools"] = list(tools)
         if self.config.max_output_tokens:
             kwargs["max_tokens"] = self.config.max_output_tokens
+        if getattr(self.config, "reasoning_effort", ""):
+            kwargs["reasoning_effort"] = self.config.reasoning_effort
         return kwargs
 
     def ping(self, timeout: float = 8.0) -> None:
@@ -226,28 +232,48 @@ class LLMClient:
         self,
         messages: list[dict[str, Any]],
         tools: Iterable[dict[str, Any]] | None = None,
-        temperature: float = 0.2,
+        temperature: float | None = None,
     ) -> Any:
         if not self._client:
             raise RuntimeError("LLMClient has no api_key configured; cannot call LLM")
         kwargs = self._request_kwargs(messages, tools)
-        kwargs["temperature"] = temperature
+        kwargs["temperature"] = self.config.temperature if temperature is None else temperature
+        t0 = time.monotonic()
         try:
             resp = self._client.chat.completions.create(**kwargs)
         except Exception as exc:  # noqa: BLE001
             _raise_transport_error(exc, self.config.base_url)
             raise
+        elapsed = time.monotonic() - t0
         inp, out, cost = _extract_usage(resp, self.config.model)
-        self.budget.record(inp, out, cost, self.config.model)
+        resolved_cost = self.budget.record(inp, out, cost, self.config.model)
         choice = resp.choices[0]
         self.last_finish_reason = str(choice.finish_reason or "")
+        msg = getattr(choice, "message", None)
+        content = getattr(msg, "content", None) or ""
+        reasoning = (
+            getattr(msg, "reasoning_content", None)
+            or getattr(msg, "reasoning", None)
+            or ""
+        )
+        self.last_from_reasoning = bool(not content.strip() and reasoning)
+        _log.info(
+            "llm model=%s in=%d out=%d cost=$%.5f finish=%s reasoning=%s elapsed=%.1fs",
+            self.config.model,
+            inp,
+            out,
+            resolved_cost,
+            self.last_finish_reason or "-",
+            self.last_from_reasoning,
+            elapsed,
+        )
         return choice
 
     def chat(
         self,
         messages: list[dict[str, Any]],
         tools: Iterable[dict[str, Any]] | None = None,
-        temperature: float = 0.2,
+        temperature: float | None = None,
     ) -> str:
         choice = self._complete(messages, tools, temperature)
         content = getattr(choice.message, "content", None) or ""
@@ -267,7 +293,7 @@ class LLMClient:
         self,
         messages: list[dict[str, Any]],
         tools: Iterable[dict[str, Any]],
-        temperature: float = 0.2,
+        temperature: float | None = None,
     ) -> "ChatResult":
         """Non-streaming tool-calling turn.
 
@@ -282,14 +308,14 @@ class LLMClient:
         messages: list[dict[str, Any]],
         on_delta: Callable[[str], None] | None = None,
         tools: Iterable[dict[str, Any]] | None = None,
-        temperature: float = 0.2,
+        temperature: float | None = None,
     ) -> str:
         """Stream the LLM response; on_delta is called per token. Returns the full text.
         Usage/cost is recorded once the stream finishes."""
         if not self._client:
             raise RuntimeError("LLMClient has no api_key configured; cannot call LLM")
         kwargs = self._request_kwargs(messages, tools)
-        kwargs["temperature"] = temperature
+        kwargs["temperature"] = self.config.temperature if temperature is None else temperature
         kwargs["stream"] = True
         try:
             stream = self._client.chat.completions.create(**kwargs)
@@ -356,7 +382,7 @@ class LLMClient:
 
 def embeddings_client(config: EmbeddingsConfig):
     """Return an object exposing embed_query(text)->list[float] (OpenAI compat)."""
-    client = OpenAI(api_key=config.api_key, base_url=config.base_url, timeout=60.0, max_retries=1)
+    client = OpenAI(api_key=config.api_key, base_url=config.base_url, timeout=float(config.timeout or 60.0), max_retries=1)
     model = config.model_name
 
     class _Embed:

@@ -398,17 +398,40 @@ def build_app(
 
     @app.get("/agents", response_class=HTMLResponse)
     def agents(request: Request) -> str:
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc)
+        running_by_owner: dict[str, Any] = {}
+        for rt in store.get_tasks(["running"]):
+            if rt.lease_owner:
+                running_by_owner[rt.lease_owner] = rt
+
+        def _current_task_cell(a) -> str:
+            rt = running_by_owner.get(a.uid)
+            if not rt:
+                return "-"
+            elapsed = ""
+            if rt.updated_at:
+                try:
+                    secs = max(0, int((now - datetime.fromisoformat(rt.updated_at)).total_seconds()))
+                    elapsed = f" <small class='dim'>({secs // 60}m{secs % 60:02d}s)</small>"
+                except (TypeError, ValueError):
+                    pass
+            return f"<a href='/task/{rt.id}'>#{rt.id} {_escape((rt.title or '')[:42])}</a> {_diff_pill(rt.difficulty)}{elapsed}"
+
+        all_agents = store.get_agents()
         rows = "".join(
             f"<tr><td>{a.id}</td><td>{_escape(a.uid[:8]) or '-'}</td><td>{_escape(a.name)}</td>"
-            f"<td>{_escape(a.current_type or a.agent_type)}</td><td><code>{_escape(a.workdir or '-')}</code></td>"
+            f"<td>{_escape(a.current_type or a.agent_type)}</td><td>{_current_task_cell(a)}</td>"
+            f"<td><code>{_escape(a.workdir or '-')}</code></td>"
             f"<td>{_escape(a.hostname) or '-'}</td><td>{_pill(a.status)}</td><td>{a.pid or '-'}</td>"
             f"<td>{_escape((a.created_at or '')[:19]) or '-'}</td></tr>"
-            for a in store.get_agents()
-        ) or _empty_row(9)
+            for a in all_agents
+        ) or _empty_row(10)
         return _base_html("agents") + (
-            f"<div class='sw-card'><h1>Agents <small>({len(store.get_agents())})</small></h1></div>"
+            f"<div class='sw-card'><h1>Agents <small>({len(all_agents)})</small></h1></div>"
             f"<div class='sw-table-wrap'><table><thead>"
-            f"<tr><th>ID</th><th>UID</th><th>Name</th><th>Type</th><th>Workdir</th><th>Host</th><th>Status</th><th>PID</th><th>Created</th></tr>"
+            f"<tr><th>ID</th><th>UID</th><th>Name</th><th>Type</th><th>Current Task</th><th>Workdir</th><th>Host</th><th>Status</th><th>PID</th><th>Created</th></tr>"
             f"</thead><tbody>{rows}</tbody></table></div>"
         ) + _end_html()
 
@@ -661,17 +684,69 @@ def build_app(
             for d, v in by_diff.items()
         )
 
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc)
+        rs = store.get_run()
+        verified_per_hr = 0.0
+        if rs.started_at and verified_tasks:
+            try:
+                hrs = max((now - datetime.fromisoformat(rs.started_at)).total_seconds() / 3600.0, 1.0 / 3600.0)
+                verified_per_hr = len(verified_tasks) / hrs
+            except (TypeError, ValueError):
+                pass
+        durations = store.get_completed_task_durations()
+        avg_dur_s = (sum(durations) / len(durations)) if durations else 0.0
+        avg_dur_label = f"{int(avg_dur_s // 60)}m {int(avg_dur_s % 60):02d}s" if durations else "-"
+
+        running_tasks = [t for t in all_tasks if t.state == "running"]
+        last_act_map = store.get_last_activity_map(t.id for t in running_tasks)
+        slow_rows_list: list[str] = []
+        for rt in running_tasks:
+            ref_ts = last_act_map.get(rt.id) or rt.updated_at or ""
+            try:
+                idle_s = (now - datetime.fromisoformat(ref_ts)).total_seconds() if ref_ts else 0.0
+                run_s = (now - datetime.fromisoformat(rt.updated_at)).total_seconds() if rt.updated_at else idle_s
+            except (TypeError, ValueError):
+                idle_s = run_s = 0.0
+            if run_s >= 600 or idle_s >= 300:
+                slow_rows_list.append(
+                    f"<tr><td><a href='/task/{rt.id}'>#{rt.id} {_escape(rt.title)}</a></td>"
+                    f"<td>{_escape(rt.required_agent_type or '-')}</td><td>{_diff_pill(rt.difficulty)}</td>"
+                    f"<td>{int(run_s // 60)}m {int(run_s % 60):02d}s</td>"
+                    f"<td>{int(idle_s // 60)}m {int(idle_s % 60):02d}s</td></tr>"
+                )
+        slow_card = (
+            "<div class='sw-card'><h3>Slow / Potentially Stuck Tasks</h3>"
+            "<div class='sw-table-wrap'><table><thead><tr>"
+            "<th>Task</th><th>Agent</th><th>Difficulty</th><th>Running</th><th>Since Last Activity</th>"
+            f"</tr></thead><tbody>{''.join(slow_rows_list)}</tbody></table></div></div>"
+            if slow_rows_list
+            else ""
+        )
+
+        issues = store.get_recent_issues(limit=20)
+        issue_rows = "".join(
+            f"<tr><td>{_escape((it.get('ts') or '')[:19])}</td>"
+            f"<td><a href='/task/{it['task_id']}'>#{it['task_id']} {_escape((it.get('title') or '')[:45])}</a></td>"
+            f"<td>{_pill(str(it.get('kind') or ''))}</td>"
+            f"<td>{_escape((it.get('note') or '')[:180])}</td></tr>"
+            for it in issues
+        ) or _empty_row(4)
+
         summary_cards = (
             f"<div style='display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:.75rem; margin-bottom:1.25rem'>"
             f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>Verification pass rate</div><div class='sw-stat-value ok'>{pass_rate:.1f}%</div><small>{len(verified_tasks)}/{judged} terminal judged</small></div>"
             f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>First-pass verified</div><div class='sw-stat-value ok'>{first_pass_rate:.1f}%</div><small>{len(first_pass)}/{len(verified_tasks)} zero-requeue</small></div>"
+            f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>Throughput &amp; Avg Duration</div><div class='sw-stat-value'>{verified_per_hr:.1f}/hr</div><small>avg {avg_dur_label} / task</small></div>"
             f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>Cost / verified task</div><div class='sw-stat-value'>${cost_per_verified:.4f}</div><small>avg {avg_requeues:.2f} requeues/task</small></div>"
             f"<div class='sw-card' style='margin:0'><div class='sw-stat-label'>Productive vs Failed spend</div><div class='sw-stat-value'>${productive_cost:.4f}</div><small class='bad'>${wasted_cost:.4f} on failed tasks</small></div>"
             f"</div>"
         )
         return _base_html("analytics") + (
-            f"<div class='sw-card'><h1>Run Analytics</h1><p class='dim'>Verification efficiency, retry rates, and cost attribution across agent types and difficulties.</p></div>"
+            f"<div class='sw-card'><h1>Run Analytics</h1><p class='dim'>Verification efficiency, throughput, retry rates, and cost attribution across agent types and difficulties.</p></div>"
             f"{summary_cards}"
+            f"{slow_card}"
             f"<div class='sw-card'><h3>Performance &amp; Cost by Difficulty</h3>"
             f"<div class='sw-table-wrap'><table><thead><tr>"
             f"<th>Difficulty</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Escalated</th><th>Attributed Cost</th>"
@@ -680,6 +755,10 @@ def build_app(
             f"<div class='sw-table-wrap'><table><thead><tr>"
             f"<th>Agent Type</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Attributed Cost</th>"
             f"</tr></thead><tbody>{type_rows}</tbody></table></div></div>"
+            f"<div class='sw-card'><h3>Recent Retries &amp; Issues</h3>"
+            f"<div class='sw-table-wrap'><table><thead><tr>"
+            f"<th>Time</th><th>Task</th><th>Event</th><th>Detail</th>"
+            f"</tr></thead><tbody>{issue_rows}</tbody></table></div></div>"
         ) + _end_html()
 
     @app.get("/report", response_class=HTMLResponse)

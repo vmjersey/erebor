@@ -82,31 +82,34 @@ class PodmanRunner:
             flags = self._effective_flags()
             cmd += flags
             cmd += [image, "python", script_target]
+            timeout = int(getattr(self.config, "timeout", 120) or 120)
             t0 = time.monotonic()
-            log.info("podman run %s (flags=%s workdir=%s)", image, " ".join(flags), workdir or "-")
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            log.info("podman run %s (flags=%s workdir=%s timeout=%ss)", image, " ".join(flags), workdir or "-", timeout)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
             elapsed = time.monotonic() - t0
             msg = (
                 f"podman run {image} -> exit={proc.returncode} "
                 f"(stdout={len(proc.stdout)}B stderr={len(proc.stderr)}B in {elapsed:.1f}s)"
             )
-            console(f"  -> {msg}")
+            console(f"  -> {msg}", to_log=False)
             log.info(msg)
             return RunResult(proc.returncode, proc.stdout, proc.stderr)
         except subprocess.TimeoutExpired:
-            log.warning("podman run %s timed out after 120s", self._image_for(agent_type))
-            console(f"  -> podman run {self._image_for(agent_type)} timed out (120s)")
-            return RunResult(-1, "", "container execution timed out")
+            timeout = int(getattr(self.config, "timeout", 120) or 120)
+            log.warning("podman run %s timed out after %ss", self._image_for(agent_type), timeout)
+            console(f"  -> podman run {self._image_for(agent_type)} timed out ({timeout}s)", to_log=False)
+            return RunResult(-1, "", f"container execution timed out after {timeout}s")
         except FileNotFoundError:
             log.error("podman binary not found")
-            console("  -> podman binary not found")
+            console("  -> podman binary not found", to_log=False)
             return RunResult(-2, "", "podman binary not found")
         finally:
             tmp.unlink(missing_ok=True)
 
     def run_container(self, agent_type: str | None = None, args: list[str] | None = None) -> RunResult:
         cmd = ["podman", "run", "--rm"] + self._effective_flags() + [self._image_for(agent_type)] + (args or [])
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        timeout = int(getattr(self.config, "timeout", 120) or 120)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return RunResult(proc.returncode, proc.stdout, proc.stderr)
 
     def available(self) -> bool:

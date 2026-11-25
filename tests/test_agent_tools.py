@@ -323,6 +323,39 @@ def test_agent_switches_llm_by_task_difficulty(tmp_path):
     assert r_hard == "result-from-hard-m"
 
 
+def test_agent_inherits_agent_types_from_daemon(tmp_path):
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="sk-base", base_url="http://localhost:9999/v1", model="m"),
+        agent_types=[],  # no local [[agent_types]] in agent.toml
+    )
+    h = AgentHarness(cfg, name="t", workdir=str(tmp_path))
+    assert h.agent_types_by_id == {}
+    h._merge_daemon_agent_types(
+        [
+            {
+                "id": "research",
+                "name": "Research",
+                "description": "web",
+                "system_prompt": "Find papers.",
+                "tools": ["web_search", "fetch_arxiv"],
+                "skills": ["prior_context_check"],
+            }
+        ]
+    )
+    assert "research" in h.agent_types_by_id
+    rt = h.agent_types_by_id["research"]
+    assert rt.tools == ["web_search", "fetch_arxiv"]
+    assert rt.skills == ["prior_context_check"]
+    msgs, tools = h._build_initial_messages(
+        {"id": 1, "title": "T", "description": "d", "required_agent_type": "research"},
+        [],
+    )
+    assert "Find papers." in msgs[0]["content"]
+    assert "SKILL: Prior Verified Context Check" in msgs[0]["content"]
+    assert any(t["function"]["name"] == "fetch_arxiv" for t in tools)
+
+
+
 
 
 

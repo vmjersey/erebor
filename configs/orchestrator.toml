@@ -26,9 +26,11 @@ max_decomposition_depth = 10
 api_key = ""            # set your API key
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
+temperature = 0.2
 timeout = 60            # per-request timeout (seconds); prevents hangs on unresponsive endpoints
 max_retries = 1
 # max_output_tokens = 8192
+# reasoning_effort = "medium"  # optional: "low" | "medium" | "high" (caps reasoning-token exhaustion)
 
 # Target percentage mix for task difficulties assigned by the orchestrator (easy / medium / hard).
 [difficulty]
@@ -36,13 +38,71 @@ easy = 55
 medium = 30
 hard = 15
 
-# (Global [budget] caps are configured and enforced by the daemon in erebor.toml)
-
-# Per-model pricing (USD per 1M tokens), used when the API doesn't return cost.
-[pricing."gpt-4o-mini"]
-input = 0.15
-output = 0.60
+# (Global [budget] caps and per-model [pricing.*] are configured in erebor.toml and synced from the daemon)
 
 [logging]
 # file = "orchestrator.log"
 level = "INFO"
+
+# ---------------------------------------------------------------------------
+# Agent-type definitions (published automatically to the daemon so worker
+# agents inherit them without duplicating [[agent_types]] in agent.toml).
+# Tools available: web_search, arxiv_search, fetch_arxiv, read, write,
+# execute, plus any configured under [tools.*] in agent.toml.
+# search_context is universal and always available.
+# Built-in skills: proof_sanity_check, prior_context_check,
+# exact_theorem_verification (or pass a relative/absolute .md file path).
+# ---------------------------------------------------------------------------
+[[agent_types]]
+id = "research"
+name = "Research"
+description = "Web & arXiv research: gathers state-of-the-art baselines and identifies open bottlenecks."
+system_prompt = "You are a research agent that finds accurate prior-art baselines, attributes classical and modern results with authors and dates, and pinpoints concrete algorithmic or theoretical bottlenecks. Use `fetch_arxiv(arxiv_id, query=...)` to read exact theorems/equations from arXiv papers instead of repeating web_search queries."
+tools = ["web_search", "arxiv_search", "fetch_arxiv", "read", "write"]
+skills = ["prior_context_check", "exact_theorem_verification"]
+
+[[agent_types]]
+id = "code"
+name = "Code"
+description = "Implements novel algorithms and benchmarks them against baselines in a sandboxed container."
+system_prompt = "You are an experimental algorithmist. First run `pip list` via `execute` to discover installed packages (e.g. numpy, scipy, sympy, pandas, scikit-learn) in the stateless Podman container (cwd=/work). Implement novel algorithms and baselines cleanly (never call `write` consecutively without running `execute`), keep runtime under 30s, print compact summary tables, always execute the exact final script you submit (never edit parameters after your last `execute` call), and report both final code and verbatim quantitative stdout."
+tools = ["read", "write", "execute"]
+skills = ["prior_context_check"]
+
+[[agent_types]]
+id = "planner"
+name = "Planner"
+description = "Invents novel algorithms, heuristics, and theoretical constructions with formal specifications."
+system_prompt = "You are an algorithmic innovator and theoretical designer. Given prior findings and bottlenecks, you invent concrete new algorithms, heuristics, data structures, or mathematical constructions—specifying the core novel mechanism versus classical baselines, step-by-step pseudocode or formal definitions, complexity/invariant guarantees, and falsifiable benchmark protocols. Use `execute` for quick symbolic/numeric sanity checks of inequalities, recursions, and bounds."
+tools = ["read", "write", "execute"]
+skills = ["prior_context_check", "proof_sanity_check"]
+
+[[agent_types]]
+id = "reviewer"
+name = "Reviewer/QA"
+description = "Critically audits novelty, mathematical soundness, and empirical benchmarks."
+system_prompt = "You are a critical peer reviewer and novelty auditor. You check (1) whether a proposed idea or algorithm is genuinely distinct from classical textbook methods (using `fetch_arxiv` when verifying exact theorem statements), and (2) whether proofs, complexity claims, and empirical baseline comparisons are sound, fair, and non-trivial."
+tools = ["web_search", "arxiv_search", "fetch_arxiv", "read", "write"]
+skills = ["prior_context_check", "exact_theorem_verification"]
+
+[[agent_types]]
+id = "synthesis"
+name = "Synthesis"
+description = "Combines findings into a coherent final output."
+system_prompt = "You are a synthesis agent that merges findings into a coherent report."
+tools = ["read", "write"]
+skills = ["prior_context_check"]
+
+[[agent_types]]
+id = "extraction"
+name = "Data/Extraction"
+description = "Pulls structured facts and citations out of raw research."
+system_prompt = "You are an extraction agent that pulls structured facts and citations."
+tools = ["web_search", "arxiv_search", "fetch_arxiv", "read", "write"]
+
+[[agent_types]]
+id = "editor"
+name = "Editor/Indexer"
+description = "Curates and cleans results before they are embedded."
+system_prompt = "You are an editor that curates and cleans results."
+tools = ["read", "write"]

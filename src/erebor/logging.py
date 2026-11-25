@@ -14,15 +14,17 @@ _LOG_FILE: Path | None = None
 _lock = threading.Lock()
 
 
-def console(msg: str) -> None:
+def console(msg: str, to_log: bool = True) -> None:
     """Unconditional terminal progress line (stderr), never suppressed by log levels.
 
-    Also mirrored into the process's configured log file so the file carries the full story.
+    Uses local time (matching Python logging timestamps) and optionally mirrors into
+    the process's configured log file. Pass `to_log=False` when the caller already logs
+    the same event via `get_logger()` to avoid duplicate lines in the log file.
     """
-    ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    ts = datetime.now().strftime("%H:%M:%S")
     line = f"[{ts}] {msg}"
     print(line, file=sys.stderr, flush=True)
-    if _LOG_FILE is not None:
+    if to_log and _LOG_FILE is not None:
         try:
             with _lock:
                 with open(_LOG_FILE, "a", encoding="utf-8") as fh:

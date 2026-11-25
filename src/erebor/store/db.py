@@ -351,6 +351,32 @@ class TaskStore:
             self.set_run(rs)
             return rs
 
+    def set_agent_types(self, agent_types: list[dict[str, Any]]) -> None:
+        """Persist orchestrator-defined [[agent_types]] JSON in run_state for workers to inherit."""
+        import json
+
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO run_state(key,value) VALUES('agent_types',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(agent_types),),
+            )
+            self._conn.commit()
+
+    def get_agent_types(self) -> list[dict[str, Any]]:
+        """Return persisted [[agent_types]] definitions (empty list if none registered yet)."""
+        import json
+
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM run_state WHERE key='agent_types'").fetchone()
+        if not row or not row["value"]:
+            return []
+        try:
+            data = json.loads(row["value"])
+            return data if isinstance(data, list) else []
+        except Exception:  # noqa: BLE001
+            return []
+
     def start_run(self, question: str, if_not_running: bool = False) -> tuple[bool, RunState]:
         """Arm or start a run with `question`. Returns (started, run_state)."""
         with self._lock:
@@ -1239,6 +1265,62 @@ class TaskStore:
                 (limit,),
             ).fetchall()
         return [{"ts": r["ts"], "level": r["level"], "message": r["message"], "detail": r["detail"]} for r in reversed(rows)]
+
+    def get_recent_issues(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent retries, errors, nudges, and requeued/failed verdicts for dashboard observability."""
+        with self._lock:
+            act_rows = self._conn.execute(
+                "SELECT a.ts, a.task_id, t.title, a.stage AS kind, a.message AS note "
+                "FROM task_activity a LEFT JOIN tasks t ON t.id = a.task_id "
+                "WHERE a.stage IN ('retry', 'error', 'nudge', 'stopped') "
+                "ORDER BY a.id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            verd_rows = self._conn.execute(
+                "SELECT v.ts, v.task_id, t.title, v.decision AS kind, v.note "
+                "FROM task_verdicts v LEFT JOIN tasks t ON t.id = v.task_id "
+                "WHERE v.decision IN ('requeued', 'failed') "
+                "ORDER BY v.id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        combined = [dict(r) for r in act_rows] + [dict(r) for r in verd_rows]
+        combined.sort(key=lambda x: str(x.get("ts") or ""), reverse=True)
+        return combined[:limit]
+
+    def get_last_activity_map(self, task_ids: Iterable[int]) -> dict[int, str]:
+        """Return {task_id: latest task_activity.ts} for the requested task IDs."""
+        ids = [int(i) for i in task_ids]
+        if not ids:
+            return {}
+        marks = ",".join("?" * len(ids))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT task_id, MAX(ts) AS last_ts FROM task_activity WHERE task_id IN ({marks}) GROUP BY task_id",
+                ids,
+            ).fetchall()
+        return {int(r["task_id"]): str(r["last_ts"] or "") for r in rows}
+
+    def get_completed_task_durations(self) -> list[float]:
+        """Estimate per-task execution durations (seconds) from claim -> result activity timestamps."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT task_id, "
+                "MAX(CASE WHEN stage='claim' THEN ts END) AS claim_ts, "
+                "MAX(CASE WHEN stage='result' THEN ts END) AS res_ts "
+                "FROM task_activity WHERE stage IN ('claim', 'result') GROUP BY task_id"
+            ).fetchall()
+        out: list[float] = []
+        for r in rows:
+            c_ts, r_ts = r["claim_ts"], r["res_ts"]
+            if not c_ts or not r_ts:
+                continue
+            try:
+                dt = (datetime.fromisoformat(r_ts) - datetime.fromisoformat(c_ts)).total_seconds()
+                if dt >= 0:
+                    out.append(dt)
+            except (TypeError, ValueError):
+                pass
+        return out
 
     @staticmethod
     def _row_to_task(r: sqlite3.Row) -> Task:

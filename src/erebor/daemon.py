@@ -23,7 +23,13 @@ class Daemon:
         setup_logging(cfg.logging.file, cfg.logging.level)
         self.audit = AuditLog(cfg.logging.audit_path)
         self.store = TaskStore(cfg.sqlite_path, audit=self.audit)
-        self.vectors = VectorStore(cfg.vector_db_path, cfg.embeddings) if cfg.embeddings.api_key else VectorStore(cfg.vector_db_path)
+        self.vectors = VectorStore(
+            cfg.vector_db_path,
+            cfg.embeddings if cfg.embeddings.api_key else None,
+            chunk_chars=cfg.vector_chunk_chars,
+            chunk_overlap=cfg.vector_chunk_overlap,
+            max_distance=cfg.vector_max_distance,
+        )
         # Persist usage/cost in the store's counters so they survive a daemon restart.
         saved = self.store.get_counters()
         self.budget = Budget(caps=cfg.budget, pricing=cfg.pricing)

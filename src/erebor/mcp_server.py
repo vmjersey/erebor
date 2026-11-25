@@ -133,6 +133,7 @@ class EreborServer:
                     "prior_artefacts": [a["name"] for a in (detail["artefacts"] if detail else [])],
                     "resume_context": task.resume_context or "",
                     "parent_results": parent_results,
+                    "agent_types": self.store.get_agent_types(),
                 }
             )
 
@@ -201,6 +202,10 @@ class EreborServer:
 
         @s.tool(name="report_usage", description="Report token/cost usage to the global budget from outside the daemon.")
         def report_usage(input_tokens: int, output_tokens: int, cost: float | None = None, model: str = "", task_id: int | None = None) -> str:
+            # If the caller had no local pricing for this model (cost is None or 0.0 on nonzero tokens),
+            # let the daemon's authoritative [pricing.*] from erebor.toml compute the cost.
+            if (cost is None or cost == 0.0) and (input_tokens > 0 or output_tokens > 0) and model in self.budget.pricing:
+                cost = None
             resolved_cost = self.budget.record(input_tokens, output_tokens, cost, model)
             if task_id is not None:
                 self.store.record_task_usage(int(task_id), model, input_tokens, output_tokens, resolved_cost)
@@ -394,10 +399,21 @@ class EreborServer:
                     "podman": {
                         "images": dict(self.podman.images or {}),
                         "run_flags": list(self.podman.run_flags or []),
+                        "timeout": int(getattr(self.podman, "timeout", 120) or 120),
                     },
                     "max_requeues": self.max_requeues,
+                    "pricing": {
+                        m: {"input": float(ip), "output": float(op)}
+                        for m, (ip, op) in (self.budget.pricing or {}).items()
+                    },
+                    "agent_types": self.store.get_agent_types(),
                 }
             )
+
+        @s.tool(name="set_agent_types", description="Orchestrator: publish [[agent_types]] definitions to the daemon so worker agents inherit them automatically.")
+        def set_agent_types(agent_types: list[dict[str, Any]]) -> str:
+            self.store.set_agent_types(agent_types)
+            return json.dumps({"ok": True, "count": len(agent_types)})
 
         @s.tool(name="orchestrator_heartbeat", description="Orchestrator: report liveness and the action it is currently performing.")
         def orchestrator_heartbeat(uid: str, status: str, message: str, detail: str = "") -> str:

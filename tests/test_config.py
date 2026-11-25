@@ -213,13 +213,39 @@ def test_task_state_and_run_status_enums():
     assert parse_pricing({"m": {"input": 0.5, "output": 1.5}}) == {"m": (0.5, 1.5)}
 
 
-def test_repo_agent_toml_grants_search_tools_to_reviewer_and_extraction():
+def test_repo_orchestrator_toml_owns_agent_types_and_search_tools():
     from pathlib import Path
+    from erebor.config import load_orchestrator_config
 
-    cfg = load_agent_config(Path(__file__).resolve().parent.parent / "agent.toml")
-    by_id = {t.id: t for t in cfg.agent_types}
+    root = Path(__file__).resolve().parent.parent
+    ocfg = load_orchestrator_config(root / "configs" / "orchestrator.toml")
+    by_id = {t.id: t for t in ocfg.agent_types}
     for role in ("research", "reviewer", "extraction"):
         assert "web_search" in by_id[role].tools
         assert "arxiv_search" in by_id[role].tools
+        assert "fetch_arxiv" in by_id[role].tools
+    acfg = load_agent_config(root / "configs" / "agent.toml")
+    assert acfg.agent_types == []
+
+
+def test_relative_paths_resolve_against_cwd_not_config_subdir(tmp_path, monkeypatch):
+    run_dir = tmp_path / "run04"
+    cfg_dir = run_dir / "configs"
+    cfg_dir.mkdir(parents=True)
+    p = cfg_dir / "erebor.toml"
+    p.write_text(
+        'sqlite_path = "./erebor.db"\n'
+        'artefacts_path = "./artefacts"\n'
+        '[vector_db]\npath = "./vector_store"\n'
+        '[logging]\nfile = "daemon.log"\naudit_path = "audit.jsonl"\n'
+    )
+    monkeypatch.chdir(run_dir)
+    cfg = load_erebor_config(p)
+    assert cfg.sqlite_path == str(run_dir / "erebor.db")
+    assert cfg.artefacts_path == str(run_dir / "artefacts")
+    assert cfg.vector_db_path == str(run_dir / "vector_store")
+    assert cfg.logging.file == str(run_dir / "daemon.log")
+    assert cfg.logging.audit_path == str(run_dir / "audit.jsonl")
+
 
 

@@ -15,6 +15,7 @@ from ._http import BROWSER_UA, MAX_TOOL_OUTPUT_CHARS, http_get
 AR5IV_HTML_URL = "https://ar5iv.labs.arxiv.org/html/{arxiv_id}"
 ARXIV_PDF_URL = "https://arxiv.org/pdf/{arxiv_id}.pdf"
 MAX_PDF_BYTES = 12 * 1024 * 1024  # 12 MiB cap
+FETCH_ARXIV_MAX_CHARS = 6_000     # keep excerpts focused so multi-paper research doesn't bloat context
 
 _ARXIV_ID_RE = re.compile(r"(?:arxiv\s*:\s*)?(\d{4}\.\d{4,5}(?:v\d+)?|[a-z\-]+(?:\.[A-Z]{2})?/\d{7}(?:v\d+)?)", re.IGNORECASE)
 
@@ -111,7 +112,7 @@ def _fetch_arxiv_pdf(arxiv_id: str) -> str | None:
     return text if text.strip() else None
 
 
-def _select_excerpts(text: str, query: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
+def _select_excerpts(text: str, query: str, limit: int = FETCH_ARXIV_MAX_CHARS) -> str:
     """Return passages matching `query` terms (with surrounding context), or the paper opening if no query."""
     query = (query or "").strip()
     if not query:

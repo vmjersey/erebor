@@ -71,6 +71,7 @@ def test_erebor_daemon_problem_arms_run_via_cli(tmp_path, monkeypatch):
     def fake_run(self):
         called_run.append(True)
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(Daemon, "run", fake_run)
     cli.erebor_main(["daemon", "--config", str(cfg), "--problem", str(prob)])
 

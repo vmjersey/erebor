@@ -61,6 +61,8 @@ class LLMConfig:
     timeout: float = 60.0  # per-request timeout (seconds); end of hang on unresponsive endpoints
     max_retries: int = 1
     max_output_tokens: int = 8192  # max output tokens per completion; a generous cap so providers don't truncate mid-sentence
+    temperature: float = 0.2
+    reasoning_effort: str = ""  # optional: "low" | "medium" | "high" (for reasoning models)
 
 
 @dataclass
@@ -68,12 +70,14 @@ class EmbeddingsConfig:
     api_key: str = ""
     base_url: str = "https://api.openai.com/v1"
     model_name: str = "text-embedding-3-small"
+    timeout: float = 60.0
 
 
 @dataclass
 class PodmanConfig:
     images: dict[str, str] = field(default_factory=dict)  # agent_type -> image
     run_flags: list[str] = field(default_factory=list)
+    timeout: int = 120  # container execution timeout in seconds
 
 
 @dataclass
@@ -100,6 +104,9 @@ class EreborConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
     vector_db_path: str = "vector_store"
+    vector_chunk_chars: int = 1500
+    vector_chunk_overlap: int = 200
+    vector_max_distance: float = 0.75
     sqlite_path: str = "erebor.db"
     artefacts_path: str = "artefacts"
     podman: PodmanConfig = field(default_factory=PodmanConfig)
@@ -165,6 +172,7 @@ class AgentConfig:
     podman: PodmanConfig = field(default_factory=PodmanConfig)
     agent_types: list[AgentType] = field(default_factory=list)
     max_loop_iterations: int = 5
+    max_tool_turns: int = 0  # 0 = auto max(3, max_loop_iterations * 3)
     stream_transcript: bool = True
     tools: dict[str, ToolConfig] = field(default_factory=dict)  # name -> tool definition
     daemon_endpoint: str = "http://127.0.0.1:8000/mcp"
@@ -197,6 +205,8 @@ class OrchestratorConfig:
     max_decomposition_per_call: int = 15
     max_decomposition_depth: int = 10
     difficulty_target: dict[str, int] = field(default_factory=lambda: {"easy": 55, "medium": 30, "hard": 15})
+    agent_types: list[AgentType] = field(default_factory=list)
+    config_dir: str = ""
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     mcp: ServerEndpoint = field(default_factory=ServerEndpoint)
 
@@ -216,16 +226,23 @@ def _base(path: str | Path) -> Path:
     return Path(path).resolve().parent
 
 
+def _resolve_runtime_path(p: str) -> str:
+    """Resolve a runtime path (DB, logs, artefacts, vector store) relative to cwd, not config dir."""
+    pth = Path(p).expanduser()
+    return str(pth if pth.is_absolute() else (Path.cwd() / pth).resolve())
+
+
 def load_erebor_config(path: str | Path) -> EreborConfig:
-    base = _base(path)
     data = tomllib.loads(Path(path).read_text())
     cfg = EreborConfig()
 
-    def rel(p: str) -> str:
-        pth = Path(p)
-        return str(pth if pth.is_absolute() else (base / pth))
+    rel = _resolve_runtime_path
 
-    cfg.vector_db_path = rel(data.get("vector_db", {}).get("path", cfg.vector_db_path))
+    vdb = data.get("vector_db", {}) or {}
+    cfg.vector_db_path = rel(vdb.get("path", cfg.vector_db_path))
+    cfg.vector_chunk_chars = int(vdb.get("chunk_chars", cfg.vector_chunk_chars))
+    cfg.vector_chunk_overlap = int(vdb.get("chunk_overlap", cfg.vector_chunk_overlap))
+    cfg.vector_max_distance = float(vdb.get("max_distance", cfg.vector_max_distance))
     cfg.sqlite_path = rel(data.get("sqlite_path", cfg.sqlite_path))
     cfg.artefacts_path = rel(data.get("artefacts_path", cfg.artefacts_path))
 
@@ -238,6 +255,7 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
             api_key=e.get("api_key", cfg.embeddings.api_key),
             base_url=e.get("base_url", cfg.embeddings.base_url),
             model_name=e.get("model_name", cfg.embeddings.model_name),
+            timeout=float(e.get("timeout", cfg.embeddings.timeout)),
         )
 
     if "podman" in data:
@@ -268,6 +286,18 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
             for d in TASK_DIFFICULTIES
         }
 
+    for raw in data.get("agent_types", []):
+        cfg.agent_types.append(
+            AgentType(
+                id=raw["id"],
+                name=raw.get("name", raw["id"]),
+                description=raw.get("description", ""),
+                system_prompt=raw.get("system_prompt", ""),
+                tools=list(raw.get("tools", [])),
+                skills=list(raw.get("skills", [])),
+            )
+        )
+
     if "logging" in data:
         lg = data["logging"]
         cfg.logging = LoggingConfig(
@@ -293,13 +323,20 @@ def parse_llm(raw: dict[str, Any]) -> LLMConfig:
         timeout=float(raw.get("timeout", defaults.timeout)),
         max_retries=int(raw.get("max_retries", defaults.max_retries)),
         max_output_tokens=int(raw.get("max_output_tokens", defaults.max_output_tokens)),
+        temperature=float(raw.get("temperature", defaults.temperature)),
+        reasoning_effort=str(raw.get("reasoning_effort", defaults.reasoning_effort) or "").strip(),
     )
 
 
 def parse_podman(raw: dict[str, Any]) -> PodmanConfig:
     if not isinstance(raw, dict):
         return PodmanConfig()
-    return PodmanConfig(images=dict(raw.get("images", {})), run_flags=list(raw.get("run_flags", [])))
+    defaults = PodmanConfig()
+    return PodmanConfig(
+        images=dict(raw.get("images", {})),
+        run_flags=list(raw.get("run_flags", [])),
+        timeout=int(raw.get("timeout", defaults.timeout)),
+    )
 
 
 def parse_pricing(raw: dict[str, Any]) -> dict[str, tuple[float, float]]:
@@ -322,10 +359,9 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
     base = _base(path)
     data = tomllib.loads(Path(path).read_text())
     cfg = OrchestratorConfig()
+    cfg.config_dir = str(base)
 
-    def rel(p: str) -> str:
-        pth = Path(p)
-        return str(pth if pth.is_absolute() else (base / pth))
+    rel = _resolve_runtime_path
 
     if "mcp" in data:
         cfg.mcp = _server(data["mcp"], cfg.mcp)
@@ -360,6 +396,18 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
             for d in TASK_DIFFICULTIES
         }
 
+    for raw in data.get("agent_types", []):
+        cfg.agent_types.append(
+            AgentType(
+                id=raw["id"],
+                name=raw.get("name", raw["id"]),
+                description=raw.get("description", ""),
+                system_prompt=raw.get("system_prompt", ""),
+                tools=list(raw.get("tools", [])),
+                skills=list(raw.get("skills", [])),
+            )
+        )
+
     if "logging" in data:
         lg = data["logging"]
         cfg.logging = LoggingConfig(
@@ -386,6 +434,8 @@ def load_agent_config(path: str | Path) -> AgentConfig:
             "timeout": cfg.llm.timeout,
             "max_retries": cfg.llm.max_retries,
             "max_output_tokens": cfg.llm.max_output_tokens,
+            "temperature": cfg.llm.temperature,
+            "reasoning_effort": cfg.llm.reasoning_effort,
         }
         for diff in TASK_DIFFICULTIES:
             sub = raw_llm.get(diff)
@@ -410,6 +460,7 @@ def load_agent_config(path: str | Path) -> AgentConfig:
         )
 
     cfg.max_loop_iterations = int(data.get("max_loop_iterations", cfg.max_loop_iterations))
+    cfg.max_tool_turns = int(data.get("max_tool_turns", cfg.max_tool_turns))
     cfg.stream_transcript = bool(data.get("stream_transcript", cfg.stream_transcript))
     cfg.tools = parse_tools(data.get("tools", {}) or {})
     cfg.daemon_endpoint = data.get("daemon_endpoint", cfg.daemon_endpoint)

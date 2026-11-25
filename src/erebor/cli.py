@@ -272,6 +272,18 @@ def ctl_status(args) -> None:
     print(f"Run: status={run.get('status')} question={run.get('question')!r}")
     _print_usage(usage, prefix="Usage: ", indent="    ")
     print(f"Tasks: {len(tasks)}")
+    if tasks:
+        by_state: dict[str, int] = {}
+        by_diff: dict[str, int] = {"easy": 0, "medium": 0, "hard": 0}
+        for t in tasks:
+            st = str(t.get("state") or "unknown")
+            by_state[st] = by_state.get(st, 0) + 1
+            if st != "removed":
+                d = str(t.get("difficulty") or "medium")
+                by_diff[d] = by_diff.get(d, 0) + 1
+        st_str = " ".join(f"{k}={v}" for k, v in sorted(by_state.items()))
+        df_str = " ".join(f"{k}={by_diff.get(k, 0)}" for k in ("easy", "medium", "hard"))
+        print(f"  States: {st_str} | Difficulty: {df_str}")
     for t in tasks:
         diff = t.get("difficulty") or "medium"
         print(f"  #{t['id']} [{t['state']}] [{diff}] p={t['priority']} {t['title']}")
