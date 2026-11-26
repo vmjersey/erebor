@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+import json
+
+from erebor.agents import spec_for
+from erebor.config import AgentType
+from erebor.llm import Budget
+from erebor.mcp_server import EreborServer
+from erebor.store.db import TaskStore
+from erebor.store.kg import extract_kg_from_task
+
+
+def test_store_kg_crud_query_and_cleanup(tmp_path):
+    store = TaskStore(tmp_path / "kg.db")
+    t1 = store.add_task("NexCP Bounds", "Retrieve Theorem 2", "research", 10, "verified", "o")
+
+    counts = store.ingest_kg_payload(
+        t1.id,
+        {
+            "nodes": [
+                {
+                    "name": "Barber et al. Theorem 2",
+                    "kind": "Theorem",
+                    "summary": "P{Y_{n+1} in C_n} >= 1 - alpha - w_{n+1} - sum w_i d_TV",
+                },
+                {
+                    "name": "Fixed Weights",
+                    "kind": "Assumption",
+                    "summary": "Weights w_i in [0,1] are fixed and non-data-dependent.",
+                },
+                {
+                    "name": "w_i",
+                    "kind": "Symbol",
+                    "summary": "Unnormalized calibration weight in [0, 1].",
+                },
+            ],
+            "edges": [
+                {
+                    "src": "Barber et al. Theorem 2",
+                    "src_kind": "Theorem",
+                    "relation": "ASSUMES",
+                    "dst": "Fixed Weights",
+                    "dst_kind": "Assumption",
+                    "detail": "required for exchangeability swap",
+                },
+                {
+                    "src": "Barber et al. Theorem 2",
+                    "src_kind": "Theorem",
+                    "relation": "USES_SYMBOL",
+                    "dst": "w_i",
+                    "dst_kind": "Symbol",
+                },
+            ],
+        },
+    )
+    assert counts == {"nodes": 3, "edges": 2}
+    st = store.kg_stats()
+    assert st["nodes"] == 3
+    assert st["edges"] == 2
+    assert st["by_kind"]["Theorem"] == 1
+
+    # Query by keyword returns matching node with 1-hop outgoing edges
+    res = store.query_kg(query="Theorem 2", kind="Theorem")
+    assert res["count"] == 1
+    node = res["nodes"][0]
+    assert node["name"] == "Barber et al. Theorem 2"
+    rels = {(e["relation"], e["target"]) for e in node["outgoing"]}
+    assert ("ASSUMES", "Fixed Weights") in rels
+    assert ("USES_SYMBOL", "w_i") in rels
+
+    # Query target node shows incoming edge
+    res_in = store.query_kg(query="Fixed Weights", kind="Assumption")
+    assert res_in["count"] == 1
+    assert res_in["nodes"][0]["incoming"][0]["source"] == "Barber et al. Theorem 2"
+    assert res_in["nodes"][0]["incoming"][0]["relation"] == "ASSUMES"
+
+    # Cleanup on task requeue/fail removes task-sourced nodes and edges
+    store.delete_kg_for_task(t1.id)
+    assert store.kg_stats() == {"nodes": 0, "edges": 0, "by_kind": {}}
+
+
+def test_extract_kg_from_task_llm_and_heuristic():
+    class FakeLLM:
+        def chat(self, messages, temperature=0.0):
+            return (
+                "```json\n"
+                + json.dumps(
+                    {
+                        "nodes": [
+                            {"name": "CUSAW", "kind": "Algorithm", "summary": "Adaptive conformal weighting"},
+                            {"name": "Causality", "kind": "Assumption", "summary": "w_t measurable wrt F_{t-1}"},
+                        ],
+                        "edges": [
+                            {
+                                "src": "CUSAW",
+                                "src_kind": "Algorithm",
+                                "relation": "ASSUMES",
+                                "dst": "Causality",
+                                "dst_kind": "Assumption",
+                            }
+                        ],
+                    }
+                )
+                + "\n```"
+            )
+
+    out = extract_kg_from_task("Novel Algo", "Design algo", "CUSAW assumes causality.", llm=FakeLLM())
+    assert len(out["nodes"]) == 2
+    assert len(out["edges"]) == 1
+    assert out["edges"][0]["relation"] == "ASSUMES"
+
+    # Offline fallback extracts arXiv citations deterministically
+    heur = extract_kg_from_task("Lit", "Read papers", "See arXiv:2202.13415 and arXiv:2106.00170.", llm=None)
+    names = {n["name"] for n in heur["nodes"]}
+    assert "arXiv:2202.13415" in names
+    assert "arXiv:2106.00170" in names
+
+
+def test_spec_for_includes_query_graph_universally():
+    at = AgentType(id="planner", name="Planner", description="d", system_prompt="p", tools=["read"])
+    names = [s["function"]["name"] for s in spec_for(at)]
+    assert "search_context" in names
+    assert "query_graph" in names
+    assert "read" in names
+
+
+def test_mcp_verify_ingests_kg_and_requeue_cleans_up(tmp_path):
+    store = TaskStore(tmp_path / "mcp_kg.db")
+
+    class FakeLLM:
+        def chat(self, messages, temperature=0.0):
+            return json.dumps(
+                {
+                    "nodes": [
+                        {"name": "alpha_t", "kind": "Symbol", "summary": "Online miscoverage level in ACI"},
+                    ],
+                    "edges": [],
+                }
+            )
+
+    srv = EreborServer(store, None, Budget(), llm=FakeLLM())
+    t = store.add_task("ACI Spec", "Define alpha_t", "research", 10, "completed", "agent")
+    store.set_result(t.id, "alpha_{t+1} = alpha_t + gamma (alpha - err_t)")
+
+    # Invoke verify_task tool directly via MCP tool manager
+    verify_fn = srv.server._tool_manager._tools["verify_task"].fn
+    query_fn = srv.server._tool_manager._tools["query_graph"].fn
+    requeue_fn = srv.server._tool_manager._tools["requeue_task"].fn
+
+    verify_fn(task_id=t.id)
+    got = json.loads(query_fn(query="alpha_t", kind="Symbol"))
+    assert got["count"] == 1
+    assert got["nodes"][0]["name"] == "alpha_t"
+
+    # Fail -> requeue cleans up KG for that task
+    store.transition(t.id, "removed")
+    t2 = store.add_task("Temp", "d", "research", 10, "completed", "agent")
+    store.set_result(t2.id, "alpha_t temp")
+    verify_fn(task_id=t2.id)
+    store._conn.execute("UPDATE tasks SET state='completed' WHERE id=?", (t2.id,))
+    store._conn.commit()
+    requeue_fn(task_id=t2.id)
+    assert store.kg_stats()["nodes"] == 0

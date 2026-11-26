@@ -223,6 +223,10 @@ class EreborServer:
                 return json.dumps([])
             return json.dumps(self.vectors.search(query, k=k, agent_type=agent_type or None))
 
+        @s.tool(name="query_graph", description="Query the verified Research Knowledge Graph for canonical symbols, theorems, assumptions, algorithms, experiments, citations, and their 1-hop typed relations.")
+        def query_graph(query: str = "", kind: str = "", limit: int = 15) -> str:
+            return json.dumps(self.store.query_kg(query=query, kind=kind, limit=limit))
+
         @s.tool(name="propose_task", description="Place a new task into the queue as 'proposed' for approval.")
         def propose_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, created_by: str = "", difficulty: str = "medium") -> str:
             t = self.store.add_task(
@@ -263,7 +267,7 @@ class EreborServer:
             self.store.delete_task(task_id)
             return json.dumps({"ok": True})
 
-        @s.tool(name="verify_task", description="Orchestrator: confirm a completed task is verified and index its result in the vector store.")
+        @s.tool(name="verify_task", description="Orchestrator: confirm a completed task is verified and index its result in the vector store and knowledge graph.")
         def verify_task(task_id: int) -> str:
             t = self.store.transition(task_id, "verified", actor="orchestrator")
             if t and self.vectors is not None:
@@ -278,6 +282,21 @@ class EreborServer:
                     self.store.register_embedding(task_id, cid)
                 except Exception as exc:  # noqa: BLE001 - embedding must never block verification
                     log.warning("verify_task: embedding failed for task %s (%s); task still verified", task_id, type(exc).__name__)
+            if t:
+                try:
+                    from .store.kg import extract_kg_from_task
+
+                    payload = extract_kg_from_task(t.title or "", t.description or "", t.result or "", llm=self.llm)
+                    if payload.get("nodes") or payload.get("edges"):
+                        counts = self.store.ingest_kg_payload(task_id, payload)
+                        log.info(
+                            "verify_task: kg indexed task %s (%d node(s), %d edge(s))",
+                            task_id,
+                            counts["nodes"],
+                            counts["edges"],
+                        )
+                except Exception as exc:  # noqa: BLE001 - KG indexing must never block verification
+                    log.warning("verify_task: kg indexing failed for task %s (%s); task still verified", task_id, type(exc).__name__)
             return json.dumps({"ok": True})
 
         @s.tool(name="mark_incomplete", description="Orchestrator: mark a completed task as incomplete (a follow-up task carries the remaining work; the original is then failed once replaced).")
@@ -293,6 +312,7 @@ class EreborServer:
             cid = self.store.forget_embedding(task_id)
             if cid and self.vectors is not None:
                 self.vectors.delete(cid, task_id=task_id)
+            self.store.delete_kg_for_task(task_id)
             if cur.state == "failed":
                 return json.dumps({"ok": True, "state": "failed"})
             try:
@@ -318,6 +338,7 @@ class EreborServer:
             cid = self.store.forget_embedding(task_id)
             if cid and self.vectors is not None:
                 self.vectors.delete(cid, task_id=task_id)
+            self.store.delete_kg_for_task(task_id)
             self.store.transition(task_id, "queued", actor="orchestrator", detail="requeued")
             self.store.incr_requeue_count(task_id)
             return json.dumps({"ok": True})
@@ -332,6 +353,7 @@ class EreborServer:
             cid = self.store.forget_embedding(task_id)
             if cid and self.vectors is not None:
                 self.vectors.delete(cid, task_id=task_id)
+            self.store.delete_kg_for_task(task_id)
             t = self.store.final_retry_task(task_id, new_description)
             return json.dumps({"ok": True, "state": t.state if t else None})
 
@@ -478,6 +500,10 @@ class EreborServer:
         def paper() -> str:
             rs = self.store.get_run()
             return rs.final_paper or ""
+
+        @s.resource("erebor://kg", name="kg", description="Verified Research Knowledge Graph nodes, relations, and stats.", mime_type="application/json")
+        def kg() -> str:
+            return json.dumps(self.store.query_kg(limit=100))
 
         @s.resource("erebor://usage", name="usage", description="Token and cost counters (total plus per-model breakdown).")
         def usage() -> str:

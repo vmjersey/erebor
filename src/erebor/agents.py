@@ -20,20 +20,43 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "query_graph": {
+        "type": "function",
+        "function": {
+            "name": "query_graph",
+            "description": (
+                "Query the verified Research Knowledge Graph for canonical symbols, theorems, assumptions, "
+                "algorithms, experiments, citations, and their 1-hop typed relations."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Optional keyword/symbol/name filter (empty lists recent canonical entities)."},
+                    "kind": {
+                        "type": "string",
+                        "description": "Optional entity kind filter: Symbol, Theorem, Algorithm, Assumption, Experiment, Citation.",
+                    },
+                    "limit": {"type": "integer", "description": "Max entities to return (default 15)."},
+                },
+                "required": [],
+            },
+        },
+    },
 }
 
 
 def spec_for(agent_type, tool_configs=None) -> list[dict[str, Any]]:
     """Return the LLM-facing tool schemas available to a given agent type.
 
-    Considers: the always-available ``search_context``, tools listed on the agent
+    Considers: the always-available ``search_context`` and ``query_graph``, tools listed on the agent
     type that resolve to built-ins or config-defined ([tools.<name>]) tools.
     """
     from .tools import BUILTIN_TOOLS, config_schema
 
     tool_configs = tool_configs or {}
     tools = getattr(agent_type, "tools", None) or []
-    names = ["search_context"] + [t for t in tools if t != "search_context"]
+    universal = ("search_context", "query_graph")
+    names = list(universal) + [t for t in tools if t not in universal]
     out: list[dict[str, Any]] = []
     for name in names:
         if name in TOOL_SCHEMAS:

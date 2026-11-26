@@ -244,6 +244,33 @@ class TaskStore:
                     PRIMARY KEY (task_id, depends_on)
                 );
                 CREATE INDEX IF NOT EXISTS idx_task_deps_child ON task_dependencies(depends_on);
+                CREATE TABLE IF NOT EXISTS kg_nodes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    norm_name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    source_task_id INTEGER,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    UNIQUE(norm_name, kind)
+                );
+                CREATE INDEX IF NOT EXISTS idx_kg_nodes_kind ON kg_nodes(kind);
+                CREATE INDEX IF NOT EXISTS idx_kg_nodes_task ON kg_nodes(source_task_id);
+                CREATE TABLE IF NOT EXISTS kg_edges (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    src_id INTEGER NOT NULL,
+                    relation TEXT NOT NULL,
+                    dst_id INTEGER NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    source_task_id INTEGER,
+                    created_at TEXT,
+                    UNIQUE(src_id, relation, dst_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_kg_edges_src ON kg_edges(src_id);
+                CREATE INDEX IF NOT EXISTS idx_kg_edges_dst ON kg_edges(dst_id);
+                CREATE INDEX IF NOT EXISTS idx_kg_edges_task ON kg_edges(source_task_id);
                 """
             )
             self._conn.commit()
@@ -1351,6 +1378,337 @@ class TaskStore:
             except (TypeError, ValueError):
                 pass
         return out
+
+    # ---- Research Knowledge Graph (verified entities & typed relations) ----
+    def upsert_kg_node(
+        self,
+        name: str,
+        kind: str,
+        summary: str = "",
+        metadata: dict[str, Any] | None = None,
+        source_task_id: int | None = None,
+    ) -> dict[str, Any]:
+        import json
+        from .kg import normalize_entity_name, normalize_node_kind
+
+        clean_name = " ".join(str(name or "").split())[:120]
+        if not clean_name:
+            raise ValueError("kg node name cannot be empty")
+        norm = normalize_entity_name(clean_name)
+        k = normalize_node_kind(kind)
+        summ = " ".join(str(summary or "").split())[:300]
+        now = _now()
+        meta_json = json.dumps(metadata or {}, default=str)
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM kg_nodes WHERE norm_name=? AND kind=?",
+                (norm, k),
+            ).fetchone()
+            if existing:
+                # Keep the richer summary if the new one is empty; otherwise refresh
+                new_summ = summ if summ else (existing["summary"] or "")
+                new_meta = meta_json if metadata else (existing["metadata_json"] or "{}")
+                new_tid = int(source_task_id) if source_task_id is not None else existing["source_task_id"]
+                self._conn.execute(
+                    "UPDATE kg_nodes SET name=?, summary=?, metadata_json=?, source_task_id=?, updated_at=? WHERE id=?",
+                    (clean_name, new_summ, new_meta, new_tid, now, existing["id"]),
+                )
+                self._conn.commit()
+                nid = int(existing["id"])
+            else:
+                cur = self._conn.execute(
+                    "INSERT INTO kg_nodes(name, norm_name, kind, summary, metadata_json, source_task_id, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (clean_name, norm, k, summ, meta_json, source_task_id, now, now),
+                )
+                self._conn.commit()
+                nid = int(cur.lastrowid)
+            row = self._conn.execute("SELECT * FROM kg_nodes WHERE id=?", (nid,)).fetchone()
+        return self._kg_node_dict(row)
+
+    def upsert_kg_edge(
+        self,
+        src_name: str,
+        src_kind: str,
+        relation: str,
+        dst_name: str,
+        dst_kind: str,
+        detail: str = "",
+        source_task_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        from .kg import normalize_entity_name, normalize_relation
+
+        if not src_name.strip() or not dst_name.strip():
+            return None
+        if normalize_entity_name(src_name) == normalize_entity_name(dst_name):
+            return None
+        src_node = self.upsert_kg_node(src_name, src_kind, source_task_id=source_task_id)
+        dst_node = self.upsert_kg_node(dst_name, dst_kind, source_task_id=source_task_id)
+        rel = normalize_relation(relation)
+        det = " ".join(str(detail or "").split())[:180]
+        now = _now()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT id, detail FROM kg_edges WHERE src_id=? AND relation=? AND dst_id=?",
+                (src_node["id"], rel, dst_node["id"]),
+            ).fetchone()
+            if existing:
+                if det and not existing["detail"]:
+                    self._conn.execute("UPDATE kg_edges SET detail=? WHERE id=?", (det, existing["id"]))
+                    self._conn.commit()
+                eid = int(existing["id"])
+            else:
+                cur = self._conn.execute(
+                    "INSERT INTO kg_edges(src_id, relation, dst_id, detail, source_task_id, created_at) VALUES(?,?,?,?,?,?)",
+                    (src_node["id"], rel, dst_node["id"], det, source_task_id, now),
+                )
+                self._conn.commit()
+                eid = int(cur.lastrowid)
+        return {
+            "id": eid,
+            "src_id": src_node["id"],
+            "src": src_node["name"],
+            "src_kind": src_node["kind"],
+            "relation": rel,
+            "dst_id": dst_node["id"],
+            "dst": dst_node["name"],
+            "dst_kind": dst_node["kind"],
+            "detail": det,
+            "source_task_id": source_task_id,
+        }
+
+    def ingest_kg_payload(self, task_id: int, payload: dict[str, Any]) -> dict[str, int]:
+        """Upsert extracted nodes & edges for a verified task; returns counts."""
+        n_nodes = 0
+        n_edges = 0
+        for raw in (payload or {}).get("nodes") or []:
+            try:
+                self.upsert_kg_node(
+                    raw.get("name", ""),
+                    raw.get("kind", "Symbol"),
+                    summary=raw.get("summary", ""),
+                    metadata=raw.get("metadata"),
+                    source_task_id=task_id,
+                )
+                n_nodes += 1
+            except Exception:  # noqa: BLE001
+                continue
+        for raw in (payload or {}).get("edges") or []:
+            try:
+                e = self.upsert_kg_edge(
+                    raw.get("src", ""),
+                    raw.get("src_kind", "Symbol"),
+                    raw.get("relation", "DEFINES"),
+                    raw.get("dst", ""),
+                    raw.get("dst_kind", "Symbol"),
+                    detail=raw.get("detail", ""),
+                    source_task_id=task_id,
+                )
+                if e is not None:
+                    n_edges += 1
+            except Exception:  # noqa: BLE001
+                continue
+        return {"nodes": n_nodes, "edges": n_edges}
+
+    def delete_kg_for_task(self, task_id: int) -> None:
+        """Remove KG edges/nodes sourced solely from `task_id` (used on requeue/fail)."""
+        with self._lock:
+            self._conn.execute("DELETE FROM kg_edges WHERE source_task_id=?", (int(task_id),))
+            # Delete nodes sourced from this task that no remaining edge references
+            self._conn.execute(
+                "DELETE FROM kg_nodes WHERE source_task_id=? "
+                "AND id NOT IN (SELECT src_id FROM kg_edges UNION SELECT dst_id FROM kg_edges)",
+                (int(task_id),),
+            )
+            self._conn.commit()
+
+    def kg_stats(self) -> dict[str, Any]:
+        with self._lock:
+            n_nodes = int(self._conn.execute("SELECT COUNT(*) FROM kg_nodes").fetchone()[0])
+            n_edges = int(self._conn.execute("SELECT COUNT(*) FROM kg_edges").fetchone()[0])
+            rows = self._conn.execute("SELECT kind, COUNT(*) AS cnt FROM kg_nodes GROUP BY kind").fetchall()
+        by_kind = {str(r["kind"]): int(r["cnt"]) for r in rows}
+        return {"nodes": n_nodes, "edges": n_edges, "by_kind": by_kind}
+
+    def query_kg(
+        self,
+        query: str = "",
+        kind: str = "",
+        task_id: int | None = None,
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        """Query verified KG nodes with 1-hop incoming/outgoing typed edges attached."""
+        lim = max(1, min(100, int(limit or 25)))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if (kind or "").strip():
+            clauses.append("LOWER(kind) = ?")
+            params.append(kind.strip().lower())
+        if task_id is not None:
+            clauses.append("source_task_id = ?")
+            params.append(int(task_id))
+        q_clean = (query or "").strip().lower()
+        if q_clean:
+            # Match all space-separated tokens against name, summary, or metadata_json
+            tokens = [tok for tok in q_clean.split() if tok][:6]
+            for tok in tokens:
+                like = f"%{tok}%"
+                clauses.append("(LOWER(name) LIKE ? OR LOWER(summary) LIKE ? OR LOWER(metadata_json) LIKE ?)")
+                params.extend([like, like, like])
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            node_rows = self._conn.execute(
+                f"SELECT * FROM kg_nodes {where} ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (*params, lim),
+            ).fetchall()
+            nodes = [self._kg_node_dict(r) for r in node_rows]
+            node_ids = [n["id"] for n in nodes]
+            out_map: dict[int, list[dict[str, Any]]] = {nid: [] for nid in node_ids}
+            in_map: dict[int, list[dict[str, Any]]] = {nid: [] for nid in node_ids}
+            if node_ids:
+                marks = ",".join("?" * len(node_ids))
+                edge_rows = self._conn.execute(
+                    f"SELECT e.id, e.src_id, e.relation, e.dst_id, e.detail, e.source_task_id, "
+                    f"s.name AS src_name, s.kind AS src_kind, d.name AS dst_name, d.kind AS dst_kind "
+                    f"FROM kg_edges e "
+                    f"JOIN kg_nodes s ON s.id = e.src_id "
+                    f"JOIN kg_nodes d ON d.id = e.dst_id "
+                    f"WHERE e.src_id IN ({marks}) OR e.dst_id IN ({marks}) "
+                    f"ORDER BY e.id DESC LIMIT 200",
+                    (*node_ids, *node_ids),
+                ).fetchall()
+                for er in edge_rows:
+                    sid, did = int(er["src_id"]), int(er["dst_id"])
+                    if sid in out_map:
+                        out_map[sid].append(
+                            {
+                                "relation": er["relation"],
+                                "target": er["dst_name"],
+                                "target_kind": er["dst_kind"],
+                                "detail": er["detail"] or "",
+                                "task_id": er["source_task_id"],
+                            }
+                        )
+                    if did in in_map:
+                        in_map[did].append(
+                            {
+                                "relation": er["relation"],
+                                "source": er["src_name"],
+                                "source_kind": er["src_kind"],
+                                "detail": er["detail"] or "",
+                                "task_id": er["source_task_id"],
+                            }
+                        )
+        for n in nodes:
+            n["outgoing"] = out_map.get(n["id"], [])
+            n["incoming"] = in_map.get(n["id"], [])
+        return {"stats": self.kg_stats(), "count": len(nodes), "nodes": nodes}
+
+    def get_kg_graph(
+        self,
+        query: str = "",
+        kind: str = "",
+        limit: int = 140,
+    ) -> dict[str, Any]:
+        """Return a graph payload (`nodes`, `edges`, `stats`) sized for interactive visualization.
+
+        Orders by node degree (most connected hubs first) and includes 1-hop neighbors when
+        filtering by `query`/`kind` so filtered views still show full edge context.
+        """
+        lim = max(1, min(300, int(limit or 140)))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if (kind or "").strip():
+            clauses.append("LOWER(n.kind) = ?")
+            params.append(kind.strip().lower())
+        q_clean = (query or "").strip().lower()
+        if q_clean:
+            for tok in [t for t in q_clean.split() if t][:6]:
+                like = f"%{tok}%"
+                clauses.append("(LOWER(n.name) LIKE ? OR LOWER(n.summary) LIKE ?)")
+                params.extend([like, like])
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            deg_rows = self._conn.execute(
+                "SELECT id, COUNT(*) AS deg FROM ("
+                "  SELECT src_id AS id FROM kg_edges UNION ALL SELECT dst_id AS id FROM kg_edges"
+                ") GROUP BY id"
+            ).fetchall()
+            deg_map = {int(r["id"]): int(r["deg"]) for r in deg_rows}
+
+            seed_rows = self._conn.execute(
+                f"SELECT n.* FROM kg_nodes n {where} ORDER BY n.updated_at DESC, n.id DESC",
+                tuple(params),
+            ).fetchall()
+            seed_nodes = [self._kg_node_dict(r) for r in seed_rows]
+            seed_nodes.sort(key=lambda x: (-deg_map.get(x["id"], 0), -x["id"]))
+            seed_nodes = seed_nodes[:lim]
+            node_map = {n["id"]: n for n in seed_nodes}
+
+            # If filtered, pull 1-hop neighbors up to `lim` so edges are visible
+            if (clauses) and node_map and len(node_map) < lim:
+                marks = ",".join("?" * len(node_map))
+                sids = list(node_map.keys())
+                nb_rows = self._conn.execute(
+                    f"SELECT DISTINCT CASE WHEN src_id IN ({marks}) THEN dst_id ELSE src_id END AS nid "
+                    f"FROM kg_edges WHERE src_id IN ({marks}) OR dst_id IN ({marks})",
+                    (*sids, *sids, *sids),
+                ).fetchall()
+                missing = [int(r["nid"]) for r in nb_rows if int(r["nid"]) not in node_map]
+                missing.sort(key=lambda nid: -deg_map.get(nid, 0))
+                missing = missing[: max(0, lim - len(node_map))]
+                if missing:
+                    m2 = ",".join("?" * len(missing))
+                    for nr in self._conn.execute(f"SELECT * FROM kg_nodes WHERE id IN ({m2})", tuple(missing)).fetchall():
+                        nd = self._kg_node_dict(nr)
+                        node_map[nd["id"]] = nd
+
+            edges: list[dict[str, Any]] = []
+            if node_map:
+                ids = list(node_map.keys())
+                marks = ",".join("?" * len(ids))
+                erows = self._conn.execute(
+                    f"SELECT id, src_id, relation, dst_id, detail, source_task_id "
+                    f"FROM kg_edges WHERE src_id IN ({marks}) AND dst_id IN ({marks}) "
+                    f"ORDER BY id DESC LIMIT 600",
+                    (*ids, *ids),
+                ).fetchall()
+                edges = [
+                    {
+                        "id": int(r["id"]),
+                        "src_id": int(r["src_id"]),
+                        "dst_id": int(r["dst_id"]),
+                        "relation": r["relation"],
+                        "detail": r["detail"] or "",
+                        "source_task_id": r["source_task_id"],
+                    }
+                    for r in erows
+                ]
+        nodes_out = []
+        for n in node_map.values():
+            n["degree"] = deg_map.get(n["id"], 0)
+            nodes_out.append(n)
+        nodes_out.sort(key=lambda x: (-x["degree"], -x["id"]))
+        return {"stats": self.kg_stats(), "nodes": nodes_out, "edges": edges}
+
+    @staticmethod
+    def _kg_node_dict(r: sqlite3.Row) -> dict[str, Any]:
+        import json
+
+        try:
+            meta = json.loads(r["metadata_json"] or "{}")
+        except Exception:  # noqa: BLE001
+            meta = {}
+        return {
+            "id": int(r["id"]),
+            "name": r["name"],
+            "kind": r["kind"],
+            "summary": r["summary"] or "",
+            "metadata": meta,
+            "source_task_id": r["source_task_id"],
+            "created_at": r["created_at"] or "",
+            "updated_at": r["updated_at"] or "",
+        }
 
     @staticmethod
     def _row_to_task(r: sqlite3.Row) -> Task:

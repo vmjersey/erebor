@@ -568,6 +568,57 @@ def test_memory_explorer_search_and_api(tmp_path):
     assert r_nv.status_code == 200
     assert "Vector store is not enabled" in r_nv.text
 
+    # Knowledge Graph tab & API inside /memory
+    store.ingest_kg_payload(
+        t1.id,
+        {
+            "nodes": [
+                {"name": "Gauss-Manin", "kind": "Theorem", "summary": "Infinitesimal lifting criterion"},
+                {"name": "Artin Ring", "kind": "Symbol", "summary": "Truncated local ring A_k"},
+            ],
+            "edges": [
+                {
+                    "src": "Gauss-Manin",
+                    "src_kind": "Theorem",
+                    "relation": "USES_SYMBOL",
+                    "dst": "Artin Ring",
+                    "dst_kind": "Symbol",
+                }
+            ],
+        },
+    )
+    rg = tc.get("/memory?tab=graph")
+    assert rg.status_code == 200
+    assert "Canonical Entities" in rg.text
+    assert "Gauss-Manin" in rg.text
+    assert "USES_SYMBOL" in rg.text
+    assert "Artin Ring" in rg.text
+
+    rg_filter = tc.get("/memory?tab=graph&kind=Symbol")
+    assert "Artin Ring" in rg_filter.text
+    assert "Infinitesimal lifting criterion" not in rg_filter.text
+
+    kg_api = tc.get("/memory/kg/api?q=Gauss-Manin")
+    assert kg_api.status_code == 200
+    kdata = kg_api.json()
+    assert kdata["count"] == 1
+    assert kdata["nodes"][0]["outgoing"][0]["target"] == "Artin Ring"
+
+    # Interactive force-directed canvas + graph endpoint
+    assert "id='kg-canvas'" in rg.text
+    assert "id='kg-inspector'" in rg.text
+    g_api = tc.get("/memory/kg/graph?kind=Theorem")
+    assert g_api.status_code == 200
+    gdata = g_api.json()
+    node_names = {n["name"] for n in gdata["nodes"]}
+    # Includes matched Theorem + 1-hop Symbol neighbor + connecting edge
+    assert "Gauss-Manin" in node_names
+    assert "Artin Ring" in node_names
+    assert len(gdata["edges"]) == 1
+    assert gdata["edges"][0]["relation"] == "USES_SYMBOL"
+
+
+
 
 
 

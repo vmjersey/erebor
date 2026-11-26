@@ -53,6 +53,17 @@ def _bump_max_tokens(current: int | None, ceiling: int = _MAX_ADAPTIVE_OUTPUT_TO
     return min(ceiling, base * 2)
 
 
+_EXEC_FAIL_RE = re.compile(
+    r"(?:AssertionError|Traceback \(most recent call last\)|:\s*False\b|=\s*False\b|\bALL\s+PASS\b.*False|\bFAIL(?:ED)?\b|✗)",
+    re.IGNORECASE,
+)
+
+
+def _exec_log_has_failure(log_text: str) -> bool:
+    """Return True if the last container execution log contains an explicit check failure."""
+    return bool(log_text and _EXEC_FAIL_RE.search(log_text))
+
+
 def _call_with_llm_overrides(
     fn,
     *args,
@@ -383,6 +394,7 @@ class AgentHarness:
         wrote_since_exec = False
         ran_exec = False
         exec_nudged = False
+        fail_nudged = False
         if use_tools:
             console(f"  -> tool-capable turn ({len(tools)} schema(s): {[s['function']['name'] for s in tools]})")
 
@@ -505,6 +517,23 @@ class AgentHarness:
                 messages.append({"role": "user", "content": nudge})
                 continue
 
+            if has_exec_tool and ran_exec and not fail_nudged and _exec_log_has_failure(self._last_ok_exec_log):
+                fail_nudged = True
+                await self._act(c, tid, "nudge", "nudging agent to reconcile failing assertion/False in last execute log")
+                messages.append({"role": "assistant", "content": result})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your last `execute` stdout contains a failing check (`False` / `FAIL` / `AssertionError`). "
+                            "Do NOT submit a result that contradicts your own execution log: either fix the bug/proof "
+                            "and re-run `execute` so all assertions pass, or if the conjectured statement is false, "
+                            "report the exact counterexample and prove + verify the corrected/restricted statement."
+                        ),
+                    }
+                )
+                continue
+
             iters += 1
             ran_inline = False
             if not use_tools and "write code" in task.get("description", "").lower():
@@ -615,6 +644,29 @@ class AgentHarness:
                         "excerpts already returned."
                     )
                 self._seen_queries.add(key)
+        if name == "query_graph":
+            norm_q = " ".join(str(args.get("query", "")).lower().split())
+            norm_k = str(args.get("kind") or "").strip().lower()
+            gkey = ("query_graph", f"{norm_k}|{norm_q}")
+            if gkey in self._seen_queries:
+                log.info("task #%s [dup_guard] blocked duplicate query_graph(%s, %s)", tid, norm_k, norm_q[:60])
+                return (
+                    "ALREADY QUERIED (query_graph): you already ran this exact knowledge graph query in this task. "
+                    "Use a different `query`/`kind` or synthesize from the canonical entities already returned."
+                )
+            self._seen_queries.add(gkey)
+            try:
+                res = _loads(
+                    await c.tool(
+                        "query_graph",
+                        query=str(args.get("query", "")),
+                        kind=str(args.get("kind") or ""),
+                        limit=int(args.get("limit") or 15),
+                    )
+                )
+                return json.dumps(res, default=str)[:4000]
+            except Exception as exc:  # noqa: BLE001
+                return f"ERROR (query_graph): {type(exc).__name__}: {exc}"
         if name == "search_context":
             norm_q = " ".join(str(args.get("query", "")).lower().split())
             norm_at = str(args.get("agent_type") or "").strip().lower()

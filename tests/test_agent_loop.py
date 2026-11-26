@@ -333,6 +333,19 @@ def test_fetch_arxiv_dup_guard_and_per_paper_cap(monkeypatch):
         h.shutdown()
 
 
+def test_exec_log_has_failure_detection():
+    from erebor.agent_loop import _exec_log_has_failure
+
+    assert _exec_log_has_failure("ALL PASS (<0.02): False") is True
+    assert _exec_log_has_failure("signed integral == delta: False") is True
+    assert _exec_log_has_failure("Check 3: FAIL") is True
+    assert _exec_log_has_failure("AssertionError: sum != 1.0") is True
+    assert _exec_log_has_failure("All<=5: ✗") is True
+    assert _exec_log_has_failure("ALL PASS (<0.02): True\nsum=1.000000") is False
+    assert _exec_log_has_failure("") is False
+
+
+
 
 
 

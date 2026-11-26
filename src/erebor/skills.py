@@ -7,17 +7,23 @@ BUILTIN_SKILLS: dict[str, str] = {
     "proof_sanity_check": (
         "SKILL: Proof & Formula Sanity Check\n"
         "- Before submitting any inequality, recursion, weight-sum formula, or coverage bound, "
-        "run a quick Python sanity check via `execute` (using `fractions.Fraction`, `sympy`, or `numpy`) "
-        "on 3-5 concrete edge cases (e.g. small n=2, extreme weights, atomic support {0, 100}, t=1).\n"
+        "run 1-3 batched Python sanity scripts via `execute` (combining edge cases, grid sweeps, and "
+        "assertions into one script using `fractions.Fraction`, `sympy`, or `numpy` rather than 15+ micro-runs).\n"
+        "- Use explicit `assert` statements (e.g. probability/histogram weights sum to 1, bound holds on every "
+        "tested point, equality example attains the exact constant) so violations fail loudly instead of printing `False`.\n"
+        "- FALSIFY-FIRST RULE: if your script finds a counterexample showing a requested lemma, unimodality claim, "
+        "or unconditional bound is false as stated, DO NOT fudge the proof — report the exact counterexample, "
+        "state the sharpest true corrected/restricted theorem with explicit hypotheses, and prove + verify it.\n"
         "- Explicitly check causality / filtration measurability: no quantity used at step t may "
         "depend on Y_t or future residuals before they are observed, and check boundary cases like tau > t.\n"
-        "- Verify that every worked example is numerically consistent with the stated bound and constants."
+        "- Never submit a deliverable or table that contradicts your last `execute` stdout."
     ),
     "prior_context_check": (
         "SKILL: Prior Verified Context Check\n"
-        "- Start by calling `search_context` once with your task's key concepts or symbol names "
-        "to inspect already-verified notation, weighting conventions, sign conventions, and baseline "
-        "definitions so your deliverable stays consistent with prior verified tasks."
+        "- Start by calling `query_graph` (e.g. `query_graph(kind='Symbol')` or with key theorem/algorithm names) "
+        "to inspect canonical symbols, assumptions, theorem bounds, and function contracts already verified by prior tasks.\n"
+        "- Also call `search_context` once with your task's key concepts to retrieve relevant prose excerpts "
+        "so your notation, sign conventions, and baseline definitions stay strictly consistent."
     ),
     "exact_theorem_verification": (
         "SKILL: Exact Theorem & Citation Verification\n"
