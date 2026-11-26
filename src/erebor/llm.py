@@ -194,14 +194,23 @@ class LLMClient:
                 max_retries=config.max_retries,
             )
 
-    def _request_kwargs(self, messages: list[dict[str, Any]], tools: Iterable[dict[str, Any]] | None) -> dict[str, Any]:
+    def _request_kwargs(
+        self,
+        messages: list[dict[str, Any]],
+        tools: Iterable[dict[str, Any]] | None,
+        *,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {"model": self.config.model, "messages": messages, "temperature": self.config.temperature}
         if tools:
             kwargs["tools"] = list(tools)
-        if self.config.max_output_tokens:
-            kwargs["max_tokens"] = self.config.max_output_tokens
-        if getattr(self.config, "reasoning_effort", ""):
-            kwargs["reasoning_effort"] = self.config.reasoning_effort
+        eff_max = self.config.max_output_tokens if max_tokens is None else int(max_tokens)
+        if eff_max:
+            kwargs["max_tokens"] = eff_max
+        eff_reason = getattr(self.config, "reasoning_effort", "") if reasoning_effort is None else reasoning_effort
+        if eff_reason:
+            kwargs["reasoning_effort"] = eff_reason
         return kwargs
 
     def ping(self, timeout: float = 8.0) -> None:
@@ -233,10 +242,13 @@ class LLMClient:
         messages: list[dict[str, Any]],
         tools: Iterable[dict[str, Any]] | None = None,
         temperature: float | None = None,
+        *,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> Any:
         if not self._client:
             raise RuntimeError("LLMClient has no api_key configured; cannot call LLM")
-        kwargs = self._request_kwargs(messages, tools)
+        kwargs = self._request_kwargs(messages, tools, max_tokens=max_tokens, reasoning_effort=reasoning_effort)
         kwargs["temperature"] = self.config.temperature if temperature is None else temperature
         t0 = time.monotonic()
         try:
@@ -274,8 +286,16 @@ class LLMClient:
         messages: list[dict[str, Any]],
         tools: Iterable[dict[str, Any]] | None = None,
         temperature: float | None = None,
+        *,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> str:
-        choice = self._complete(messages, tools, temperature)
+        extra: dict[str, Any] = {}
+        if max_tokens is not None:
+            extra["max_tokens"] = max_tokens
+        if reasoning_effort is not None:
+            extra["reasoning_effort"] = reasoning_effort
+        choice = self._complete(messages, tools, temperature, **extra)
         content = getattr(choice.message, "content", None) or ""
         self.last_from_reasoning = False
         if not content.strip():
@@ -294,13 +314,21 @@ class LLMClient:
         messages: list[dict[str, Any]],
         tools: Iterable[dict[str, Any]],
         temperature: float | None = None,
+        *,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> "ChatResult":
         """Non-streaming tool-calling turn.
 
         Returns both the assistant's text content and any tool_calls it made
         (already JSON-parsed), so the harness can execute them and continue.
         """
-        choice = self._complete(messages, tools, temperature)
+        extra: dict[str, Any] = {}
+        if max_tokens is not None:
+            extra["max_tokens"] = max_tokens
+        if reasoning_effort is not None:
+            extra["reasoning_effort"] = reasoning_effort
+        choice = self._complete(messages, tools, temperature, **extra)
         return ChatResult.from_choice(choice)
 
     def chat_stream(
@@ -309,12 +337,15 @@ class LLMClient:
         on_delta: Callable[[str], None] | None = None,
         tools: Iterable[dict[str, Any]] | None = None,
         temperature: float | None = None,
+        *,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> str:
         """Stream the LLM response; on_delta is called per token. Returns the full text.
         Usage/cost is recorded once the stream finishes."""
         if not self._client:
             raise RuntimeError("LLMClient has no api_key configured; cannot call LLM")
-        kwargs = self._request_kwargs(messages, tools)
+        kwargs = self._request_kwargs(messages, tools, max_tokens=max_tokens, reasoning_effort=reasoning_effort)
         kwargs["temperature"] = self.config.temperature if temperature is None else temperature
         kwargs["stream"] = True
         try:

@@ -155,3 +155,22 @@ def test_chat_falls_back_to_reasoning_content_when_content_empty():
     )()
     assert client.chat([{"role": "user", "content": "hi"}]) == "VERIFIED: from reasoning"
 
+
+def test_request_kwargs_per_call_overrides():
+    cfg = LLMConfig(api_key="x", model="qwen/qwen3.8-flash", max_output_tokens=8192, reasoning_effort="medium")
+    client = LLMClient(cfg, Budget())
+
+    base = client._request_kwargs([{"role": "user", "content": "hi"}], None)
+    assert base["max_tokens"] == 8192
+    assert base["reasoning_effort"] == "medium"
+
+    overridden = client._request_kwargs(
+        [{"role": "user", "content": "hi"}], None, max_tokens=16384, reasoning_effort="low"
+    )
+    assert overridden["max_tokens"] == 16384
+    assert overridden["reasoning_effort"] == "low"
+    # Config itself is untouched
+    assert cfg.max_output_tokens == 8192
+    assert cfg.reasoning_effort == "medium"
+
+

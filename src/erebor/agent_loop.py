@@ -6,6 +6,7 @@ Loop: claim a queued task -> search prior context -> pick an agent type -> run t
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import queue
@@ -32,6 +33,46 @@ from .podman_runner import PodmanRunner
 from .prompts import AGENT_SYSTEM
 
 log = get_logger()
+
+_MAX_ADAPTIVE_OUTPUT_TOKENS = 32_768
+
+
+def _step_down_reasoning(current: str | None) -> str:
+    """Reduce reasoning_effort one notch to prevent token exhaustion inside reasoning."""
+    cur = (current or "").strip().lower()
+    if cur == "high":
+        return "medium"
+    return "low"
+
+
+def _bump_max_tokens(current: int | None, ceiling: int = _MAX_ADAPTIVE_OUTPUT_TOKENS) -> int:
+    """Double max_output_tokens up to `ceiling` when a response truncates at finish=length."""
+    base = int(current or 0) or 8192
+    if base >= ceiling:
+        return base
+    return min(ceiling, base * 2)
+
+
+def _call_with_llm_overrides(
+    fn,
+    *args,
+    max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
+    **kwargs,
+):
+    """Invoke `fn(*args, **kwargs)`, forwarding max_tokens/reasoning_effort only if supported."""
+    extra: dict = {}
+    if max_tokens is not None or reasoning_effort is not None:
+        try:
+            params = inspect.signature(fn).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if max_tokens is not None and (has_varkw or "max_tokens" in params):
+                extra["max_tokens"] = max_tokens
+            if reasoning_effort is not None and (has_varkw or "reasoning_effort" in params):
+                extra["reasoning_effort"] = reasoning_effort
+        except (TypeError, ValueError):
+            pass
+    return fn(*args, **kwargs, **extra)
 
 
 class AgentHarness:
@@ -351,6 +392,17 @@ class AgentHarness:
         iters = 0
         tool_turns = 0
         max_tool_turns = int(self.cfg.max_tool_turns or 0) or max(3, self.cfg.max_loop_iterations * 3)  # cap runaway tool loops
+        eff_reasoning: str | None = None
+        eff_max_tokens: int | None = None
+
+        def _adapt_for_length() -> str:
+            nonlocal eff_reasoning, eff_max_tokens
+            cur_r = eff_reasoning if eff_reasoning is not None else getattr(llm_cfg, "reasoning_effort", "")
+            cur_m = eff_max_tokens if eff_max_tokens is not None else getattr(llm_cfg, "max_output_tokens", 8192)
+            eff_reasoning = _step_down_reasoning(cur_r)
+            eff_max_tokens = _bump_max_tokens(cur_m)
+            return f"reasoning_effort={eff_reasoning} max_tokens={eff_max_tokens}"
+
         while iters < self.cfg.max_loop_iterations and tool_turns < max_tool_turns:
             if self._stop:
                 await self._act(c, tid, "stopped", "shutdown requested; stopping work early", "")
@@ -361,30 +413,56 @@ class AgentHarness:
             tool_calls: list = []
             if use_tools:
                 # Native tool-calling turn (non-streaming so tool_calls are clean).
-                cr = await asyncio.to_thread(llm.chat_tools, messages, tools)
+                cr = await asyncio.to_thread(
+                    _call_with_llm_overrides,
+                    llm.chat_tools,
+                    messages,
+                    tools,
+                    max_tokens=eff_max_tokens,
+                    reasoning_effort=eff_reasoning,
+                )
                 result = cr.content or ""
                 tool_calls = cr.tool_calls or []
                 finish = getattr(llm, "last_finish_reason", "") or ""
                 if not result.strip() and not tool_calls:
                     consecutive_empty += 1
-                    await self._act(c, tid, "retry", f"empty model output (finish={finish}, streak={consecutive_empty}/3); retrying")
+                    adapt_note = ""
                     if finish == "length":
+                        adapt_note = f" ({_adapt_for_length()})"
                         messages.append(
                             {
                                 "role": "user",
                                 "content": "Your previous response hit the token limit during reasoning. Be concise and output your answer or next tool call directly.",
                             }
                         )
+                    await self._act(c, tid, "retry", f"empty model output (finish={finish}, streak={consecutive_empty}/3); retrying{adapt_note}")
                     if consecutive_empty >= 3 or attempts >= self.cfg.max_loop_iterations * 3:
                         break
                     continue
                 consecutive_empty = 0
-                await self._act(c, tid, "llm_done", f"got {len(result)} chars in {time.time()-t0:.1f}s ({len(tool_calls)} tool call(s), finish={finish})")
+                elapsed_s = time.time() - t0
+                if tool_calls:
+                    t_names = ", ".join(tc.name for tc in tool_calls)
+                    if result.strip():
+                        done_msg = f"got {len(result)} chars + {len(tool_calls)} tool call(s) ({t_names}) in {elapsed_s:.1f}s"
+                    else:
+                        done_msg = f"requested {len(tool_calls)} tool call(s) ({t_names}) in {elapsed_s:.1f}s"
+                else:
+                    done_msg = f"got {len(result)} chars in {elapsed_s:.1f}s (finish={finish})"
+                await self._act(c, tid, "llm_done", done_msg)
             else:
                 if self.cfg.stream_transcript:
-                    result = await self._llm_stream(c, tid, messages, llm=llm)
+                    result = await self._llm_stream(
+                        c, tid, messages, llm=llm, max_tokens=eff_max_tokens, reasoning_effort=eff_reasoning
+                    )
                 else:
-                    result = await asyncio.to_thread(llm.chat, messages)
+                    result = await asyncio.to_thread(
+                        _call_with_llm_overrides,
+                        llm.chat,
+                        messages,
+                        max_tokens=eff_max_tokens,
+                        reasoning_effort=eff_reasoning,
+                    )
                     if getattr(llm, "last_from_reasoning", False):
                         result = ""
                 fin = getattr(llm, "last_finish_reason", "") or ""
@@ -392,7 +470,8 @@ class AgentHarness:
                 if not (result or "").strip():
                     # Empty/truncated output: retry rather than burning a loop iteration.
                     consecutive_empty += 1
-                    await self._act(c, tid, "retry", f"empty model output (finish={fin}, streak={consecutive_empty}/3); retrying")
+                    adapt_note = f" ({_adapt_for_length()})" if fin == "length" else ""
+                    await self._act(c, tid, "retry", f"empty model output (finish={fin}, streak={consecutive_empty}/3); retrying{adapt_note}")
                     if consecutive_empty >= 3 or attempts >= self.cfg.max_loop_iterations * 3:
                         break
                     continue
@@ -459,14 +538,19 @@ class AgentHarness:
         t_fin = time.time()
         final_prompt = "Final written result now (no preamble). Output the complete, self-contained deliverable."
         final = await asyncio.to_thread(
+            _call_with_llm_overrides,
             llm.chat,
             messages + [{"role": "user", "content": final_prompt}],
+            max_tokens=eff_max_tokens,
+            reasoning_effort=eff_reasoning,
         )
         if getattr(llm, "last_from_reasoning", False):
             final = ""
         if not (final or "").strip() and not result.strip():
-            # Trim bulky tool outputs and instruct the model to skip deliberation so it doesn't
-            # exhaust max_output_tokens inside reasoning a second time.
+            # Trim bulky tool outputs, step down reasoning_effort, and bump max_tokens so
+            # the model doesn't exhaust its budget inside reasoning a second time.
+            adapt_note = _adapt_for_length()
+            await self._act(c, tid, "retry", f"finalization produced empty output; retrying ({adapt_note})")
             trimmed_msgs = [
                 (
                     {**m, "content": str(m.get("content") or "")[:3000] + "\n...[trimmed for finalization]"}
@@ -480,8 +564,11 @@ class AgentHarness:
                 "Do NOT deliberate further — output the concise, self-contained final deliverable directly now."
             )
             final = await asyncio.to_thread(
+                _call_with_llm_overrides,
                 llm.chat,
                 trimmed_msgs + [{"role": "user", "content": recovery_prompt}],
+                max_tokens=eff_max_tokens,
+                reasoning_effort=eff_reasoning,
             )
             if getattr(llm, "last_from_reasoning", False):
                 final = ""
@@ -504,7 +591,9 @@ class AgentHarness:
             if norm_q:
                 self._seen_queries.add((name, norm_q))
         elif name == "fetch_arxiv":
-            norm_id = re.sub(r"v\d+$", "", str(args.get("arxiv_id", "")).strip().lower())
+            raw_id = str(args.get("arxiv_id", "")).strip().lower()
+            norm_id = re.sub(r"^arxiv:\s*", "", raw_id)
+            norm_id = re.sub(r"v\d+$", "", norm_id).strip()
             norm_q = " ".join(str(args.get("query", "")).lower().split())
             key = ("fetch_arxiv", f"{norm_id}|{norm_q}")
             if norm_id and key in self._seen_queries:
@@ -514,6 +603,17 @@ class AgentHarness:
                     "Use a more specific `query` (e.g. 'Theorem 1') or synthesize from the excerpt already returned."
                 )
             if norm_id:
+                prior_for_id = sum(
+                    1 for tname, qval in self._seen_queries
+                    if tname == "fetch_arxiv" and qval.startswith(f"{norm_id}|")
+                )
+                if prior_for_id >= 3:
+                    log.info("task #%s [dup_guard] blocked excess fetch_arxiv(%s) (%d/3)", tid, norm_id, prior_for_id)
+                    return (
+                        f"FETCH CAP REACHED (fetch_arxiv {norm_id}): you have already fetched {prior_for_id} excerpts "
+                        "from this paper in this task. Do not fetch it again — synthesize your answer from the "
+                        "excerpts already returned."
+                    )
                 self._seen_queries.add(key)
         if name == "search_context":
             norm_q = " ".join(str(args.get("query", "")).lower().split())
@@ -579,7 +679,15 @@ class AgentHarness:
             await self._save(c, tid, "last_execute.log", saved_log, "log")
         return out
 
-    async def _llm_stream(self, c: EreborClient, tid: int, messages: list, llm=None) -> str:
+    async def _llm_stream(
+        self,
+        c: EreborClient,
+        tid: int,
+        messages: list,
+        llm=None,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+    ) -> str:
         """Stream the LLM response and push transcript deltas to the daemon near-live."""
         client = llm or self.llm
         q: queue.Queue = queue.Queue()
@@ -588,7 +696,13 @@ class AgentHarness:
 
         def _run() -> None:
             try:
-                holder["result"] = client.chat_stream(messages, on_delta=lambda d: q.put(d))
+                holder["result"] = _call_with_llm_overrides(
+                    client.chat_stream,
+                    messages,
+                    on_delta=lambda d: q.put(d),
+                    max_tokens=max_tokens,
+                    reasoning_effort=reasoning_effort,
+                )
             except BaseException as exc:  # noqa: BLE001
                 holder["error"] = exc
             finally:

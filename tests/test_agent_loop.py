@@ -232,5 +232,108 @@ def test_agent_inherits_daemon_podman_config_with_local_override():
         h.shutdown()
 
 
+def test_work_adapts_reasoning_and_max_tokens_on_finish_length():
+    from erebor.config import AgentType
+    from erebor.llm import ChatResult
+
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="x", model="qwen/qwen3.8-flash", max_output_tokens=8192, reasoning_effort="medium"),
+        agent_types=[AgentType(id="planner", name="Planner", description="d", system_prompt="p", tools=["read"])],
+        max_loop_iterations=3,
+    )
+    h = AgentHarness(cfg, name="t", workdir="/tmp/erebor-test-adapt")
+
+    seen_calls: list[tuple[str, int | None, str | None]] = []
+
+    class FakeLLM:
+        last_finish_reason = ""
+        last_from_reasoning = False
+
+        def chat_tools(self, messages, tools, *, max_tokens=None, reasoning_effort=None):
+            seen_calls.append(("chat_tools", max_tokens, reasoning_effort))
+            if len(seen_calls) == 1:
+                self.last_finish_reason = "length"
+                self.last_from_reasoning = True
+                return ChatResult(content="", tool_calls=[])
+            self.last_finish_reason = "stop"
+            self.last_from_reasoning = False
+            return ChatResult(content="Complete theorem and proof." * 12, tool_calls=[])
+
+        def chat(self, messages, *, max_tokens=None, reasoning_effort=None):
+            seen_calls.append(("chat", max_tokens, reasoning_effort))
+            self.last_finish_reason = "stop"
+            self.last_from_reasoning = False
+            if "Reply YES or NO" in messages[-1]["content"]:
+                return "YES"
+            return "Final self-contained deliverable." * 10
+
+    h.llm = FakeLLM()  # type: ignore[assignment]
+
+    class FakeCL:
+        async def tool(self, *a, **k):
+            return "{}"
+
+    try:
+        out = asyncio.run(
+            h._work(
+                FakeCL(),
+                {"id": 7, "title": "T", "description": "prove bound", "required_agent_type": "planner", "difficulty": "hard"},
+                7,
+                [],
+            )
+        )
+    finally:
+        h.shutdown()
+
+    assert "Final self-contained deliverable." in out
+    # First call used config defaults (None overrides); after finish=length empty output,
+    # second call stepped down reasoning_effort to "low" and doubled max_tokens to 16384.
+    assert seen_calls[0] == ("chat_tools", None, None)
+    assert seen_calls[1] == ("chat_tools", 16384, "low")
+    # Finalization also inherited the adapted overrides
+    assert seen_calls[-1] == ("chat", 16384, "low")
+
+
+def test_fetch_arxiv_dup_guard_and_per_paper_cap(monkeypatch):
+    from erebor.config import AgentType
+    import erebor.tools as tools_mod
+
+    calls = []
+    monkeypatch.setattr(tools_mod, "run_tool", lambda tc, ctx, args: (calls.append(args), "excerpt text")[1])
+
+    cfg = AgentConfig(
+        agent_types=[AgentType(id="research", name="R", description="d", system_prompt="p", tools=["fetch_arxiv"])],
+    )
+    h = AgentHarness(cfg, name="t", workdir="/tmp/erebor-test-fetch-cap")
+
+    class FakeCL:
+        async def tool(self, *a, **k):
+            return "{}"
+
+    task = {"id": 1, "title": "T", "description": "d", "required_agent_type": "research"}
+    try:
+        # 1st fetch succeeds
+        r1 = asyncio.run(h._run_llm_tool(FakeCL(), 1, task, "fetch_arxiv", {"arxiv_id": "arXiv:2202.13415v2", "query": "Theorem 1"}))
+        assert r1 == "excerpt text"
+        # Exact duplicate (normalized arxiv: prefix + v2 suffix) is blocked
+        r_dup = asyncio.run(h._run_llm_tool(FakeCL(), 1, task, "fetch_arxiv", {"arxiv_id": "2202.13415", "query": "theorem  1"}))
+        assert "ALREADY FETCHED" in r_dup
+        # 2nd and 3rd distinct queries on same paper succeed
+        r2 = asyncio.run(h._run_llm_tool(FakeCL(), 1, task, "fetch_arxiv", {"arxiv_id": "2202.13415", "query": "Theorem 2"}))
+        r3 = asyncio.run(h._run_llm_tool(FakeCL(), 1, task, "fetch_arxiv", {"arxiv_id": "2202.13415", "query": "Theorem 5"}))
+        assert r2 == "excerpt text" and r3 == "excerpt text"
+        # 4th distinct query on the same paper hits per-paper cap
+        r4 = asyncio.run(h._run_llm_tool(FakeCL(), 1, task, "fetch_arxiv", {"arxiv_id": "2202.13415", "query": "Section 4"}))
+        assert "FETCH CAP REACHED" in r4
+        # A different paper is unaffected
+        r_other = asyncio.run(h._run_llm_tool(FakeCL(), 1, task, "fetch_arxiv", {"arxiv_id": "2106.00170", "query": "Theorem 1"}))
+        assert r_other == "excerpt text"
+        assert len(calls) == 4
+    finally:
+        h.shutdown()
+
+
+
+
 
 
