@@ -1300,6 +1300,36 @@ class TaskStore:
             ).fetchall()
         return {int(r["task_id"]): str(r["last_ts"] or "") for r in rows}
 
+    def get_agent_claim_stats(self) -> dict[str, dict[str, Any]]:
+        """Return per-agent-name claim counts and most recent claimed task info from task_activity."""
+        import re
+
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT task_id, ts, message, detail FROM task_activity WHERE stage='claim' ORDER BY id ASC"
+            ).fetchall()
+        stats: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            msg = str(r["message"] or "")
+            idx = msg.find(" claimed task")
+            if idx <= 0:
+                continue
+            name = msg[:idx].strip()
+            if not name:
+                continue
+            m_model = re.search(r"model=([^\s\)]+)", msg)
+            entry = stats.setdefault(
+                name,
+                {"claims": 0, "last_task_id": None, "last_task_title": "", "last_ts": "", "last_model": ""},
+            )
+            entry["claims"] += 1
+            entry["last_task_id"] = int(r["task_id"])
+            entry["last_task_title"] = str(r["detail"] or "")
+            entry["last_ts"] = str(r["ts"] or "")
+            if m_model:
+                entry["last_model"] = m_model.group(1)
+        return stats
+
     def get_completed_task_durations(self) -> list[float]:
         """Estimate per-task execution durations (seconds) from claim -> result activity timestamps."""
         with self._lock:

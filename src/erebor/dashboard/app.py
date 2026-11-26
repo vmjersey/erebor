@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import html
 import json
+import math
 import time
 from pathlib import Path
 
@@ -20,6 +22,7 @@ NAV = [
     ("/", "Queue", "queue"),
     ("/agents", "Agents", "agents"),
     ("/orchestrator", "Orchestrator", "orchestrator"),
+    ("/memory", "Memory", "memory"),
     ("/run", "Run", "run"),
     ("/report", "Report", "report"),
     ("/paper", "Paper", "paper"),
@@ -91,6 +94,119 @@ def _render_md(text: str) -> str:
     if in_list:
         out.append("</ul>")
     return "\n".join(out)
+
+
+def _fmt_bytes(size: int | float | None) -> str:
+    """Format a byte count into a human-readable string (e.g. 512 B, 12.4 KB, 1.8 MB)."""
+    n = max(0.0, float(size or 0))
+    if n < 1024:
+        return f"{int(n)} B"
+    for unit in ("KB", "MB", "GB", "TB"):
+        n /= 1024.0
+        if n < 1024.0 or unit == "TB":
+            return f"{n:.1f} {unit}"
+    return f"{n:.1f} TB"
+
+
+def _rel_time(ts: str | None) -> str:
+    """Render an ISO timestamp as a concise relative time with the full ISO string on hover."""
+    raw = (ts or "").strip()
+    if not raw:
+        return "<span class='dim'>-</span>"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        secs = int((datetime.now(timezone.utc) - dt).total_seconds())
+        if secs < 0:
+            label = "just now"
+        elif secs < 60:
+            label = f"{secs}s ago"
+        elif secs < 3600:
+            label = f"{secs // 60}m ago"
+        elif secs < 86400:
+            label = f"{secs // 3600}h {(secs % 3600) // 60}m ago"
+        else:
+            label = f"{secs // 86400}d {(secs % 86400) // 3600}h ago"
+        return f"<span title='{html.escape(raw)}'>{label}</span>"
+    except (TypeError, ValueError):
+        return f"<span>{html.escape(raw[:19])}</span>"
+
+
+def _svg_donut(
+    slices: list[tuple[str, float, str, str]],
+    center_label: str = "",
+    center_sub: str = "",
+    size: int = 152,
+) -> str:
+    """Render a zero-dependency inline SVG donut chart with an adjacent legend.
+
+    Each slice is `(label, value, color, value_text)`.
+    """
+    nonzero = [(lbl, float(val), col, vtxt) for lbl, val, col, vtxt in slices if float(val) > 0]
+    total = sum(v for _, v, _, _ in nonzero)
+    r = 52.0
+    cx = cy = size / 2.0
+    circ = 2.0 * math.pi * r
+    stroke_w = 18.0
+
+    rings: list[str] = [
+        f"<circle cx='{cx:.1f}' cy='{cy:.1f}' r='{r:.1f}' fill='none' stroke='var(--surface-2)' stroke-width='{stroke_w:.1f}'/>"
+    ]
+    if total > 0:
+        offset = 0.0
+        for lbl, val, col, vtxt in nonzero:
+            frac = val / total
+            dash = max(0.0, frac * circ)
+            gap = max(0.0, circ - dash)
+            rings.append(
+                f"<circle cx='{cx:.1f}' cy='{cy:.1f}' r='{r:.1f}' fill='none' "
+                f"stroke='{col}' stroke-width='{stroke_w:.1f}' "
+                f"stroke-dasharray='{dash:.2f} {gap:.2f}' stroke-dashoffset='{-offset:.2f}' "
+                f"transform='rotate(-90 {cx:.1f} {cy:.1f})'>"
+                f"<title>{html.escape(lbl)}: {html.escape(vtxt)} ({100.0 * frac:.1f}%)</title></circle>"
+            )
+            offset += dash
+
+    center_html = (
+        f"<text x='{cx:.1f}' y='{cy - 2:.1f}' text-anchor='middle' fill='var(--ink)' "
+        f"font-size='15' font-weight='700'>{html.escape(center_label)}</text>"
+        f"<text x='{cx:.1f}' y='{cy + 15:.1f}' text-anchor='middle' fill='var(--muted)' "
+        f"font-size='10.5'>{html.escape(center_sub)}</text>"
+    )
+    svg = (
+        f"<svg class='sw-donut' width='{size}' height='{size}' viewBox='0 0 {size} {size}' "
+        f"role='img' aria-label='{html.escape(center_label or 'Chart')}'>"
+        f"{''.join(rings)}{center_html}</svg>"
+    )
+    if nonzero:
+        leg_items = "".join(
+            f"<div class='sw-legend-row'>"
+            f"<span class='sw-legend-dot' style='background:{col}'></span>"
+            f"<span class='sw-legend-lbl' title='{html.escape(lbl)}'>{html.escape(lbl)}</span>"
+            f"<span class='sw-legend-val'>{html.escape(vtxt)} "
+            f"<small class='dim'>({100.0 * val / total:.0f}%)</small></span></div>"
+            for lbl, val, col, vtxt in nonzero
+        )
+    else:
+        leg_items = "<div class='dim' style='font-style:italic'>No data yet</div>"
+    return f"<div class='sw-donut-wrap'>{svg}<div class='sw-legend'>{leg_items}</div></div>"
+
+
+def _highlight_terms(text: str, query: str) -> str:
+    """HTML-escape text and highlight query keywords (3+ chars) with <mark class='sw-hl'>."""
+    import re
+
+    escaped = html.escape(text or "")
+    terms = sorted(
+        {tok for tok in re.findall(r"[A-Za-z0-9_]{3,}", query or "")},
+        key=len,
+        reverse=True,
+    )[:12]
+    if not terms:
+        return escaped
+    pat = re.compile("(" + "|".join(re.escape(t) for t in terms) + ")", re.IGNORECASE)
+    return pat.sub(r"<mark class='sw-hl'>\1</mark>", escaped)
 
 
 def _base_html(current: str = "queue") -> str:
@@ -194,27 +310,70 @@ def _base_html(current: str = "queue") -> str:
       .pill{{display:inline-block; padding:.14rem .55rem; border-radius:999px; font-size:.76rem; font-weight:600; white-space:nowrap}}
       .ok{{color:var(--ok)}} .bad{{color:var(--bad)}} .dim{{color:var(--muted); font-weight:400}}
       .pill.ok{{background:var(--ok-bg); color:var(--ok)}} .pill.bad{{background:var(--bad-bg); color:var(--bad)}}
+      .pill.state-verified,.pill.state-answered,.pill.state-active{{background:var(--ok-bg); color:var(--ok)}}
+      .pill.state-running,.pill.state-working{{background:rgba(14,165,233,.16); color:#0284c7}}
+      html[data-theme="dark"] .pill.state-running,html[data-theme="dark"] .pill.state-working{{background:rgba(56,189,248,.18); color:#38bdf8}}
+      .pill.state-completed{{background:var(--warn-bg); color:var(--warn)}}
+      .pill.state-queued,.pill.state-idle{{background:rgba(148,163,184,.16); color:#475569}}
+      html[data-theme="dark"] .pill.state-queued,html[data-theme="dark"] .pill.state-idle{{background:rgba(148,163,184,.18); color:#cbd5e1}}
+      .pill.state-proposed{{background:rgba(99,102,241,.14); color:#4f46e5}}
+      html[data-theme="dark"] .pill.state-proposed{{background:rgba(129,140,248,.18); color:#a5b4fc}}
+      .pill.state-incomplete{{background:rgba(249,115,22,.16); color:#c2410c}}
+      html[data-theme="dark"] .pill.state-incomplete{{background:rgba(251,146,60,.18); color:#fb923c}}
+      .pill.state-failed,.pill.state-blocked,.pill.state-stuck,.pill.state-budget_exhausted{{background:var(--bad-bg); color:var(--bad)}}
+      .pill.state-removed,.pill.state-ended{{background:var(--surface-2); color:var(--muted); border:1px solid var(--border)}}
       .pill.diff-easy{{background:var(--ok-bg); color:var(--ok)}}
       .pill.diff-medium{{background:var(--warn-bg); color:var(--warn)}}
       .pill.diff-hard{{background:var(--bad-bg); color:var(--bad)}}
       .chip{{display:inline-block; padding:.12rem .5rem; border-radius:6px; font-size:.76rem; font-weight:600; background:var(--surface-2); border:1px solid var(--border); color:var(--ink)}}
       .chip-research{{border-color:#38bdf8; color:#0284c7}} .chip-planner{{border-color:#a855f7; color:#7e22ce}}
       .chip-code{{border-color:#10b981; color:#047857}} .chip-reviewer{{border-color:#f59e0b; color:#b45309}}
+      .chip-extraction{{border-color:#06b6d4; color:#0e7490}} .chip-editor{{border-color:#ec4899; color:#be185d}}
+      .chip-synthesis{{border-color:#6366f1; color:#4338ca}}
       html[data-theme="dark"] .chip-research{{color:#38bdf8}} html[data-theme="dark"] .chip-planner{{color:#c084fc}}
       html[data-theme="dark"] .chip-code{{color:#34d399}} html[data-theme="dark"] .chip-reviewer{{color:#fbbf24}}
+      html[data-theme="dark"] .chip-extraction{{color:#22d3ee}} html[data-theme="dark"] .chip-editor{{color:#f472b6}}
+      html[data-theme="dark"] .chip-synthesis{{color:#818cf8}}
       .sw-stat-value.warn{{color:var(--warn)}}
       .sw-stat-pct{{font-size:.76rem; font-weight:500; color:var(--muted); margin-left:.2rem}}
       .sw-form{{display:inline}}
-      input,select,.sw-btn{{
+      input,select,textarea,.sw-btn{{
         font:inherit; font-size:.84rem; padding:.34rem .6rem; border:1px solid var(--border);
         border-radius:8px; background:var(--surface); color:var(--ink); text-decoration:none; display:inline-block;
       }}
+      textarea{{width:100%; min-height:84px; resize:vertical; line-height:1.45}}
       .sw-btn{{cursor:pointer; font-weight:500; transition:all .15s ease}}
       .sw-btn:hover{{border-color:var(--accent); color:var(--accent); text-decoration:none}}
       .sw-btn-primary{{background:var(--accent); border-color:var(--accent); color:#fff}}
       html[data-theme="dark"] .sw-btn-primary{{color:#0b111b; font-weight:600}}
       .sw-btn-primary:hover{{opacity:.92; color:#fff}}
       html[data-theme="dark"] .sw-btn-primary:hover{{color:#0b111b}}
+      .sw-btn-danger{{color:var(--bad); border-color:rgba(239,68,68,.35)}}
+      .sw-btn-danger:hover{{background:var(--bad-bg); border-color:var(--bad); color:var(--bad)}}
+      .sw-kpi-grid{{display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:.85rem; margin-bottom:1.15rem}}
+      .sw-chart-grid{{display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:1.15rem; margin-bottom:1.15rem}}
+      .sw-donut-wrap{{display:flex; align-items:center; gap:1.25rem; flex-wrap:wrap}}
+      .sw-donut{{flex:none}}
+      .sw-legend{{flex:1; min-width:160px; display:flex; flex-direction:column; gap:.38rem; font-size:.83rem}}
+      .sw-legend-row{{display:flex; align-items:center; gap:.5rem}}
+      .sw-legend-dot{{width:10px; height:10px; border-radius:3px; flex:none}}
+      .sw-legend-lbl{{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--ink)}}
+      .sw-legend-val{{font-weight:600; white-space:nowrap}}
+      .sw-gauge{{height:6px; border-radius:999px; background:var(--surface-2); border:1px solid var(--border); overflow:hidden; margin-top:.45rem}}
+      .sw-gauge-fill{{height:100%; border-radius:999px; background:var(--accent); transition:width .3s ease}}
+      .sw-gauge-fill.warn{{background:var(--warn)}} .sw-gauge-fill.bad{{background:var(--bad)}}
+      mark.sw-hl{{background:rgba(230,183,76,.32); color:inherit; padding:0 .18rem; border-radius:4px}}
+      html[data-theme="dark"] mark.sw-hl{{background:rgba(230,183,76,.28); color:#fef08a}}
+      .sw-agent-grid{{display:grid; grid-template-columns:repeat(auto-fill, minmax(460px, 1fr)); gap:1rem; margin-bottom:1.15rem}}
+      .sw-agent-card{{margin:0; display:flex; flex-direction:column; gap:.7rem; border-left:4px solid var(--border)}}
+      .sw-agent-card.is-working{{border-left-color:var(--accent)}}
+      .sw-agent-card.is-orch{{border-left-color:var(--gold)}}
+      .sw-agent-head{{display:flex; justify-content:space-between; align-items:flex-start; gap:.5rem; flex-wrap:wrap}}
+      .sw-agent-task{{background:var(--surface-2); border:1px solid var(--border); border-radius:9px; padding:.65rem .8rem}}
+      .sw-agent-feed{{max-height:175px; overflow-y:auto; padding:.45rem .65rem; border:1px solid var(--border); border-radius:8px; background:var(--code-bg); font-size:.82rem}}
+      .sw-agent-feed .line{{padding:.28rem 0}}
+      .sw-agent-foot{{display:flex; justify-content:space-between; align-items:center; gap:.5rem; flex-wrap:wrap; font-size:.78rem; color:var(--muted); border-top:1px solid var(--border); padding-top:.5rem; margin-top:auto}}
+      @media (max-width: 560px){{ .sw-agent-grid{{grid-template-columns:1fr}} }}
       .sw-table-wrap{{overflow-x:auto; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface)}}
       .sw-layout{{display:flex; gap:1.35rem; align-items:flex-start}}
       .sw-sidebar{{flex:0 0 220px; position:sticky; top:72px}}
@@ -299,8 +458,28 @@ def _base_html(current: str = "queue") -> str:
     """
 
 
-def _end_html() -> str:
-    return """</main>
+def _end_html(auto_refresh: bool = True) -> str:
+    refresh_js = (
+        """
+        if (sel) {
+          var raw = localStorage.getItem('erebor_refresh');
+          var saved = raw === null ? 5 : (parseInt(raw, 10) || 0);
+          sel.value = String(saved);
+          applyRefresh(saved);
+          sel.addEventListener('change', function(){
+            var v = parseInt(sel.value, 10) || 0;
+            localStorage.setItem('erebor_refresh', String(v));
+            applyRefresh(v);
+          });
+        }
+        """
+        if auto_refresh
+        else """
+        if (sel) { sel.value = '0'; sel.disabled = true; sel.title = 'Auto-refresh paused on this page'; }
+        """
+    )
+    return (
+        """</main>
     <script>
       (function(){
         var btn = document.getElementById('sw-theme-btn');
@@ -326,20 +505,13 @@ def _end_html() -> str:
             }, sec * 1000);
           }
         }
-        if (sel) {
-          var raw = localStorage.getItem('erebor_refresh');
-          var saved = raw === null ? 5 : (parseInt(raw, 10) || 0);
-          sel.value = String(saved);
-          applyRefresh(saved);
-          sel.addEventListener('change', function(){
-            var v = parseInt(sel.value, 10) || 0;
-            localStorage.setItem('erebor_refresh', String(v));
-            applyRefresh(v);
-          });
-        }
+        """
+        + refresh_js
+        + """
       })();
     </script>
     </body></html>"""
+    )
 
 def _empty_row(span: int) -> str:
     return f"<tr><td colspan='{span}' class='sw-empty'>Nothing here yet</td></tr>"
@@ -384,8 +556,20 @@ def build_app(
             f"<span class='pill {scls}'>{_escape(st)}</span> {_escape(r['message'])}{extra}</div>"
         )
 
+    _SEMANTIC_STATES = {
+        "verified", "running", "completed", "queued", "proposed", "incomplete",
+        "failed", "removed", "blocked", "working", "idle", "active", "stuck",
+        "answered", "ended", "budget_exhausted",
+    }
+
     def _pill(state: str) -> str:
-        cls = "bad" if state in ("failed", "blocked") else "ok" if state in ("completed", "verified", "running", "queued") else ""
+        st = (state or "").strip().lower()
+        if st in _SEMANTIC_STATES:
+            cls = f"state-{st}"
+        elif st in ("requeued", "nudge"):
+            cls = "state-completed"
+        else:
+            cls = ""
         return f"<span class='pill {cls}'>{_escape(state)}</span>"
 
     def _diff_pill(difficulty: str) -> str:
@@ -393,17 +577,31 @@ def build_app(
         cls = f"diff-{d}" if d in ("easy", "medium", "hard") else "diff-medium"
         return f"<span class='pill {cls}'>{_escape(d)}</span>"
 
+    _AGENT_CHIP_TYPES = {"research", "planner", "code", "reviewer", "extraction", "editor", "synthesis"}
+
     def _agent_chip(agent_type: str | None) -> str:
         at = (agent_type or "").strip()
         if not at:
             return "<span class='dim'>-</span>"
-        cls = f"chip-{at.lower()}" if at.lower() in ("research", "planner", "code", "reviewer") else ""
+        cls = f"chip-{at.lower()}" if at.lower() in _AGENT_CHIP_TYPES else ""
         return f"<span class='chip {cls}'>{_escape(at)}</span>"
 
     _DIFF_ORDER = {"easy": 0, "medium": 1, "hard": 2}
 
     @app.get("/", response_class=HTMLResponse)
-    def index(request: Request, state: str = "", difficulty: str = "", ready_only: bool = False, blocked_only: bool = False, sort: str = "", order: str = "asc") -> str:
+    def index(
+        request: Request,
+        state: str = "",
+        difficulty: str = "",
+        agent_type: str = "",
+        q: str = "",
+        ready_only: bool = False,
+        blocked_only: bool = False,
+        sort: str = "",
+        order: str = "asc",
+    ) -> str:
+        from urllib.parse import urlencode
+
         stale_completed = {t.id for t in store.get_completed_unverified(older_than_seconds=60)}
         ready = {t.id for t in store.ready_queued()}
         all_tasks = store.get_tasks()
@@ -412,6 +610,16 @@ def build_app(
             tasks = [t for t in tasks if t.state == state]
         if difficulty in ("easy", "medium", "hard"):
             tasks = [t for t in tasks if (t.difficulty or "medium") == difficulty]
+        if agent_type:
+            tasks = [t for t in tasks if (t.required_agent_type or "") == agent_type]
+        q_norm = q.strip().lower()
+        if q_norm:
+            tasks = [
+                t for t in tasks
+                if q_norm in (t.title or "").lower()
+                or q_norm in (t.description or "").lower()
+                or q_norm in f"#{t.id}"
+            ]
         if state == "queued":
             if ready_only:
                 tasks = [t for t in tasks if t.id in ready]
@@ -475,8 +683,10 @@ def build_app(
             f"<td>{_state_cell(t)}</td>"
             f"<td>{_blocked_by(t)}</td>"
             f"<td>{t.requeue_count}</td>"
-            f"<td><form class='sw-form' method='post' action='/end'><input type='hidden' name='id' value='{t.id}'>"
-            f"<button class='sw-btn'>End</button></form></td></tr>"
+            f"<td><form class='sw-form' method='post' action='/end' "
+            f"onsubmit=\"return confirm('Remove task #{t.id}? This marks it as removed.')\">"
+            f"<input type='hidden' name='id' value='{t.id}'>"
+            f"<button class='sw-btn sw-btn-danger'>End</button></form></td></tr>"
             for t in tasks
         ) or _empty_row(9)
         states = sorted({t.state for t in all_tasks})
@@ -484,6 +694,12 @@ def build_app(
             f"<option value='{s}'{' selected' if s == state else ''}>{s}</option>" for s in states
         )
         sel = f"<select name='state'><option value=''>all</option>{opts}</select>"
+        seen_agents = sorted({t.required_agent_type for t in all_tasks if t.required_agent_type})
+        agent_filter_opts = "".join(
+            f"<option value='{_escape(at)}'{' selected' if at == agent_type else ''}>{_escape(at)}</option>"
+            for at in seen_agents
+        )
+        agent_sel = f"<select name='agent_type'><option value=''>all</option>{agent_filter_opts}</select>"
         sort_opts = {
             "": "(none)",
             "state": "State",
@@ -504,16 +720,20 @@ def build_app(
             for d in ("easy", "medium", "hard")
         )
         diff_sel = f"<select name='difficulty'><option value=''>all</option>{diff_opts}</select>"
+        has_filters = any((state, difficulty, agent_type, q.strip(), ready_only, blocked_only, sort))
+        clear_link = " <a href='/' class='sw-btn'>Clear</a>" if has_filters else ""
         filter_form = (
             f"<form class='sw-fields' method='get' action='/'>"
+            f"<input type='search' name='q' value='{_escape(q)}' placeholder='Search #id, title, desc...' style='min-width:170px'> "
             f"<label>State:</label>{sel} "
+            f"<label>Agent:</label>{agent_sel} "
             f"<label>Difficulty:</label>{diff_sel} "
-            f"<label>Sort by:</label><select name='sort'>{sort_sel}</select> "
-            f"<label>Order:</label><select name='order'>{order_sel}</select> "
-            f"<button class='sw-btn'>Apply</button></form>"
+            f"<label>Sort:</label><select name='sort'>{sort_sel}</select> "
+            f"<select name='order'>{order_sel}</select> "
+            f"<button class='sw-btn'>Apply</button>{clear_link}</form>"
         )
         current_filter = (
-            "all" if not state and not difficulty
+            "all" if not state and not difficulty and not agent_type and not q.strip()
             else "ready" if state == "queued" and ready_only
             else "blocked" if state == "queued" and blocked_only
             else "inqueue" if state == "queued"
@@ -526,7 +746,12 @@ def build_app(
                 qs["sort"] = sort
             if order != "asc":
                 qs["order"] = order
-            return ("?" + "&".join(f"{k}={v}" for k, v in qs.items())) if qs else ""
+            if kw:
+                if agent_type and "agent_type" not in qs:
+                    qs["agent_type"] = agent_type
+                if q.strip() and "q" not in qs:
+                    qs["q"] = q.strip()
+            return ("?" + urlencode(qs)) if qs else ""
 
         stat_defs = [
             ("all", "All", {}, len(all_tasks), "ok", "All tasks in the database across every state."),
@@ -624,42 +849,198 @@ def build_app(
         ) + _end_html()
 
     @app.get("/agents", response_class=HTMLResponse)
-    def agents(request: Request) -> str:
-        from datetime import datetime, timezone
-
+    def agents(request: Request, status: str = "") -> str:
         now = datetime.now(timezone.utc)
+        all_tasks_by_id = {t.id: t for t in store.get_tasks()}
         running_by_owner: dict[str, Any] = {}
-        for rt in store.get_tasks(["running"]):
-            if rt.lease_owner:
+        for rt in all_tasks_by_id.values():
+            if rt.state == "running" and rt.lease_owner:
                 running_by_owner[rt.lease_owner] = rt
 
-        def _current_task_cell(a) -> str:
-            rt = running_by_owner.get(a.uid)
-            if not rt:
-                return "-"
-            elapsed = ""
-            if rt.updated_at:
-                try:
-                    secs = max(0, int((now - datetime.fromisoformat(rt.updated_at)).total_seconds()))
-                    elapsed = f" <small class='dim'>({secs // 60}m{secs % 60:02d}s)</small>"
-                except (TypeError, ValueError):
-                    pass
-            return f"<a href='/task/{rt.id}'>#{rt.id} {_escape((rt.title or '')[:42])}</a> {_diff_pill(rt.difficulty)}{elapsed}"
-
+        claim_stats = store.get_agent_claim_stats()
         all_agents = store.get_agents()
-        rows = "".join(
-            f"<tr><td>{a.id}</td><td>{_escape(a.uid[:8]) or '-'}</td><td>{_escape(a.name)}</td>"
-            f"<td>{_escape(a.current_type or a.agent_type)}</td><td>{_current_task_cell(a)}</td>"
-            f"<td><code>{_escape(a.workdir or '-')}</code></td>"
-            f"<td>{_escape(a.hostname) or '-'}</td><td>{_pill(a.status)}</td><td>{a.pid or '-'}</td>"
-            f"<td>{_escape((a.created_at or '')[:19]) or '-'}</td></tr>"
-            for a in all_agents
-        ) or _empty_row(10)
+        working_cnt = sum(1 for a in all_agents if a.status == "working")
+        idle_cnt = sum(1 for a in all_agents if a.status != "working" and a.agent_type != "orchestrator")
+
+        status_filter = (status or "").strip().lower()
+        shown = all_agents
+        if status_filter == "working":
+            shown = [a for a in all_agents if a.status == "working"]
+        elif status_filter == "idle":
+            shown = [a for a in all_agents if a.status != "working" and a.agent_type != "orchestrator"]
+
+        def _sort_key(a) -> tuple[int, str, int]:
+            if a.status == "working":
+                return (0, "", a.id)
+            if a.agent_type == "orchestrator":
+                return (1, "", a.id)
+            last_ts = claim_stats.get(a.name, {}).get("last_ts") or ""
+            return (2, last_ts, -a.id)
+
+        shown = sorted(shown, key=_sort_key)
+
+        def _fmt_dur(secs: int) -> str:
+            s = max(0, int(secs))
+            if s < 60:
+                return f"{s}s"
+            if s < 3600:
+                return f"{s // 60}m {s % 60:02d}s"
+            return f"{s // 3600}h {(s % 3600) // 60:02d}m"
+
+        def _agent_card(a) -> str:
+            is_orch = a.agent_type == "orchestrator"
+            rt = running_by_owner.get(a.uid) or running_by_owner.get(a.name)
+            is_working = a.status == "working" and rt is not None
+            cstats = claim_stats.get(a.name, {})
+            claims_n = int(cstats.get("claims") or 0)
+
+            card_cls = "is-working" if is_working else ("is-orch" if is_orch else "")
+            pulse = "<span class='sw-pulse'></span>" if is_working else ""
+            role_chip = _agent_chip(a.current_type or a.agent_type)
+            claims_pill = f"<span class='pill state-queued'>{claims_n} claimed</span>" if claims_n and not is_orch else ""
+            meta_right = (
+                f"<div style='display:flex; gap:.45rem; align-items:center; flex-wrap:wrap; font-size:.78rem; color:var(--muted)'>"
+                f"{claims_pill}"
+                f"<span>PID {a.pid or '-'}</span>"
+                f"<span>&middot; {_escape(a.hostname) or '-'}</span>"
+                f"<span>&middot; <code>{_escape(a.uid[:8]) or '-'}</code></span>"
+                f"</div>"
+            )
+
+            if is_working and rt is not None:
+                elapsed_s = 0
+                if rt.updated_at:
+                    try:
+                        elapsed_s = max(0, int((now - datetime.fromisoformat(rt.updated_at)).total_seconds()))
+                    except (TypeError, ValueError):
+                        pass
+                lease_html = ""
+                if rt.lease_until:
+                    try:
+                        rem_s = int((datetime.fromisoformat(rt.lease_until) - now).total_seconds())
+                        if rem_s <= 0:
+                            lease_html = "<span class='pill bad'>lease expired</span>"
+                        elif rem_s < 45:
+                            lease_html = f"<span class='pill state-completed'>lease {_fmt_dur(rem_s)}</span>"
+                        else:
+                            lease_html = f"<span class='dim'>lease {_fmt_dur(rem_s)} left</span>"
+                    except (TypeError, ValueError):
+                        pass
+
+                tusage = store.get_task_usage(rt.id)
+                tok_tot = sum(int(u.get("tokens_in") or 0) + int(u.get("tokens_out") or 0) for u in tusage)
+                cost_tot = sum(float(u.get("cost") or 0.0) for u in tusage)
+                models = [str(u.get("model")) for u in tusage if u.get("model")]
+                model_label = models[-1] if models else (cstats.get("last_model") or "")
+                usage_bits = []
+                if model_label:
+                    usage_bits.append(f"<b>{_escape(model_label)}</b>")
+                if tok_tot > 0:
+                    usage_bits.append(f"{tok_tot:,} tok")
+                if cost_tot > 0:
+                    usage_bits.append(f"${cost_tot:.4f}")
+                usage_line = (
+                    f"<div style='font-size:.8rem; color:var(--muted); margin-top:.3rem'>{' &middot; '.join(usage_bits)}</div>"
+                    if usage_bits
+                    else ""
+                )
+
+                acts = store.get_activity(rt.id)
+                recent_acts = list(reversed(acts[-6:]))
+                if recent_acts:
+                    latest = recent_acts[0]
+                    latest_banner = (
+                        f"<div style='margin-top:.45rem; font-size:.84rem'>"
+                        f"<span class='dim'>Now:</span> {_activity_line(latest)}</div>"
+                    )
+                    older_lines = "".join(_activity_line(x) for x in recent_acts[1:])
+                    feed_html = (
+                        f"<div class='sw-agent-feed'>{older_lines}</div>"
+                        if older_lines
+                        else ""
+                    )
+                else:
+                    latest_banner = "<div class='dim' style='margin-top:.35rem; font-size:.82rem'>Claimed — waiting for first activity event...</div>"
+                    feed_html = ""
+
+                body_html = (
+                    f"<div class='sw-agent-task'>"
+                    f"<div style='display:flex; justify-content:space-between; align-items:center; gap:.5rem; flex-wrap:wrap'>"
+                    f"<div><a href='/task/{rt.id}' style='font-weight:600'>#{rt.id} {_escape(rt.title)}</a> {_diff_pill(rt.difficulty)}</div>"
+                    f"<div style='display:flex; gap:.5rem; align-items:center; font-size:.8rem'>"
+                    f"<span class='dim'>running {_fmt_dur(elapsed_s)}</span>{lease_html}</div>"
+                    f"</div>"
+                    f"{usage_line}"
+                    f"{latest_banner}"
+                    f"</div>"
+                    f"{feed_html}"
+                )
+                foot_action = f"<a href='/task/{rt.id}' class='sw-btn' style='font-size:.76rem; padding:.18rem .5rem'>Inspect task &rarr;</a>"
+            elif is_orch:
+                hb_html = _rel_time(a.last_seen) if a.last_seen else "<span class='dim'>-</span>"
+                body_html = (
+                    f"<div class='sw-agent-task'>"
+                    f"<div><b>Current action:</b> {_escape(a.status_message or 'monitoring queue')}</div>"
+                    f"<div style='font-size:.8rem; color:var(--muted); margin-top:.25rem'>Last heartbeat: {hb_html}</div>"
+                    f"</div>"
+                )
+                foot_action = "<a href='/orchestrator' class='sw-btn' style='font-size:.76rem; padding:.18rem .5rem'>Orchestrator log &rarr;</a>"
+            else:
+                last_tid = cstats.get("last_task_id")
+                last_task = all_tasks_by_id.get(last_tid) if last_tid is not None else None
+                if last_tid is not None:
+                    lt_title = (last_task.title if last_task else None) or cstats.get("last_task_title") or f"Task #{last_tid}"
+                    lt_state = _pill(last_task.state) if last_task else ""
+                    body_html = (
+                        f"<div class='sw-agent-task'>"
+                        f"<div style='font-size:.82rem; color:var(--muted)'>Idle &middot; last worked {_rel_time(cstats.get('last_ts'))}</div>"
+                        f"<div style='margin-top:.25rem'><a href='/task/{last_tid}'>#{last_tid} {_escape(lt_title)}</a> {lt_state}</div>"
+                        f"</div>"
+                    )
+                else:
+                    body_html = (
+                        "<div class='sw-agent-task'><span class='dim'>Idle &mdash; waiting for ready queued tasks</span></div>"
+                    )
+                foot_action = ""
+
+            return (
+                f"<div class='sw-card sw-agent-card {card_cls}'>"
+                f"<div class='sw-agent-head'>"
+                f"<div style='display:flex; align-items:center; gap:.45rem; flex-wrap:wrap'>"
+                f"{pulse}<b style='font-size:1rem'>{_escape(a.name)}</b> {_pill(a.status)} {role_chip}</div>"
+                f"{meta_right}</div>"
+                f"{body_html}"
+                f"<div class='sw-agent-foot'>"
+                f"<span title='{_escape(a.workdir or '')}'><code>{_escape(a.workdir or '-')}</code> &middot; registered {_rel_time(a.created_at)}</span>"
+                f"{foot_action}</div>"
+                f"</div>"
+            )
+
+        kpi_strip = (
+            f"<div class='sw-kpi-grid'>"
+            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Total Agents</div><div class='sw-stat-value'>{len(all_agents)}</div><small>registered harnesses</small></div>"
+            f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>Working</div><div class='sw-stat-value ok'>{working_cnt}</div><small>currently executing tasks</small></div>"
+            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Idle</div><div class='sw-stat-value'>{idle_cnt}</div><small>ready for work</small></div>"
+            f"<div class='sw-card sw-kpi kpi-gold' style='margin:0'><div class='sw-stat-label'>Active Leases</div><div class='sw-stat-value'>{len(running_by_owner)}</div><small>running task leases</small></div>"
+            f"</div>"
+        )
+        filter_links = (
+            f"<div class='sw-fields'>"
+            f"<a href='/agents' class='sw-btn{' sw-btn-primary' if not status_filter else ''}'>All ({len(all_agents)})</a>"
+            f"<a href='/agents?status=working' class='sw-btn{' sw-btn-primary' if status_filter == 'working' else ''}'>Working ({working_cnt})</a>"
+            f"<a href='/agents?status=idle' class='sw-btn{' sw-btn-primary' if status_filter == 'idle' else ''}'>Idle ({idle_cnt})</a>"
+            f"</div>"
+        )
+        cards_html = (
+            f"<div class='sw-agent-grid'>{''.join(_agent_card(a) for a in shown)}</div>"
+            if shown
+            else "<div class='sw-card'><p class='sw-empty'>No matching agents registered yet.</p></div>"
+        )
         return _base_html("agents") + (
-            f"<div class='sw-card'><h1>Agents <small>({len(all_agents)})</small></h1></div>"
-            f"<div class='sw-table-wrap'><table><thead>"
-            f"<tr><th>ID</th><th>UID</th><th>Name</th><th>Type</th><th>Current Task</th><th>Workdir</th><th>Host</th><th>Status</th><th>PID</th><th>Created</th></tr>"
-            f"</thead><tbody>{rows}</tbody></table></div>"
+            f"<div class='sw-card' style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:.75rem'>"
+            f"<h1 style='margin:0'>Agents <small>({len(shown)} shown)</small></h1>{filter_links}</div>"
+            f"{kpi_strip}"
+            f"{cards_html}"
         ) + _end_html()
 
     def _orch_summary() -> dict:
@@ -750,6 +1131,206 @@ def build_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    def _run_memory_search(
+        q: str,
+        k: int = 10,
+        agent_type: str = "",
+        max_distance: str = "",
+    ) -> tuple[list[dict[str, Any]], float, str | None]:
+        """Run semantic search against ChromaDB, returning (hits, elapsed_ms, error)."""
+        q_clean = (q or "").strip()
+        if not q_clean:
+            return [], 0.0, None
+        if vectors is None:
+            return [], 0.0, "Vector store is not enabled on this daemon."
+        eff_k = max(1, min(50, int(k or 10)))
+        eff_dist: float | None = None
+        if (max_distance or "").strip():
+            try:
+                eff_dist = float(max_distance)
+            except ValueError:
+                eff_dist = None
+        t0 = time.perf_counter()
+        try:
+            hits = vectors.search(
+                q_clean,
+                k=eff_k,
+                max_distance=eff_dist,
+                agent_type=(agent_type or "").strip() or None,
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return hits, elapsed_ms, None
+        except Exception as exc:  # noqa: BLE001
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return [], elapsed_ms, f"{type(exc).__name__}: {exc}"
+
+    @app.get("/memory/api")
+    def memory_api(q: str = "", k: int = 10, agent_type: str = "", max_distance: str = "") -> Response:
+        hits, elapsed_ms, err = _run_memory_search(q, k=k, agent_type=agent_type, max_distance=max_distance)
+        chunk_count = vectors.count() if vectors is not None else 0
+        payload = {
+            "ok": err is None,
+            "query": q,
+            "indexed_chunks": chunk_count,
+            "count": len(hits),
+            "elapsed_ms": round(elapsed_ms, 1),
+            "hits": hits,
+            "error": err,
+        }
+        return Response(
+            json.dumps(payload),
+            media_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/memory", response_class=HTMLResponse)
+    def memory(
+        request: Request,
+        q: str = "",
+        k: int = 10,
+        agent_type: str = "",
+        max_distance: str = "",
+    ) -> str:
+        from urllib.parse import quote_plus
+
+        verified_tasks = store.get_tasks(["verified"])
+        chunk_count = vectors.count() if vectors is not None else 0
+        default_dist = getattr(vectors, "max_distance", None) if vectors is not None else None
+        chunk_chars = getattr(vectors, "chunk_chars", 1500) if vectors is not None else 0
+        chunk_overlap = getattr(vectors, "chunk_overlap", 200) if vectors is not None else 0
+
+        kpi_strip = (
+            f"<div class='sw-kpi-grid'>"
+            f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>Indexed Chunks</div>"
+            f"<div class='sw-stat-value ok'>{chunk_count:,}</div><small>in ChromaDB vector store</small></div>"
+            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Verified Tasks</div>"
+            f"<div class='sw-stat-value'>{len(verified_tasks):,}</div><small>eligible for semantic memory</small></div>"
+            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Chunking</div>"
+            f"<div class='sw-stat-value'>{chunk_chars:,}</div><small>{chunk_overlap} char overlap</small></div>"
+            f"<div class='sw-card sw-kpi kpi-gold' style='margin:0'><div class='sw-stat-label'>Default Cutoff</div>"
+            f"<div class='sw-stat-value'>{'&le; ' + f'{default_dist:.2f}' if default_dist is not None else 'none'}</div><small>cosine distance</small></div>"
+            f"</div>"
+        )
+
+        seen_types = sorted({t.required_agent_type for t in verified_tasks if t.required_agent_type})
+        configured_types = [str(at.get("id")) for at in (store.get_agent_types() or []) if isinstance(at, dict) and at.get("id")]
+        all_types = sorted(set(seen_types) | set(configured_types) | {"research", "planner", "code", "reviewer"})
+        at_opts = "".join(
+            f"<option value='{_escape(at)}'{' selected' if at == agent_type else ''}>{_escape(at)}</option>"
+            for at in all_types
+        )
+        k_opts = "".join(
+            f"<option value='{val}'{' selected' if int(k or 10) == val else ''}>{val}</option>"
+            for val in (5, 10, 20, 50)
+        )
+        dist_choices = [
+            ("", f"Default ({default_dist:.2f})" if default_dist is not None else "Default (all)"),
+            ("0.50", "Strict (<= 0.50)"),
+            ("0.75", "Standard (<= 0.75)"),
+            ("1.00", "Relaxed (<= 1.00)"),
+            ("2.00", "All (<= 2.00)"),
+        ]
+        dist_opts = "".join(
+            f"<option value='{val}'{' selected' if val == (max_distance or '') else ''}>{lbl}</option>"
+            for val, lbl in dist_choices
+        )
+        clear_btn = " <a href='/memory' class='sw-btn'>Clear</a>" if (q.strip() or agent_type or max_distance) else ""
+        search_card = (
+            f"<div class='sw-card'>"
+            f"<form class='sw-fields' method='get' action='/memory'>"
+            f"<input type='search' name='q' value='{_escape(q)}' "
+            f"placeholder='Search verified findings, theorems, algorithms, or notation...' "
+            f"style='flex:1; min-width:260px'{' autofocus' if not q.strip() else ''}>"
+            f"<label>Agent:</label><select name='agent_type'><option value=''>all</option>{at_opts}</select>"
+            f"<label>Top K:</label><select name='k'>{k_opts}</select>"
+            f"<label>Max dist:</label><select name='max_distance'>{dist_opts}</select>"
+            f"<button class='sw-btn sw-btn-primary'>Search</button>{clear_btn}"
+            f"</form></div>"
+        )
+
+        results_html = ""
+        if q.strip():
+            hits, elapsed_ms, err = _run_memory_search(q, k=k, agent_type=agent_type, max_distance=max_distance)
+            if err:
+                results_html = (
+                    f"<div class='sw-card' style='border-left:4px solid var(--bad)'>"
+                    f"<h3 style='margin-top:0; color:var(--bad)'>Search error</h3>"
+                    f"<p>{_escape(err)}</p></div>"
+                )
+            elif not hits:
+                results_html = (
+                    f"<div class='sw-card'><p class='sw-empty'>"
+                    f"No matching chunks found for <b>{_escape(q)}</b> ({elapsed_ms:.0f} ms). "
+                    f"Try relaxing <b>Max dist</b> to <code>All (&lt;= 2.00)</code> or clearing the agent filter."
+                    f"</p></div>"
+                )
+            else:
+                hit_cards: list[str] = []
+                for idx, h in enumerate(hits, start=1):
+                    tid = h.get("task_id")
+                    title = h.get("title") or (f"Task #{tid}" if tid is not None else str(h.get("id") or "chunk"))
+                    task_link = (
+                        f"<a href='/task/{tid}' style='font-weight:600'>#{tid} {_escape(title)}</a>"
+                        if tid is not None
+                        else f"<b>{_escape(title)}</b>"
+                    )
+                    dist = h.get("distance")
+                    if dist is not None:
+                        sim_pct = max(0.0, min(100.0, (1.0 - float(dist)) * 100.0))
+                        scls = "ok" if sim_pct >= 65 else ("diff-medium" if sim_pct >= 40 else "bad")
+                        bar_cls = "ok" if sim_pct >= 65 else ("gold" if sim_pct >= 40 else "")
+                        score_html = (
+                            f"<div class='sw-hbar-wrap' style='min-width:190px'>"
+                            f"<span class='pill {scls}'>{sim_pct:.0f}% match</span>"
+                            f"<div class='sw-hbar'><div class='sw-hbar-fill {bar_cls}' style='width:{sim_pct:.1f}%'></div></div>"
+                            f"<small class='dim' title='Cosine distance (lower is closer)'>d={float(dist):.3f}</small>"
+                            f"</div>"
+                        )
+                    else:
+                        score_html = ""
+                    chunk_badge = f"<span class='pill state-queued'>chunk #{int(h.get('chunk_idx') or 0)}</span>"
+                    excerpt = _highlight_terms(str(h.get("text") or ""), q)
+                    hit_cards.append(
+                        f"<div class='sw-card'>"
+                        f"<div style='display:flex; justify-content:space-between; align-items:center; gap:.75rem; flex-wrap:wrap; margin-bottom:.65rem'>"
+                        f"<div style='display:flex; align-items:center; gap:.5rem; flex-wrap:wrap'>"
+                        f"<span class='dim'>#{idx}</span> {task_link} "
+                        f"{_agent_chip(h.get('agent_type'))} {chunk_badge}</div>"
+                        f"{score_html}</div>"
+                        f"<pre class='result' style='margin:0; max-height:320px; overflow-y:auto'>{excerpt}</pre>"
+                        f"</div>"
+                    )
+                results_html = (
+                    f"<div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:.6rem'>"
+                    f"<small>Showing <b>{len(hits)}</b> hit(s) for <code>{_escape(q)}</code> in {elapsed_ms:.0f} ms</small>"
+                    f"</div>{''.join(hit_cards)}"
+                )
+        else:
+            recent = sorted(verified_tasks, key=lambda t: t.updated_at or "", reverse=True)[:15]
+            recent_rows = "".join(
+                f"<tr><td>{t.id}</td>"
+                f"<td><a href='/task/{t.id}' style='font-weight:600'>{_escape(t.title)}</a></td>"
+                f"<td>{_agent_chip(t.required_agent_type)}</td>"
+                f"<td>{_diff_pill(t.difficulty)}</td>"
+                f"<td>{_rel_time(t.updated_at or t.created_at)}</td>"
+                f"<td><a class='sw-btn' href='/memory?q={quote_plus(t.title)}'>Find similar</a></td></tr>"
+                for t in recent
+            ) or _empty_row(6)
+            results_html = (
+                f"<div class='sw-card'><h3>Recently Verified Tasks in Memory</h3>"
+                f"<div class='sw-table-wrap'><table><thead>"
+                f"<tr><th>ID</th><th>Title</th><th>Agent</th><th>Difficulty</th><th>Verified</th><th>Action</th></tr>"
+                f"</thead><tbody>{recent_rows}</tbody></table></div></div>"
+            )
+
+        return _base_html("memory") + (
+            f"<div class='sw-card'><h1>Verified Memory Explorer</h1>"
+            f"<p class='dim'>Search the ChromaDB semantic index used by agents via <code>search_context</code>. Only orchestrator-verified tasks are indexed.</p></div>"
+            f"{kpi_strip}"
+            f"{search_card}"
+            f"{results_html}"
+        ) + _end_html(auto_refresh=False)
+
     @app.get("/run", response_class=HTMLResponse)
     def run(request: Request) -> str:
         rs = store.get_run()
@@ -757,7 +1338,8 @@ def build_app(
             "<form class='sw-form' method='post' action='/publish-report'><button class='sw-btn sw-btn-primary'>Publish report</button></form>"
         )
         end_run = "" if rs.status in ("answered", "ended", "budget_exhausted") else (
-            " <form class='sw-form' method='post' action='/end'><button class='sw-btn'>End run</button></form>"
+            " <form class='sw-form' method='post' action='/end' onsubmit=\"return confirm('End the current research run?')\">"
+            "<button class='sw-btn sw-btn-danger'>End run</button></form>"
         )
         status = _pill(rs.status)
         report_ctl = (
@@ -777,7 +1359,7 @@ def build_app(
         return _base_html("run") + (
             f"<div class='sw-card'><h1>Run {status}</h1>"
             f"<p><b>Question:</b> {_escape(rs.question or '-')}</p>"
-            f"<p><b>Started:</b> {_escape(rs.started_at or '-')}</p>"
+            f"<p><b>Started:</b> {_rel_time(rs.started_at)}</p>"
             f"<p>{publish}{end_run}{report_ctl}{paper_ctl}</p></div>"
         ) + _end_html()
 
@@ -791,14 +1373,52 @@ def build_app(
         c = store.get_counters()
         tin = int(c.get("tokens_in", 0))
         tout = int(c.get("tokens_out", 0))
+        tot_tokens = tin + tout
         cost = float(c.get("cost", 0.0)) or 0.0
+
+        max_tok = int(getattr(getattr(budget, "caps", None), "max_tokens", 0) or 0)
+        max_money = float(getattr(getattr(budget, "caps", None), "max_money", 0.0) or 0.0)
+
+        def _gauge(used: float, cap: float, unit_label: str) -> str:
+            if cap <= 0:
+                return "<small>no budget cap</small>"
+            pct = min(100.0, 100.0 * used / cap)
+            gcls = "bad" if pct >= 90 else ("warn" if pct >= 70 else "")
+            return (
+                f"<small>{unit_label} ({pct:.1f}%)</small>"
+                f"<div class='sw-gauge'><div class='sw-gauge-fill {gcls}' style='width:{pct:.1f}%'></div></div>"
+            )
+
+        kpi_cards = (
+            f"<div class='sw-kpi-grid'>"
+            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Total tokens in</div><div class='sw-stat-value'>{tin:,}</div><small>prompt / input</small></div>"
+            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Total tokens out</div><div class='sw-stat-value'>{tout:,}</div><small>completion / output</small></div>"
+            f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>Total tokens</div><div class='sw-stat-value'>{tot_tokens:,}</div>"
+            f"{_gauge(tot_tokens, max_tok, f'cap {max_tok:,}')}</div>"
+            f"<div class='sw-card sw-kpi kpi-gold' style='margin:0'><div class='sw-stat-label'>Total cost</div><div class='sw-stat-value'>${cost:.4f}</div>"
+            f"{_gauge(cost, max_money, f'cap ${max_money:.2f}')}</div>"
+            f"</div>"
+        )
+
         per = store.get_model_usage()
+        sorted_models = sorted(per.items(), key=lambda kv: -kv[1].get("cost", 0))
         max_m_cost = max((float(d.get("cost", 0.0)) for d in per.values()), default=0.0) or 1.0
+        palette = ["#38bdf8", "#e6b74c", "#4ade80", "#c084fc", "#f97316", "#f472b6", "#22d3ee"]
+        model_slices = [
+            (m, float(d.get("cost", 0.0)), palette[i % len(palette)], f"${float(d.get('cost', 0.0)):.4f}")
+            for i, (m, d) in enumerate(sorted_models)
+        ]
+        model_chart = (
+            f"<div class='sw-card'><h3>Cost Share by Model</h3>"
+            f"{_svg_donut(model_slices, f'${cost:.4f}', f'{len(sorted_models)} models')}</div>"
+            if any(v > 0 for _, v, _, _ in model_slices)
+            else ""
+        )
         model_rows = "".join(
-            f"<tr><td><b>{_escape(m)}</b></td><td>{d.get('tokens_in', 0):,}</td><td>{d.get('tokens_out', 0):,}</td>"
-            f"<td><div class='sw-hbar-wrap'><span>{d.get('cost', 0):.4f}</span>"
+            f"<tr><td><b>{_escape(m)}</b></td><td>{int(d.get('tokens_in', 0)):,}</td><td>{int(d.get('tokens_out', 0)):,}</td>"
+            f"<td><div class='sw-hbar-wrap'><span>${float(d.get('cost', 0)):.4f}</span>"
             f"<div class='sw-hbar'><div class='sw-hbar-fill gold' style='width:{min(100.0, 100.0 * float(d.get('cost', 0)) / max_m_cost):.1f}%'></div></div></div></td></tr>"
-            for m, d in sorted(per.items(), key=lambda kv: -kv[1].get("cost", 0))
+            for m, d in sorted_models
         ) or _empty_row(4)
         breakdown = (
             f"<div class='sw-card'><h3>By model</h3>"
@@ -808,13 +1428,18 @@ def build_app(
             else ""
         )
         task_by_id = {t.id: t for t in store.get_tasks()}
+
         def _task_title(tid: int) -> str:
             t = task_by_id.get(tid)
             return getattr(t, "title", "") or ""
+
         by_task_rows = store.get_usage_by_task()
+        max_t_cost = max((float(u.get("cost", 0.0)) for u in by_task_rows), default=0.0) or 1.0
         task_rows = "".join(
             f"<tr><td><a href='/task/{u['task_id']}'>#{u['task_id']} {_escape(_task_title(u['task_id']))}</a></td>"
-            f"<td>{u['tokens_in']}</td><td>{u['tokens_out']}</td><td>{u['cost']:.4f}</td></tr>"
+            f"<td>{int(u['tokens_in']):,}</td><td>{int(u['tokens_out']):,}</td>"
+            f"<td><div class='sw-hbar-wrap'><span>${float(u['cost']):.4f}</span>"
+            f"<div class='sw-hbar'><div class='sw-hbar-fill' style='width:{min(100.0, 100.0 * float(u['cost']) / max_t_cost):.1f}%'></div></div></div></td></tr>"
             for u in by_task_rows
         ) or _empty_row(4)
         by_task = (
@@ -825,9 +1450,9 @@ def build_app(
             else ""
         )
         return _base_html("usage") + (
-            f"<div class='sw-card'><h1>Usage</h1></div>"
-            f"<div class='sw-table-wrap'><table><thead><tr><th>Total tokens in</th><th>Total tokens out</th><th>Total cost</th></tr></thead>"
-            f"<tbody><tr><td>{tin}</td><td>{tout}</td><td>{cost:.4f}</td></tr></tbody></table></div>"
+            f"<div class='sw-card'><h1>Usage</h1><p class='dim'>Token consumption, budget caps, and spend breakdown by model and task.</p></div>"
+            f"{kpi_cards}"
+            f"{model_chart}"
             f"{breakdown}"
             f"{by_task}"
         ) + _end_html()
@@ -865,14 +1490,19 @@ def build_app(
             row["requeues"] += int(t.requeue_count or 0)
             row["cost"] += float(by_task_usage.get(t.id, {}).get("cost", 0.0))
 
+        max_type_cost = max((d["cost"] for d in by_type.values()), default=0.0) or 1.0
         type_rows = "".join(
-            f"<tr><td>{_escape(at)}</td><td>{d['total']}</td><td>{d['verified']}</td><td>{d['failed']}</td>"
-            f"<td>{(100.0 * d['first_pass'] / d['verified']):.0f}%</td>"
+            f"<tr><td>{_agent_chip(at) if at != '(unassigned)' else _escape(at)}</td><td>{d['total']}</td><td>{d['verified']}</td><td>{d['failed']}</td>"
+            f"<td><div class='sw-hbar-wrap'><span>{(100.0 * d['first_pass'] / d['verified']):.0f}%</span>"
+            f"<div class='sw-hbar'><div class='sw-hbar-fill ok' style='width:{100.0 * d['first_pass'] / d['verified']:.1f}%'></div></div></div></td>"
             f"<td>{(d['requeues'] / d['total']):.2f}</td>"
-            f"<td>${d['cost']:.4f}</td></tr>"
+            f"<td><div class='sw-hbar-wrap'><span>${d['cost']:.4f}</span>"
+            f"<div class='sw-hbar'><div class='sw-hbar-fill gold' style='width:{min(100.0, 100.0 * d['cost'] / max_type_cost):.1f}%'></div></div></div></td></tr>"
             if d["verified"]
-            else f"<tr><td>{_escape(at)}</td><td>{d['total']}</td><td>{d['verified']}</td><td>{d['failed']}</td>"
-            f"<td>-</td><td>{(d['requeues'] / d['total']):.2f}</td><td>${d['cost']:.4f}</td></tr>"
+            else f"<tr><td>{_agent_chip(at) if at != '(unassigned)' else _escape(at)}</td><td>{d['total']}</td><td>{d['verified']}</td><td>{d['failed']}</td>"
+            f"<td>-</td><td>{(d['requeues'] / d['total']):.2f}</td>"
+            f"<td><div class='sw-hbar-wrap'><span>${d['cost']:.4f}</span>"
+            f"<div class='sw-hbar'><div class='sw-hbar-fill gold' style='width:{min(100.0, 100.0 * d['cost'] / max_type_cost):.1f}%'></div></div></div></td></tr>"
             for at, d in sorted(by_type.items(), key=lambda kv: (-kv[1]["total"], kv[0]))
         ) or _empty_row(7)
 
@@ -941,7 +1571,7 @@ def build_app(
             if run_s >= 600 or idle_s >= 300:
                 slow_rows_list.append(
                     f"<tr><td><a href='/task/{rt.id}'>#{rt.id} {_escape(rt.title)}</a></td>"
-                    f"<td>{_escape(rt.required_agent_type or '-')}</td><td>{_diff_pill(rt.difficulty)}</td>"
+                    f"<td>{_agent_chip(rt.required_agent_type)}</td><td>{_diff_pill(rt.difficulty)}</td>"
                     f"<td>{int(run_s // 60)}m {int(run_s % 60):02d}s</td>"
                     f"<td>{int(idle_s // 60)}m {int(idle_s % 60):02d}s</td></tr>"
                 )
@@ -956,12 +1586,63 @@ def build_app(
 
         issues = store.get_recent_issues(limit=20)
         issue_rows = "".join(
-            f"<tr><td>{_escape((it.get('ts') or '')[:19])}</td>"
+            f"<tr><td>{_rel_time(it.get('ts'))}</td>"
             f"<td><a href='/task/{it['task_id']}'>#{it['task_id']} {_escape((it.get('title') or '')[:45])}</a></td>"
             f"<td>{_pill(str(it.get('kind') or ''))}</td>"
             f"<td>{_escape((it.get('note') or '')[:180])}</td></tr>"
             for it in issues
         ) or _empty_row(4)
+
+        state_palette = [
+            ("Verified", sum(1 for t in all_tasks if t.state == "verified"), "#16a34a"),
+            ("Running", sum(1 for t in all_tasks if t.state == "running"), "#0ea5e9"),
+            ("Awaiting verify", sum(1 for t in all_tasks if t.state == "completed"), "#eab308"),
+            ("Queued", sum(1 for t in all_tasks if t.state == "queued"), "#94a3b8"),
+            ("Incomplete", sum(1 for t in all_tasks if t.state == "incomplete"), "#f97316"),
+            ("Failed", sum(1 for t in all_tasks if t.state == "failed"), "#dc2626"),
+            ("Proposed", sum(1 for t in all_tasks if t.state == "proposed"), "#818cf8"),
+        ]
+        state_slices = [(lbl, float(cnt), col, str(cnt)) for lbl, cnt, col in state_palette if cnt > 0]
+        type_colors = {
+            "research": "#38bdf8", "planner": "#c084fc", "code": "#34d399",
+            "reviewer": "#fbbf24", "extraction": "#22d3ee", "editor": "#f472b6", "synthesis": "#818cf8",
+        }
+        fallback_pal = ["#38bdf8", "#e6b74c", "#4ade80", "#c084fc", "#f97316", "#f472b6", "#22d3ee"]
+        tot_type_cost = sum(d["cost"] for d in by_type.values())
+        if tot_type_cost > 0:
+            agent_slices = [
+                (
+                    at,
+                    d["cost"],
+                    type_colors.get(at.lower(), fallback_pal[i % len(fallback_pal)]),
+                    f"${d['cost']:.4f}",
+                )
+                for i, (at, d) in enumerate(sorted(by_type.items(), key=lambda kv: -kv[1]["cost"]))
+                if d["cost"] > 0
+            ]
+            agent_chart_title = "Cost by Agent Type"
+            agent_center = (f"${tot_type_cost:.4f}", "attributed")
+        else:
+            agent_slices = [
+                (
+                    at,
+                    float(d["total"]),
+                    type_colors.get(at.lower(), fallback_pal[i % len(fallback_pal)]),
+                    f"{d['total']} tasks",
+                )
+                for i, (at, d) in enumerate(sorted(by_type.items(), key=lambda kv: -kv[1]["total"]))
+                if d["total"] > 0
+            ]
+            agent_chart_title = "Tasks by Agent Type"
+            agent_center = (str(total_tasks), "tasks")
+        charts_row = (
+            f"<div class='sw-chart-grid'>"
+            f"<div class='sw-card' style='margin:0'><h3>Task State Distribution</h3>"
+            f"{_svg_donut(state_slices, str(total_tasks), 'total tasks')}</div>"
+            f"<div class='sw-card' style='margin:0'><h3>{agent_chart_title}</h3>"
+            f"{_svg_donut(agent_slices, agent_center[0], agent_center[1])}</div>"
+            f"</div>"
+        )
 
         tot_active_diff = max(1, sum(v["total"] for v in by_diff.values()))
         e_pct = 100.0 * by_diff["easy"]["total"] / tot_active_diff
@@ -980,7 +1661,7 @@ def build_app(
         )
 
         summary_cards = (
-            f"<div style='display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:.85rem; margin-bottom:1.15rem'>"
+            f"<div class='sw-kpi-grid'>"
             f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>Verification pass rate</div><div class='sw-stat-value ok'>{pass_rate:.1f}%</div><small>{len(verified_tasks)}/{judged} terminal judged</small></div>"
             f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>First-pass verified</div><div class='sw-stat-value ok'>{first_pass_rate:.1f}%</div><small>{len(first_pass)}/{len(verified_tasks)} zero-requeue</small></div>"
             f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Throughput &amp; Avg Duration</div><div class='sw-stat-value'>{verified_per_hr:.1f}/hr</div><small>avg {avg_dur_label} / task</small></div>"
@@ -991,6 +1672,7 @@ def build_app(
         return _base_html("analytics") + (
             f"<div class='sw-card'><h1>Run Analytics</h1><p class='dim'>Verification efficiency, throughput, retry rates, and cost attribution across agent types and difficulties.</p></div>"
             f"{summary_cards}"
+            f"{charts_row}"
             f"{diff_bar_card}"
             f"{slow_card}"
             f"<div class='sw-card'><h3>Performance &amp; Cost by Difficulty</h3>"
@@ -1250,15 +1932,19 @@ def build_app(
             headers={"Content-Disposition": 'attachment; filename="paper.md"'},
         )
 
+    def _safe_next(target: str) -> str:
+        t = (target or "").strip()
+        return t if (t.startswith("/") and not t.startswith("//")) else "/"
+
     @app.post("/set-priority")
-    def set_priority(id: int = Form(...), priority: int = Form(0)) -> RedirectResponse:
+    def set_priority(id: int = Form(...), priority: int = Form(0), next: str = Form("/")) -> RedirectResponse:
         store.set_priority(id, priority)
-        return RedirectResponse("/", status_code=303)
+        return RedirectResponse(_safe_next(next), status_code=303)
 
     @app.post("/edit-desc")
-    def edit_desc(id: int = Form(...), description: str = Form(...)) -> RedirectResponse:
+    def edit_desc(id: int = Form(...), description: str = Form(...), next: str = Form("/")) -> RedirectResponse:
         store.set_description(id, description)
-        return RedirectResponse("/", status_code=303)
+        return RedirectResponse(_safe_next(next), status_code=303)
 
     @app.post("/set-state")
     def set_state(id: int = Form(...), state: str = Form(...)):
@@ -1298,7 +1984,7 @@ def build_app(
 
         artefact_rows = "".join(
             f"<tr><td><a href='/task/{task_id}/artefacts/{_escape(a['name'])}'>{_escape(a['name'])}</a></td>"
-            f"<td>{a['size']} B</td><td>{_escape(a['kind'] or 'text')}</td>"
+            f"<td title='{int(a['size'] or 0):,} B'>{_fmt_bytes(a['size'])}</td><td>{_escape(a['kind'] or 'text')}</td>"
             f"<td><a href='/task/{task_id}/artefacts/{_escape(a['name'])}/download'>(download)</a></td></tr>"
             for a in artefacts
         ) or _empty_row(4)
@@ -1313,8 +1999,8 @@ def build_app(
         review_html = review_rows or "<div class='sw-empty'>no reviews yet</div>"
         tusage = store.get_task_usage(task_id)
         usage_rows = "".join(
-            f"<tr><td>{_escape(u['model'] or '(default)')}</td><td>{u['tokens_in']}</td>"
-            f"<td>{u['tokens_out']}</td><td>{u['cost']:.4f}</td></tr>"
+            f"<tr><td><b>{_escape(u['model'] or '(default)')}</b></td><td>{int(u['tokens_in']):,}</td>"
+            f"<td>{int(u['tokens_out']):,}</td><td>${float(u['cost']):.4f}</td></tr>"
             for u in tusage
         ) or "<tr><td colspan='4' class='sw-empty'>no usage recorded</td></tr>"
         usage_card = (
@@ -1324,14 +2010,48 @@ def build_app(
             if tusage
             else ""
         )
+        end_task_form = (
+            f"<form class='sw-form' method='post' action='/end' "
+            f"onsubmit=\"return confirm('Remove task #{t.id}? This marks it as removed.')\">"
+            f"<input type='hidden' name='id' value='{t.id}'>"
+            f"<button class='sw-btn sw-btn-danger'>End Task</button></form>"
+            if t.state != "removed"
+            else ""
+        )
+        manage_card = f"""
+        <details class='sw-card sw-drawer'>
+          <summary>Manage Task (Priority / Description{(' / End' if t.state != 'removed' else '')})</summary>
+          <div style='display:flex; flex-direction:column; gap:.85rem'>
+            <div class='sw-fields'>
+              <form class='sw-fields' method='post' action='/set-priority'>
+                <input type='hidden' name='id' value='{t.id}'>
+                <input type='hidden' name='next' value='/task/{t.id}'>
+                <label for='task-prio'><b>Priority:</b></label>
+                <input id='task-prio' type='number' name='priority' value='{t.priority}' style='width:90px'>
+                <button class='sw-btn'>Update priority</button>
+              </form>
+              {end_task_form}
+            </div>
+            <form method='post' action='/edit-desc' style='display:flex; flex-direction:column; gap:.5rem'>
+              <input type='hidden' name='id' value='{t.id}'>
+              <input type='hidden' name='next' value='/task/{t.id}'>
+              <label for='task-desc-edit'><b>Edit description:</b></label>
+              <textarea id='task-desc-edit' name='description' required>{_escape(t.description)}</textarea>
+              <div><button class='sw-btn sw-btn-primary'>Save description</button></div>
+            </form>
+          </div>
+        </details>
+        """
         body = _base_html("queue") + f"""
         <div class='sw-card'>
           <h1>Task #{t.id}: {_escape(t.title)}</h1>
-          <div style='display:flex; gap:.65rem; align-items:center; flex-wrap:wrap; margin-top:.4rem'>
+          <div style='display:flex; gap:.75rem; align-items:center; flex-wrap:wrap; margin-top:.4rem'>
             <span><b>State:</b> {_pill(t.state)}{state_marker}</span>
             <span><b>Agent:</b> {_agent_chip(t.required_agent_type)}</span>
             <span><b>Difficulty:</b> {_diff_pill(t.difficulty)}</span>
+            <span><b>Priority:</b> {t.priority}</span>
             <span><b>Requeues:</b> {t.requeue_count}</span>
+            <span><b>Updated:</b> {_rel_time(t.updated_at or t.created_at)}</span>
           </div>
         </div>
 
@@ -1339,6 +2059,8 @@ def build_app(
           <h3>Description</h3>
           <p>{_escape(t.description)}</p>
         </div>
+
+        {manage_card}
 
         <div class='sw-card'>
           <div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:.5rem'>
@@ -1446,7 +2168,7 @@ def build_app(
         content = path.read_text(errors="replace")
         return Response(
             content=_base_html() +
-            f"<h2>Artefact: {_escape(a['name'])} <small>({a['size']} B, {_escape(a['kind'] or 'text')})</small></h2>"
+            f"<h2>Artefact: {_escape(a['name'])} <small title='{int(a['size'] or 0):,} B'>({_fmt_bytes(a['size'])}, {_escape(a['kind'] or 'text')})</small></h2>"
             f"<pre class='result'>{_escape(content)}</pre>"
             f"<p><a href='/task/{task_id}/artefacts/{_escape(a['name'])}/download'>download</a> &middot; "
             f"<a href='/task/{task_id}'>&larr; back to task</a></p>" + _end_html(),

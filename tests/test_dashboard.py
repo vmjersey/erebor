@@ -71,12 +71,14 @@ def test_usage_page_shows_total_and_by_model_breakdown(client):
     r = tc.get("/usage")
     assert r.status_code == 200
     assert "Total tokens in" in r.text
-    assert ">1000</td>" in r.text  # total row
+    assert "1,000" in r.text  # KPI card total tokens in
+    assert "Cost Share by Model" in r.text
+    assert "<svg class='sw-donut'" in r.text
     assert "By model" in r.text
     assert "deepseek/deepseek-flash" in r.text
     assert "other/model" in r.text
     assert "700" in r.text
-    assert "0.0080" in r.text
+    assert "$0.0080" in r.text
     # sorts by cost desc: deepseek (0.008) first
     assert r.text.index("deepseek/deepseek-flash") < r.text.index("other/model")
 
@@ -385,6 +387,188 @@ def test_analytics_page_computes_verification_and_cost_metrics(client):
     assert "code" in r.text and "planner" in r.text
     assert "Performance &amp; Cost by Difficulty" in r.text
     assert "diff-easy" in r.text and "diff-medium" in r.text and "diff-hard" in r.text
+    assert "Task State Distribution" in r.text
+    assert "Cost by Agent Type" in r.text
+    assert "<svg class='sw-donut'" in r.text
+
+
+def test_queue_search_agent_filter_and_semantic_pills(client):
+    tc, store = client
+    t1 = store.add_task("Graph Benchmark", "Compare triangle counting", "code", 0, "verified", "o")
+    t2 = store.add_task("Citation Matrix", "Extract paper metadata", "extraction", 0, "running", "o")
+    t3 = store.add_task("Draft Synthesis", "Combine verified sections", "synthesis", 0, "completed", "o")
+    t4 = store.add_task("Copy Edit", "Clean up prose", "editor", 0, "queued", "o")
+
+    r = tc.get("/")
+    assert r.status_code == 200
+    assert "state-verified" in r.text
+    assert "state-running" in r.text
+    assert "state-completed" in r.text
+    assert "state-queued" in r.text
+    assert "chip-extraction" in r.text
+    assert "chip-synthesis" in r.text
+    assert "chip-editor" in r.text
+    assert "sw-btn-danger" in r.text
+    assert "confirm(" in r.text
+
+    # Search by title/description
+    rq = tc.get("/?q=triangle")
+    assert "Graph Benchmark" in rq.text
+    assert "Citation Matrix" not in rq.text
+
+    # Search by #id
+    rid = tc.get(f"/?q=%23{t2.id}")
+    assert "Citation Matrix" in rid.text
+    assert "Graph Benchmark" not in rid.text
+
+    # Filter by agent_type
+    ra = tc.get("/?agent_type=extraction")
+    assert "Citation Matrix" in ra.text
+    assert "Graph Benchmark" not in ra.text
+    assert "Clear" in ra.text
+
+
+def test_task_detail_manage_controls_and_human_sizes(tmp_path):
+    from erebor.config import BudgetConfig
+
+    store = TaskStore(tmp_path / "t.db")
+    vectors = VectorStore(tmp_path / "vs")
+    art_dir = tmp_path / "art"
+    budget = Budget(caps=BudgetConfig(max_tokens=10_000, max_money=5.0))
+    app = build_app(store, vectors, budget, artefacts_path=str(art_dir))
+    tc = TestClient(app)
+
+    t = store.add_task("BigArtefactTask", "old description", "code", 5, "queued", "o")
+    store.save_artefact(t.id, "data.txt", "x" * 2048, "text", base_dir=str(art_dir))
+
+    r = tc.get(f"/task/{t.id}")
+    assert r.status_code == 200
+    assert "Manage Task" in r.text
+    assert "2.0 KB" in r.text
+
+    # Update priority and redirect back to task page
+    rp = tc.post("/set-priority", data={"id": str(t.id), "priority": "42", "next": f"/task/{t.id}"}, follow_redirects=False)
+    assert rp.status_code == 303
+    assert rp.headers["location"] == f"/task/{t.id}"
+    assert store.get_task(t.id).priority == 42
+
+    # Update description and redirect back to task page
+    rd = tc.post("/edit-desc", data={"id": str(t.id), "description": "updated description", "next": f"/task/{t.id}"}, follow_redirects=False)
+    assert rd.status_code == 303
+    assert rd.headers["location"] == f"/task/{t.id}"
+    assert store.get_task(t.id).description == "updated description"
+
+    # Usage page shows budget gauges when caps are configured
+    store.bump_counter("tokens_in", 2500)
+    store.bump_counter("cost", 1.25)
+    ru = tc.get("/usage")
+    assert ru.status_code == 200
+    assert "cap 10,000" in ru.text
+    assert "cap $5.00" in ru.text
+    assert "sw-gauge-fill" in ru.text
+
+
+def test_agents_page_kpi_summary_and_chips(client):
+    tc, store = client
+    store.register_agent("worker-1", "extraction", pid=123, workdir="/tmp/w1", hostname="h", uid="u-1")
+    store.register_agent("worker-2", "code", pid=456, workdir="/tmp/w2", hostname="h", uid="u-2")
+
+    # worker-1 is actively running a task with activity + usage
+    t_run = store.add_task("Benchmark Solver", "run podman script", "code", 10, "queued", "o", difficulty="hard")
+    store.claim_next("u-1", ttl_seconds=240)
+    store.add_activity(t_run.id, "claim", "worker-1 claimed task [hard] (model=gpt-4o)", "Benchmark Solver")
+    store.add_activity(t_run.id, "tool", "podman/execute -> 842 chars", "")
+    store.add_activity(t_run.id, "llm_start", "writing final result via gpt-4o", "")
+    store.record_task_usage(t_run.id, "gpt-4o", 4000, 1200, 0.025)
+
+    # worker-2 is idle but previously worked on a verified task
+    t_prev = store.add_task("Prior Baseline", "lit review", "research", 5, "verified", "o")
+    store.add_activity(t_prev.id, "claim", "worker-2 claimed task [easy] (model=gpt-4o-mini)", "Prior Baseline")
+
+    r = tc.get("/agents")
+    assert r.status_code == 200
+    assert "Total Agents" in r.text
+    assert "Working" in r.text
+    assert "Idle" in r.text
+    assert "Benchmark Solver" in r.text
+    assert "writing final result via gpt-4o" in r.text
+    assert "podman/execute" in r.text
+    assert "5,200 tok" in r.text
+    assert "$0.0250" in r.text
+    assert "lease " in r.text
+    assert "Inspect task" in r.text
+    assert "Prior Baseline" in r.text
+    assert "1 claimed" in r.text
+
+    # Filter working vs idle
+    rw = tc.get("/agents?status=working")
+    assert "worker-1" in rw.text
+    assert "worker-2" not in rw.text
+
+    ri = tc.get("/agents?status=idle")
+    assert "worker-2" in ri.text
+    assert "worker-1" not in ri.text
+
+
+def test_memory_explorer_search_and_api(tmp_path):
+    def fake_embed(text: str) -> list[float]:
+        t = text.lower()
+        return [
+            1.0 if "hodge" in t else 0.0,
+            1.0 if "graph" in t else 0.0,
+            0.1,
+        ]
+
+    store = TaskStore(tmp_path / "t.db")
+    vectors = VectorStore(tmp_path / "vs", embedder=fake_embed, max_distance=0.75)
+    app = build_app(store, vectors, Budget())
+    tc = TestClient(app)
+
+    t1 = store.add_task("Hodge Obstruction", "Infinitesimal lifting", "planner", 5, "verified", "o")
+    t2 = store.add_task("Graph Triangles", "Streaming estimator", "code", 5, "verified", "o")
+    vectors.upsert(f"task-{t1.id}", "Hodge Obstruction: Gauss-Manin lifting over Artin rings.", {"task_id": t1.id, "title": t1.title, "agent_type": "planner"})
+    vectors.upsert(f"task-{t2.id}", "Graph Triangles: sub-quadratic streaming algorithm.", {"task_id": t2.id, "title": t2.title, "agent_type": "code"})
+
+    # Landing page (no query) shows KPIs, nav link, and recently verified tasks
+    r0 = tc.get("/memory")
+    assert r0.status_code == 200
+    assert "Verified Memory Explorer" in r0.text
+    assert "Indexed Chunks" in r0.text
+    assert "Recently Verified Tasks in Memory" in r0.text
+    assert "Find similar" in r0.text
+    assert "Auto-refresh paused on this page" in r0.text
+
+    # Semantic search highlights query terms and returns ranked match
+    r1 = tc.get("/memory?q=Hodge+lifting")
+    assert r1.status_code == 200
+    assert f"/task/{t1.id}" in r1.text
+    assert "Hodge Obstruction" in r1.text
+    assert "<mark class='sw-hl'>Hodge</mark>" in r1.text
+    assert "% match" in r1.text
+
+    # Agent type filter narrows results
+    r2 = tc.get("/memory?q=Hodge&agent_type=code&max_distance=2.00")
+    assert r2.status_code == 200
+    assert "Graph Triangles" in r2.text
+    assert "Hodge Obstruction" not in r2.text
+
+    # JSON API endpoint
+    api = tc.get("/memory/api?q=graph&k=5")
+    assert api.status_code == 200
+    data = api.json()
+    assert data["ok"] is True
+    assert data["indexed_chunks"] == 2
+    assert data["count"] >= 1
+    assert data["hits"][0]["task_id"] == t2.id
+
+    # Graceful handling when vector store is disabled
+    app_no_vec = build_app(store, None, Budget())
+    tc_nv = TestClient(app_no_vec)
+    r_nv = tc_nv.get("/memory?q=anything")
+    assert r_nv.status_code == 200
+    assert "Vector store is not enabled" in r_nv.text
+
+
 
 
 
