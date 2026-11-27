@@ -498,6 +498,19 @@ class AgentHarness:
                         ran_exec = True
                         wrote_since_exec = False
                 await self._execute_tool_calls(c, tid, task, result, tool_calls, messages)
+                if max_tool_turns >= 4 and tool_turns == max_tool_turns - 2:
+                    await self._act(c, tid, "nudge", f"tool-budget warning ({tool_turns}/{max_tool_turns} turns used; 2 left)")
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"TOOL BUDGET WARNING: you have used {tool_turns}/{max_tool_turns} tool turns (2 remaining). "
+                                "Stop exploratory debugging now — run at most one final verification check if needed, "
+                                "then output your complete, self-contained written deliverable (proofs, formulas, tables, "
+                                "or final code + verbatim stdout; never submit a raw debug transcript)."
+                            ),
+                        }
+                    )
                 continue  # another model turn with tool results folded in
 
             is_code_task = (task.get("required_agent_type") or "") == "code"

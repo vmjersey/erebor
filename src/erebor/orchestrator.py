@@ -594,7 +594,7 @@ class Orchestrator:
             else:
                 self._warned_skip = False
                 raw_items = await self._decompose_question(self.question)
-                items = self._apply_difficulty_curve(raw_items, existing_tasks=tasks, is_initial=True)
+                items = [self._unpack_item(it) for it in raw_items]
                 await self._create_batch(c, items, parent=None)
                 self._decomposed_question = self.question
                 mix = self._format_batch_mix(raw_items, items)
@@ -645,7 +645,7 @@ class Orchestrator:
         if not raw_items:
             await c.tool("set_children_generated", task_id=target["id"])
             return
-        items = self._apply_difficulty_curve(raw_items, existing_tasks=tasks, is_initial=False)
+        items = [self._unpack_item(it) for it in raw_items]
         await self._create_batch(c, items, parent=target["id"])
         await c.tool("set_children_generated", task_id=target["id"])
         mix = self._format_batch_mix(raw_items, items)
@@ -685,14 +685,15 @@ class Orchestrator:
                         f"Plan progress: {total}/{ceiling} tasks (easy={e}, medium={m}, hard={h}). "
                         f"Overall target across all {ceiling} tasks: ~{te} easy ({tgt.get('easy', 55)}%), "
                         f"~{tm} medium ({tgt.get('medium', 30)}%), ~{th} hard ({tgt.get('hard', 15)}%). "
-                        "Individual batches do NOT need to match this ratio — keep early waves easy-heavy "
-                        "and ramp toward medium/hard in deeper waves so the full plan converges to the overall target."
+                        "Match each task's true difficulty honestly — never label a proof, lemma, or full benchmark "
+                        "as `easy`; when more `easy` tasks are needed, design genuinely atomic `easy` building blocks."
                     )
                 else:
                     lines.append(
                         f"Current plan difficulty counts ({total} tasks): easy={e}, medium={m}, hard={h}. "
-                        f"Overall target across the full plan (not per batch): "
-                        f"~{tgt.get('easy', 55)}% easy, ~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard."
+                        f"Overall target across the full plan: "
+                        f"~{tgt.get('easy', 55)}% easy, ~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard. "
+                        "Label each task honestly by its true difficulty — never downgrade a hard proof or benchmark to `easy`."
                     )
         lines.append(f"Produce up to {per_call} dependent sub-tasks in the required format.")
         answer = await self._judge(
@@ -748,58 +749,15 @@ class Orchestrator:
         existing_tasks: list | None = None,
         is_initial: bool = False,
     ) -> list[tuple[str, str, str, set[int], str]]:
-        """Enforce a progressive difficulty curve across `max_decomposition_tasks`.
+        """Normalize unpacked items without downgrading LLM-assigned difficulties.
 
-        Early waves (< 35% of the plan) stay easy-heavy with zero `hard` tasks (and root
-        `depends_on: #0` tasks in the initial wave are capped at `easy`). Mid waves
-        (35%-65%) allow at most 1 `hard` task per batch; late waves (>= 65%) allow `hard`
-        up to the overall `[difficulty]` budget across `max_decomposition_tasks`.
+        The orchestrator LLM is prompted with the current and target difficulty distribution
+        so it designs tasks in the right mix directly rather than having hard/medium tasks
+        forcibly relabeled down to `easy`.
         """
         if not items:
             return []
-        unpacked = [self._unpack_item(it) for it in items]
-        active = [t for t in (existing_tasks or []) if t.get("state") != "removed"]
-        existing_total = len(active)
-        existing_hard = sum(1 for t in active if normalize_difficulty(t.get("difficulty")) == "hard")
-
-        tgt = self.cfg.difficulty_target or {"easy": 55, "medium": 30, "hard": 15}
-        ceiling = int(self.cfg.max_decomposition_tasks or 0) or max(60, existing_total + len(unpacked))
-        progress = existing_total / max(1, ceiling)
-        hard_budget_total = round(ceiling * int(tgt.get("hard", 15)) / 100)
-        hard_remaining = max(0, hard_budget_total - existing_hard)
-
-        if is_initial or progress < 0.35:
-            batch_hard_cap = 0
-            batch_med_cap = max(1, round(len(unpacked) * 0.30))
-        elif progress < 0.65:
-            batch_hard_cap = min(1, hard_remaining)
-            batch_med_cap = max(2, round(len(unpacked) * 0.50))
-        else:
-            batch_hard_cap = hard_remaining
-            batch_med_cap = len(unpacked)
-
-        hard_used = 0
-        med_used = 0
-        adjusted: list[tuple[str, str, str, set[int], str]] = []
-        for title, desc, atype, refs, diff in unpacked:
-            if is_initial and not refs:
-                # Root tasks at t=0 are always easy foundations.
-                diff = "easy"
-            elif diff == "hard":
-                if hard_used < batch_hard_cap:
-                    hard_used += 1
-                elif med_used < batch_med_cap:
-                    diff = "medium"
-                    med_used += 1
-                else:
-                    diff = "easy"
-            elif diff == "medium":
-                if med_used < batch_med_cap:
-                    med_used += 1
-                else:
-                    diff = "easy"
-            adjusted.append((title, desc, atype, refs, diff))
-        return adjusted
+        return [self._unpack_item(it) for it in items]
 
     async def _wire_batch_dependencies(
         self, c: EreborClient, created: list[int | None], items: list, extra_parent: int | None = None

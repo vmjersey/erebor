@@ -29,7 +29,27 @@ BUILTIN_SKILLS: dict[str, str] = {
         "SKILL: Exact Theorem & Citation Verification\n"
         "- Never quote a theorem's exact constants, hypotheses, or equation from memory or a search snippet.\n"
         "- Locate the paper's arXiv ID via `arxiv_search`, then call `fetch_arxiv(arxiv_id, query='Theorem 1')` "
-        "(or the relevant theorem/section name) to read and verify the verbatim statement directly from the paper."
+        "(or the relevant theorem/section name) to read and verify the verbatim statement directly from the paper.\n"
+        "- Explicitly verify polarity and symbol conventions verbatim (e.g. alpha = miscoverage vs 1-alpha = coverage, "
+        "<= vs >= inequality direction, and exact normalization constants) against both `fetch_arxiv` and `query_graph`."
+    ),
+    "code_rigor_check": (
+        "SKILL: Code Interface & Execution Rigor\n"
+        "- Inspect parent artefacts FIRST: before importing or calling functions from `/work/parents/task-<pid>/`, "
+        "call `read` on the parent file to verify exact function names, arguments, and return dict keys (never guess keys).\n"
+        "- Zero stubbing: never hardcode placeholder 0.0 values for requested metrics or terms; assert non-degenerate outputs.\n"
+        "- Keep total stdout compact (< 2,500 chars) by suppressing per-trial spam and printing only the clean summary "
+        "table and pass/fail assertions so nothing is truncated from the verification log.\n"
+        "- Never claim PASS if exit code != 0 or any assertion failed; report verbatim numbers from your final `execute` run."
+    ),
+    "adversarial_boundary_audit": (
+        "SKILL: Adversarial Boundary Audit\n"
+        "Before finalizing any proof, bound, or algorithm specification, test all five boundary checks:\n"
+        "1. Constant extremes: test err_t == 0 for all t and err_t == 1 for all t (catches clipping/projection slack errors).\n"
+        "2. Measurability & base case: check n=1 (F_0 = sigma(empty) forces w_1 constant) and verify no step-t quantity peeks at Y_t or R_t.\n"
+        "3. Sign & monotonicity: verify update directions stabilize coverage/width and that pre-change drift under H_0 has the right sign.\n"
+        "4. Constraints & atomic support: verify simplex/normalization constraints survive any reparametrization and test step/atomic distributions.\n"
+        "5. Term-by-term scaling: verify every factor (T, gamma, alpha, eta) in the boxed bound matches the recursion and numerical check."
     ),
 }
 

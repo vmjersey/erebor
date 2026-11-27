@@ -1248,30 +1248,20 @@ def test_requeue_escalates_task_difficulty(server_env):
     asyncio.run(_driver())
 
 
-def test_apply_difficulty_curve_ramps_from_easy_to_hard():
+def test_apply_difficulty_curve_preserves_llm_difficulties():
     cfg = EreborConfig(max_decomposition_tasks=100, difficulty_target={"easy": 55, "medium": 30, "hard": 15})
     orch = Orchestrator(cfg)
-    # LLM tries to emit 10 hard tasks in every wave
-    all_hard_initial = [
-        (f"T{i}", "desc", "planner", set() if i <= 5 else {1}, "hard")
-        for i in range(1, 11)
+    mixed = [
+        ("E1", "desc", "research", set(), "easy"),
+        ("M1", "desc", "code", {1}, "medium"),
+        ("H1", "desc", "planner", {1}, "hard"),
     ]
-    wave1 = orch._apply_difficulty_curve(all_hard_initial, existing_tasks=[], is_initial=True)
-    # Initial wave: 0 hard, root tasks (no refs) all easy, at most 3 medium
-    assert sum(1 for x in wave1 if x[4] == "hard") == 0
-    assert all(x[4] == "easy" for x in wave1[:5])
-    assert sum(1 for x in wave1 if x[4] == "medium") <= 3
+    wave1 = orch._apply_difficulty_curve(mixed, existing_tasks=[], is_initial=True)
+    assert [x[4] for x in wave1] == ["easy", "medium", "hard"]
 
-    # Mid wave (progress = 45/100): at most 1 hard task
     existing_mid = [{"state": "queued", "difficulty": "easy"}] * 45
-    all_hard_dep = [(f"M{i}", "desc", "planner", {1}, "hard") for i in range(10)]
-    wave_mid = orch._apply_difficulty_curve(all_hard_dep, existing_tasks=existing_mid, is_initial=False)
-    assert sum(1 for x in wave_mid if x[4] == "hard") == 1
-
-    # Late wave (progress = 80/100, 12 hard already exist out of 15 budget): allows only remaining 3 hard
-    existing_late = [{"state": "queued", "difficulty": "hard"}] * 12 + [{"state": "queued", "difficulty": "easy"}] * 68
-    wave_late = orch._apply_difficulty_curve(all_hard_dep, existing_tasks=existing_late, is_initial=False)
-    assert sum(1 for x in wave_late if x[4] == "hard") == 3
+    wave_mid = orch._apply_difficulty_curve(mixed, existing_tasks=existing_mid, is_initial=False)
+    assert [x[4] for x in wave_mid] == ["easy", "medium", "hard"]
 
 
 

@@ -345,6 +345,67 @@ def test_exec_log_has_failure_detection():
     assert _exec_log_has_failure("") is False
 
 
+def test_tool_budget_two_turn_warning_injected():
+    from erebor.config import AgentType
+    from erebor.llm import ChatResult, ChatToolCall
+
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="x", model="gpt-4o-mini"),
+        agent_types=[AgentType(id="planner", name="Planner", description="d", system_prompt="p", tools=["read"])],
+        max_loop_iterations=2,
+        max_tool_turns=4,
+    )
+    h = AgentHarness(cfg, name="t", workdir="/tmp/erebor-test-tool-warn")
+
+    saw_warning = []
+
+    class FakeLLM:
+        last_finish_reason = "tool_calls"
+        last_from_reasoning = False
+        turn = 0
+
+        def chat_tools(self, messages, tools, **_kw):
+            self.turn += 1
+            if any("TOOL BUDGET WARNING" in str(m.get("content", "")) for m in messages):
+                saw_warning.append(self.turn)
+                self.last_finish_reason = "stop"
+                return ChatResult(content="Complete theorem and proof." * 12, tool_calls=[])
+            return ChatResult(
+                content="",
+                tool_calls=[ChatToolCall(id=f"c{self.turn}", name="query_graph", arguments={"query": f"q{self.turn}"})],
+            )
+
+        def chat(self, messages, **_kw):
+            self.last_finish_reason = "stop"
+            self.last_from_reasoning = False
+            if "Reply YES or NO" in messages[-1]["content"]:
+                return "YES"
+            return "Final self-contained deliverable." * 10
+
+    h.llm = FakeLLM()  # type: ignore[assignment]
+
+    class FakeCL:
+        async def tool(self, *a, **k):
+            return "{}"
+
+    try:
+        out = asyncio.run(
+            h._work(
+                FakeCL(),
+                {"id": 9, "title": "T", "description": "prove", "required_agent_type": "planner", "difficulty": "hard"},
+                9,
+                [],
+            )
+        )
+    finally:
+        h.shutdown()
+
+    # With max_tool_turns=4, warning is injected after tool turn 2 (4 - 2), so turn 3 sees it
+    assert saw_warning == [3]
+    assert "Final self-contained deliverable." in out
+
+
+
 
 
 
