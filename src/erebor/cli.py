@@ -57,6 +57,8 @@ def _add_agent_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
     p.add_argument("--name", default="agent")
     p.add_argument("-n", "--count", type=int, default=1, help="number of parallel agent processes to launch (default: 1)")
     p.add_argument("--workdir", default="", help="run/identity directory (default: config workdir or process cwd)")
+    p.add_argument("--types", default="", help="comma-separated agent types this worker may claim (e.g. code,planner)")
+    p.add_argument("--difficulties", default="", help="comma-separated task difficulties this worker may claim (e.g. easy,medium)")
     p.add_argument("--log-file", default="", help="path to this agent's log file (default: agent-<name>-<uid8>.log in the working directory)")
     return p
 
@@ -201,6 +203,10 @@ def _spawn_multi_agents(args: argparse.Namespace, base_workdir: str, daemon_endp
             base, ext = os.path.splitext(args.log_file)
             worker_log = f"{base}-{idx}{ext or '.log'}"
             cmd.extend(["--log-file", worker_log])
+        if getattr(args, "types", ""):
+            cmd.extend(["--types", args.types])
+        if getattr(args, "difficulties", ""):
+            cmd.extend(["--difficulties", args.difficulties])
         proc = subprocess.Popen(cmd, start_new_session=True)
         if getattr(proc, "pid", None):
             _write_pid_file(worker_dir, proc.pid)
@@ -227,6 +233,11 @@ def agent_main(argv: list[str] | None = None) -> None:
     if args.count < 1:
         p.error("-n / --count must be >= 1")
     cfg = load_agent_config(args.config)
+    if getattr(args, "types", ""):
+        cfg.allowed_types = [t.strip().lower() for t in args.types.split(",") if t.strip()]
+    if getattr(args, "difficulties", ""):
+        from .config import normalize_difficulty
+        cfg.allowed_difficulties = [normalize_difficulty(d) for d in args.difficulties.split(",") if d.strip()]
     base_workdir = os.path.abspath(args.workdir or cfg.workdir or os.getcwd())
     if args.count > 1:
         _spawn_multi_agents(args, base_workdir, daemon_endpoint=cfg.daemon_endpoint)

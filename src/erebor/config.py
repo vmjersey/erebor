@@ -121,6 +121,7 @@ class EreborConfig:
     max_decomposition_tasks: int = 60  # ceiling for the number of sub-tasks to grow toward; 0 = unlimited
     max_decomposition_per_call: int = 15  # how many sub-tasks a single decompose/expand call returns
     max_decomposition_depth: int = 10  # max depth of the sub-task dependency tree
+    allow_early_stop: bool = True  # allow orchestrator to halt DAG expansion early once question is answered
     difficulty_target: dict[str, int] = field(default_factory=lambda: {"easy": 55, "medium": 30, "hard": 15})
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     dashboard: ServerEndpoint = field(default_factory=ServerEndpoint)
@@ -179,6 +180,8 @@ class AgentConfig:
     workdir: str = ""  # optional explicit run directory (defaults to the process cwd)
     config_dir: str = ""  # directory containing agent.toml (for resolving relative skill files)
     pricing: dict[str, tuple[float, float]] = field(default_factory=dict)  # model -> (in,out) per 1M tokens
+    allowed_types: list[str] = field(default_factory=list)  # optional role filter (empty = all types)
+    allowed_difficulties: list[str] = field(default_factory=list)  # optional difficulty filter (empty = all)
 
     def llm_for_difficulty(self, difficulty: str | None) -> LLMConfig:
         """Return the LLMConfig for a task's difficulty, falling back to the base `[llm]`."""
@@ -204,6 +207,7 @@ class OrchestratorConfig:
     max_decomposition_tasks: int = 60
     max_decomposition_per_call: int = 15
     max_decomposition_depth: int = 10
+    allow_early_stop: bool = True
     difficulty_target: dict[str, int] = field(default_factory=lambda: {"easy": 55, "medium": 30, "hard": 15})
     agent_types: list[AgentType] = field(default_factory=list)
     config_dir: str = ""
@@ -278,6 +282,7 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
     cfg.max_decomposition_tasks = int(data.get("max_decomposition_tasks", cfg.max_decomposition_tasks))
     cfg.max_decomposition_per_call = int(data.get("max_decomposition_per_call", cfg.max_decomposition_per_call))
     cfg.max_decomposition_depth = int(data.get("max_decomposition_depth", cfg.max_decomposition_depth))
+    cfg.allow_early_stop = bool(data.get("allow_early_stop", cfg.allow_early_stop))
 
     if isinstance(data.get("difficulty"), dict):
         raw_diff = data["difficulty"]
@@ -388,6 +393,7 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
     cfg.max_decomposition_tasks = int(data.get("max_decomposition_tasks", cfg.max_decomposition_tasks))
     cfg.max_decomposition_per_call = int(data.get("max_decomposition_per_call", cfg.max_decomposition_per_call))
     cfg.max_decomposition_depth = int(data.get("max_decomposition_depth", cfg.max_decomposition_depth))
+    cfg.allow_early_stop = bool(data.get("allow_early_stop", cfg.allow_early_stop))
 
     if isinstance(data.get("difficulty"), dict):
         raw_diff = data["difficulty"]
@@ -465,6 +471,10 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     cfg.tools = parse_tools(data.get("tools", {}) or {})
     cfg.daemon_endpoint = data.get("daemon_endpoint", cfg.daemon_endpoint)
     cfg.workdir = data.get("workdir", cfg.workdir)
+    cfg.allowed_types = [str(x).strip().lower() for x in (data.get("allowed_types") or []) if str(x).strip()]
+    cfg.allowed_difficulties = [
+        normalize_difficulty(str(x)) for x in (data.get("allowed_difficulties") or []) if str(x).strip()
+    ]
 
     if "pricing" in data:
         cfg.pricing = parse_pricing(data["pricing"])

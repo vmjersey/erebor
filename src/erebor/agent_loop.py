@@ -232,8 +232,123 @@ class AgentHarness:
             parts.append(f"NOTE: this is follow-up #{claimed.get('followup_depth')} of task #{claimed.get('followup_of')}.")
         return "\n\n".join(parts)
 
+    async def _download_artefact_to(self, c: EreborClient, task_id: int, name: str, dest_dir: str) -> bool:
+        """Fetch a single artefact from the daemon over MCP and write it into `dest_dir`."""
+        import base64
+
+        base_name = os.path.basename(name or "")
+        if not base_name:
+            return False
+        try:
+            resp = _loads(await c.tool("get_artefact", task_id=int(task_id), name=base_name)) or {}
+        except Exception:  # noqa: BLE001
+            return False
+        if not resp.get("ok"):
+            return False
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = os.path.join(dest_dir, base_name)
+        enc = str(resp.get("encoding") or "utf-8").lower()
+        content = resp.get("content") or ""
+        try:
+            if enc == "base64":
+                with open(dest, "wb") as fh:
+                    fh.write(base64.b64decode(content.encode("ascii")))
+            else:
+                with open(dest, "w", encoding="utf-8") as fh:
+                    fh.write(str(content))
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _stage_workspace(
+        self, c: EreborClient, tid: int, claimed: dict
+    ) -> tuple[str, dict[str, str], dict[str, float]]:
+        """Create a local worker-side staging directory for task `tid` and sync prior + parent
+        artefacts from the daemon over MCP (zero shared disk required between daemon and workers)."""
+        stage_root = os.path.join(self.workdir, "staged", f"task-{tid}")
+        os.makedirs(stage_root, exist_ok=True)
+
+        # Download prior artefacts for this task (e.g. crash recovery / partial work)
+        for aname in claimed.get("prior_artefacts") or []:
+            await self._download_artefact_to(c, tid, str(aname), stage_root)
+
+        # Snapshot initial mtimes so we only upload newly created/modified files
+        initial_mtimes: dict[str, float] = {}
+        try:
+            for fn in os.listdir(stage_root):
+                fp = os.path.join(stage_root, fn)
+                if os.path.isfile(fp):
+                    initial_mtimes[fn] = os.path.getmtime(fp)
+        except OSError:
+            pass
+
+        # Download parent dependency artefacts into read-only-mounted local subdirectories
+        local_parent_dirs: dict[str, str] = {}
+        parents_root = os.path.join(stage_root, "_parents")
+        for pid_str, pnames in (claimed.get("parent_artefacts") or {}).items():
+            if not pnames:
+                continue
+            pdir = os.path.join(parents_root, f"task-{pid_str}")
+            downloaded = 0
+            for pname in pnames:
+                if await self._download_artefact_to(c, int(pid_str), str(pname), pdir):
+                    downloaded += 1
+            if downloaded > 0:
+                local_parent_dirs[str(pid_str)] = os.path.abspath(pdir)
+
+        return os.path.abspath(stage_root), local_parent_dirs, initial_mtimes
+
+    async def _upload_staged_artefacts(
+        self, c: EreborClient, tid: int, stage_dir: str, initial_mtimes: dict[str, float]
+    ) -> None:
+        """Upload any newly created or modified files from the worker's local staging directory
+        back to the daemon via `save_artefact` over MCP."""
+        import base64
+
+        skip = {"result.md", "last_execute.log", "partial_result.md"}
+        max_bytes = 2 * 1024 * 1024
+        try:
+            entries = sorted(os.listdir(stage_dir))
+        except OSError:
+            return
+        for fn in entries:
+            if fn in skip or fn.startswith("."):
+                continue
+            fp = os.path.join(stage_dir, fn)
+            if not os.path.isfile(fp):
+                continue
+            try:
+                mtime = os.path.getmtime(fp)
+                if fn in initial_mtimes and mtime <= initial_mtimes[fn]:
+                    continue
+                if os.path.getsize(fp) > max_bytes:
+                    continue
+                raw = open(fp, "rb").read()
+            except OSError:
+                continue
+            ext = os.path.splitext(fn)[1].lower()
+            kind = (
+                "image" if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
+                else "code" if ext in (".py", ".sh", ".js", ".ts")
+                else "markdown" if ext == ".md"
+                else "text"
+            )
+            try:
+                text = raw.decode("utf-8")
+                await c.tool("save_artefact", task_id=tid, name=fn, content=text, kind=kind, encoding="utf-8")
+            except UnicodeDecodeError:
+                b64 = base64.b64encode(raw).decode("ascii")
+                await c.tool("save_artefact", task_id=tid, name=fn, content=b64, kind=kind, encoding="base64")
+            except Exception:  # noqa: BLE001
+                pass
+
     async def _run_once(self, c: EreborClient) -> bool:
-        claimed = _loads(await c.tool("claim_task", agent_id=self.agent_uid))
+        claim_kw: dict = {"agent_id": self.agent_uid}
+        if self.cfg.allowed_types:
+            claim_kw["allowed_types"] = list(self.cfg.allowed_types)
+        if self.cfg.allowed_difficulties:
+            claim_kw["allowed_difficulties"] = list(self.cfg.allowed_difficulties)
+        claimed = _loads(await c.tool("claim_task", **claim_kw))
         if not (claimed and claimed.get("claimed")):
             return False
         if claimed.get("agent_types"):
@@ -242,9 +357,11 @@ class AgentHarness:
         tid = task["id"]
         diff = normalize_difficulty(task.get("difficulty"))
         llm_client, llm_cfg = self._llm_for_task(task)
-        workdir = claimed.get("workdir")
+        workdir, local_parent_dirs, initial_mtimes = await self._stage_workspace(c, tid, claimed)
         self._current_workdir = workdir
-        self._current_parent_workdirs = dict(claimed.get("parent_workdirs") or {})
+        self._current_parent_workdirs = local_parent_dirs
+        if local_parent_dirs:
+            claimed["parent_workdirs"] = local_parent_dirs
         console(f"erebor-agent {self.name}: claimed #{tid} [{diff}] '{task['title']}' (model={llm_cfg.model} workdir={workdir})", to_log=False)
         log.info("agent %s claimed task %s [%s] model=%s (%s)", self.name, tid, diff, llm_cfg.model, task["title"])
         await self._act(c, tid, "claim", f"{self.name} claimed task [{diff}] (model={llm_cfg.model})", task["title"])
@@ -271,6 +388,7 @@ class AgentHarness:
             if not result_text.strip():
                 result_text = "(agent produced no result)"
             draft = result_text
+            await self._upload_staged_artefacts(c, tid, workdir, initial_mtimes)
             await self._save(c, tid, "result.md", result_text, "markdown")
             await self._act(c, tid, "result", f"result ready ({len(result_text)} chars, {elapsed:.1f}s)", "")
             if self._stop:

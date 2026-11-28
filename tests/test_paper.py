@@ -362,3 +362,26 @@ def test_paper_agent_loop_auto_completes_missing_sections_and_conclusion():
     assert "**Claire Voisin**" in paper
     assert "Result:*" not in paper
 
+
+def test_paper_agent_query_graph_tool(tmp_path):
+    store = TaskStore(tmp_path / "p.db")
+    t = store.add_task("Main Bound", "d", "planner", 10, "verified", "o")
+    store.ingest_kg_payload(
+        t.id,
+        {
+            "nodes": [
+                {"name": "w_i", "kind": "Symbol", "summary": "Normalized calibration weight in [0,1]"},
+                {"name": "Theorem 2", "kind": "Theorem", "summary": "P >= 1 - alpha - gap"},
+            ],
+            "edges": [
+                {"src": "Theorem 2", "src_kind": "Theorem", "relation": "USES_SYMBOL", "dst": "w_i", "dst_kind": "Symbol"}
+            ],
+        },
+    )
+    loop = PaperAgentLoop(SAMPLE_REPORT, question="Q?", store=store, artefacts_path=str(tmp_path))
+    out = json.loads(loop._dispatch_tool("query_graph", {"query": "Theorem 2", "kind": "Theorem"}))
+    assert out["count"] == 1
+    assert out["nodes"][0]["name"] == "Theorem 2"
+    assert out["nodes"][0]["outgoing"][0]["target"] == "w_i"
+
+

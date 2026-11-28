@@ -674,3 +674,26 @@ def test_store_reusable_helpers_start_run_report_and_usage(tmp_path):
     assert rs_final.final_report.index("## High") < rs_final.final_report.index("## Low")
 
 
+def test_claim_next_filters_by_types_and_difficulties(tmp_path):
+    store = TaskStore(tmp_path / "filter.db")
+    t_res_easy = store.add_task("Lit", "d", "research", 50, "queued", "o", difficulty="easy")
+    t_code_hard = store.add_task("Bench", "d", "code", 100, "queued", "o", difficulty="hard")
+    t_plan_med = store.add_task("Proof", "d", "planner", 80, "queued", "o", difficulty="medium")
+
+    # Worker restricted to research/reviewer only claims t_res_easy despite lower priority
+    got1 = store.claim_next("w-laptop", allowed_types=["research", "reviewer"])
+    assert got1 is not None and got1[0].id == t_res_easy.id
+
+    # Worker restricted to easy/medium only claims t_plan_med (skips higher-priority hard task)
+    got2 = store.claim_next("w-local", allowed_difficulties=["easy", "medium"])
+    assert got2 is not None and got2[0].id == t_plan_med.id
+
+    # Worker restricted to research + hard finds nothing left
+    assert store.claim_next("w-none", allowed_types=["research"], allowed_difficulties=["hard"]) is None
+
+    # Worker restricted to code + hard claims t_code_hard
+    got3 = store.claim_next("w-gpu", allowed_types=["code"], allowed_difficulties=["hard"])
+    assert got3 is not None and got3[0].id == t_code_hard.id
+
+
+

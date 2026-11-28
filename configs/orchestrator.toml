@@ -17,10 +17,11 @@ max_followup_depth = 5
 escalate_on_requeue = true
 
 # Decomposition: grow the research question into a dependency tree toward this ceiling,
-# adding up to ~per_call sub-tasks each expand step (until the depth cap).
+# adding up to ~per_call sub-tasks each expand step (until the depth cap or early-stop).
 max_decomposition_tasks = 60
 max_decomposition_per_call = 15
 max_decomposition_depth = 10
+allow_early_stop = true
 
 [llm]
 api_key = ""            # set your API key

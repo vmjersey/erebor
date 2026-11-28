@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160" width="640" height="160" role="img" aria-label="Erebor Automated Research Platform">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f1722"/>
+      <stop offset="100%" stop-color="#1c2738"/>
+    </linearGradient>
+    <linearGradient id="goldGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f6d57a"/>
+      <stop offset="55%" stop-color="#d4a035"/>
+      <stop offset="100%" stop-color="#9e6d16"/>
+    </linearGradient>
+    <linearGradient id="gemGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="45%" stop-color="#bfe9ff"/>
+      <stop offset="100%" stop-color="#38a5f0"/>
+    </linearGradient>
+    <linearGradient id="mtnLight" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3a4a63"/>
+      <stop offset="100%" stop-color="#1b2535"/>
+    </linearGradient>
+    <linearGradient id="mtnDark" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#253145"/>
+      <stop offset="100%" stop-color="#111824"/>
+    </linearGradient>
+    <filter id="gemGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect x="2" y="2" width="636" height="156" rx="14" fill="url(#bgGrad)" stroke="url(#goldGrad)" stroke-width="2"/>
+  <rect x="8" y="8" width="624" height="144" rx="10" fill="none" stroke="#d4a035" stroke-opacity="0.25" stroke-width="1"/>
+
+  <!-- Subtle Dwarven geometric corner accents -->
+  <path d="M20 28 L20 20 L28 20 M612 20 L620 20 L620 28 M20 132 L20 140 L28 140 M612 140 L620 140 L620 132" fill="none" stroke="url(#goldGrad)" stroke-width="1.5" opacity="0.7"/>
+
+  <!-- Emblem: The Lonely Mountain + Dwarven Gate + Arkenstone -->
+  <g transform="translate(28, 16)">
+    <!-- Circular crest ring -->
+    <circle cx="64" cy="64" r="56" fill="#0c121b" stroke="url(#goldGrad)" stroke-width="2.2"/>
+    <circle cx="64" cy="64" r="50" fill="none" stroke="#d4a035" stroke-opacity="0.35" stroke-width="1" stroke-dasharray="3 3"/>
+
+    <!-- Stars above the peak -->
+    <circle cx="40" cy="30" r="1.2" fill="#f6d57a" opacity="0.85"/>
+    <circle cx="88" cy="28" r="1.4" fill="#f6d57a" opacity="0.9"/>
+    <circle cx="96" cy="40" r="1.0" fill="#bfe9ff" opacity="0.7"/>
+
+    <!-- Lonely Mountain silhouette (faceted dwarven angular geometry) -->
+    <polygon points="18,96 44,50 64,22 84,50 110,96" fill="url(#mtnLight)" stroke="url(#goldGrad)" stroke-width="1.4" stroke-linejoin="miter"/>
+    <!-- Right shadow facet -->
+    <polygon points="64,22 84,50 110,96 64,96" fill="url(#mtnDark)" opacity="0.85"/>
+    <!-- Left ridge highlight -->
+    <polygon points="64,22 50,52 64,62" fill="#526785" opacity="0.5"/>
+
+    <!-- Stepped Dwarven Gate / Hall entrance -->
+    <polygon points="48,96 48,74 56,66 72,66 80,74 80,96" fill="#0b1018" stroke="url(#goldGrad)" stroke-width="1.5"/>
+    <line x1="56" y1="96" x2="56" y2="72" stroke="#d4a035" stroke-opacity="0.55" stroke-width="1"/>
+    <line x1="72" y1="96" x2="72" y2="72" stroke="#d4a035" stroke-opacity="0.55" stroke-width="1"/>
+
+    <!-- Glowing Arkenstone (Heart of the Mountain) floating inside the gate -->
+    <polygon points="64,71 71,81 64,91 57,81" fill="url(#gemGrad)" filter="url(#gemGlow)"/>
+    <polygon points="64,71 68,81 64,91" fill="#ffffff" opacity="0.55"/>
+
+    <!-- Dwarven Crown / 7-point forge spark above the peak -->
+    <path d="M56,18 L60,13 L64,17 L68,13 L72,18" fill="none" stroke="url(#goldGrad)" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter"/>
+
+    <!-- Base bar -->
+    <line x1="20" y1="96" x2="108" y2="96" stroke="url(#goldGrad)" stroke-width="2"/>
+  </g>
+
+  <!-- Wordmark -->
+  <g transform="translate(174, 0)">
+    <text x="0" y="84" font-family="Georgia, 'Times New Roman', serif" font-size="56" font-weight="700" letter-spacing="10" fill="url(#goldGrad)">EREBOR</text>
+    <!-- Angular dwarven divider rule -->
+    <line x1="2" y1="98" x2="386" y2="98" stroke="url(#goldGrad)" stroke-width="1.4" opacity="0.85"/>
+    <polygon points="392,98 398,94 404,98 398,102" fill="url(#gemGrad)"/>
+    <text x="2" y="122" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="600" letter-spacing="3.5" fill="#cbd6e6">AUTOMATED RESEARCH FACTORY</text>
+  </g>
+</svg>

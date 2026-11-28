@@ -7,6 +7,9 @@ max_loop_iterations = 10
 max_tool_turns = 30     # 0 = auto (max_loop_iterations * 3)
 stream_transcript = true
 daemon_endpoint = "http://127.0.0.1:8000/mcp"
+# Optional specialization filters (empty / omitted = claim any task):
+# allowed_types = ["code", "planner"]
+# allowed_difficulties = ["easy", "medium"]
 
 # ---------------------------------------------------------------------------
 # Tools available to agents. Each agent type picks from these via its

@@ -405,6 +405,62 @@ def test_tool_budget_two_turn_warning_injected():
     assert "Final self-contained deliverable." in out
 
 
+def test_zero_shared_disk_artefact_staging_and_upload(tmp_path):
+    from erebor.llm import Budget
+    from erebor.mcp_server import EreborServer
+    from erebor.store.db import TaskStore
+
+    daemon_art = tmp_path / "daemon_artefacts"
+    worker_dir = tmp_path / "remote_worker"
+    store = TaskStore(tmp_path / "d.db")
+    srv = EreborServer(store, None, Budget(), artefacts_path=str(daemon_art))
+
+    # Parent task #1 on daemon has a Python module artefact
+    p = store.add_task("Parent Mod", "d", "code", 10, "verified", "o")
+    store.save_artefact(p.id, "helper.py", "VAL = 42\n", "code", base_dir=str(daemon_art))
+
+    # Child task #2 depends on #1 and has a prior partial file
+    ch = store.add_task("Child Task", "d", "code", 10, "queued", "o")
+    store.add_dependencies(ch.id, [p.id])
+    store.save_artefact(ch.id, "notes.txt", "prior note", "text", base_dir=str(daemon_art))
+
+    tools = srv.server._tool_manager._tools
+
+    class DirectMCPClient:
+        async def tool(self, tool_name, **kw):
+            return tools[tool_name].fn(**kw)
+
+    h = AgentHarness(AgentConfig(), name="remote-1", workdir=str(worker_dir))
+    try:
+        async def _go():
+            c = DirectMCPClient()
+            claimed = json.loads(await c.tool("claim_task", agent_id=h.agent_uid))
+            assert claimed["claimed"] is True
+            assert claimed["parent_artefacts"][str(p.id)] == ["helper.py"]
+
+            stage_dir, parent_dirs, mtimes = await h._stage_workspace(c, ch.id, claimed)
+            # Worker staged files locally inside worker_dir, NOT daemon_art
+            assert str(worker_dir) in stage_dir
+            assert (Path(stage_dir) / "notes.txt").read_text() == "prior note"
+            assert (Path(parent_dirs[str(p.id)]) / "helper.py").read_text() == "VAL = 42\n"
+
+            # Worker writes a new Python file + binary PNG in its local stage_dir
+            (Path(stage_dir) / "run.py").write_text("print(42)\n")
+            (Path(stage_dir) / "plot.png").write_bytes(b"\x89PNG\r\n\x1a\nFAKE")
+
+            await h._upload_staged_artefacts(c, ch.id, stage_dir, mtimes)
+
+        from pathlib import Path
+        asyncio.run(_go())
+    finally:
+        h.shutdown()
+
+    # Daemon received both text and binary artefacts over MCP!
+    assert (daemon_art / f"task-{ch.id}" / "run.py").read_text() == "print(42)\n"
+    assert (daemon_art / f"task-{ch.id}" / "plot.png").read_bytes() == b"\x89PNG\r\n\x1a\nFAKE"
+
+
+
 
 
 

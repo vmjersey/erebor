@@ -30,10 +30,10 @@ Your goal is to transform a multi-agent research and algorithmic-innovation run 
 
 Follow this 4-stage workflow using your tools:
 1. EXPLORE & OUTLINE:
-   - Inspect available verified tasks and report sections using `list_verified_tasks`, `search_context`, or `read_report_section`.
+   - Inspect available verified tasks, canonical Knowledge Graph entities (`Symbol`, `Theorem`, `Assumption`, `Algorithm`, `Citation`), and report sections using `list_verified_tasks`, `query_graph`, `search_context`, or `read_report_section`.
    - Call `set_outline` with a scholarly title, a 150-250 word abstract, and a focused list of 5 to 7 ordered section headings ending with "Conclusion" (e.g., Introduction & Contribution Statement, Prior Art & Baseline Bottlenecks, Proposed Algorithm / Novel Construction, Theoretical & Complexity Analysis, Experimental Evaluation & Baseline Comparison, Conclusion). Do NOT include a computational section unless the run produced substantive algorithmic benchmarks or counterexample searches.
 2. DRAFT SECTION-BY-SECTION:
-   - Read full task results and artefacts as needed using `read_task_result`, `read_artefact`, and `read_report_section`.
+   - Read full task results, canonical KG definitions, and artefacts as needed using `read_task_result`, `query_graph`, `read_artefact`, and `read_report_section` so notation, theorem statements, and citations stay strictly consistent across every section.
    - If any citation is incomplete or needs bibliographic verification, query `arxiv_search` or `web_search`.
    - Draft every planned section in the outline using `write_section(heading, content)` (500-1000 words per section, without repeating the section's `## Heading` at the top of `content`). Clearly present any novel algorithms, pseudocode, formal constructions, complexity analyses, LaTeX formulas ($...$ and $$...$$), and head-to-head baseline comparison tables produced by the swarm, while OMITTING trivial arithmetic scripts, closed-form formula evaluations (e.g. binomial identities), or toy enumerations that add bulk without substance.
    - Compile the deduplicated bibliography using `set_references`.
@@ -526,6 +526,25 @@ PAPER_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "query_graph",
+            "description": (
+                "Query the verified Research Knowledge Graph for canonical symbols, theorems, assumptions, "
+                "algorithms, experiments, citations, and their 1-hop typed relations."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Optional keyword/symbol filter."},
+                    "kind": {"type": "string", "description": "Optional kind: Symbol, Theorem, Algorithm, Assumption, Experiment, Citation."},
+                    "limit": {"type": "integer", "description": "Max entities to return (default 20)."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "read_report_section",
             "description": "Search and read sections from the final report matching a heading or topic keyword.",
             "parameters": {
@@ -849,6 +868,16 @@ class PaperAgentLoop:
                         hits.append(item)
                 self._emit("search_context", f"Query '{query[:50]}' -> {len(hits[:k])} hit(s)")
                 return json.dumps({"query": query, "results": hits[:k]})
+
+            if name == "query_graph":
+                query = str(args.get("query") or "").strip()
+                kind = str(args.get("kind") or "").strip()
+                limit = int(args.get("limit") or 20)
+                if self.store is None or not hasattr(self.store, "query_kg"):
+                    return json.dumps({"count": 0, "nodes": []})
+                res = self.store.query_kg(query=query, kind=kind, limit=limit)
+                self._emit("query_graph", f"KG query '{query[:40]}' (kind={kind or 'all'}) -> {res.get('count', 0)} node(s)")
+                return json.dumps(res, default=str)[:8000]
 
             if name == "read_report_section":
                 query = str(args.get("query") or "").strip().lower()

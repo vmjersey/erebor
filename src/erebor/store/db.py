@@ -848,14 +848,27 @@ class TaskStore:
         """Queued tasks whose depends_on parents are all verified (claimable)."""
         return [t for t in self.get_tasks(["queued"]) if self.dependencies_satisfied(t.id)]
 
-    def claim_next(self, agent_id: str, ttl_seconds: float = 240.0) -> tuple[Task, str] | None:
+    def claim_next(
+        self,
+        agent_id: str,
+        ttl_seconds: float = 240.0,
+        allowed_types: Iterable[str] | None = None,
+        allowed_difficulties: Iterable[str] | None = None,
+    ) -> tuple[Task, str] | None:
         """Claim the highest-priority task an agent can work:
         a dependency-ready `queued` task, or a `running` task whose lease has lapsed
-        (crash recovery/adoption). Returns (task, prior_state)."""
+        (crash recovery/adoption). Optionally filtered by `allowed_types` and
+        `allowed_difficulties`. Returns (task, prior_state)."""
+        type_set = {str(x).strip().lower() for x in (allowed_types or []) if str(x).strip()}
+        diff_set = {normalize_difficulty(str(x)) for x in (allowed_difficulties or []) if str(x).strip()}
         with self._lock:
             queued = self.ready_queued()
             expired = [t for t in self.get_tasks(["running"]) if self.lease_expired(t.lease_until)]
             candidates = queued + expired
+            if type_set:
+                candidates = [t for t in candidates if (t.required_agent_type or "research").strip().lower() in type_set]
+            if diff_set:
+                candidates = [t for t in candidates if normalize_difficulty(t.difficulty) in diff_set]
             if not candidates:
                 return None
             candidates.sort(key=lambda t: (-t.priority, t.id))
@@ -1069,15 +1082,19 @@ class TaskStore:
         return "".join(r["delta"] for r in rows)
 
     # ---- artefacts ----
-    def save_artefact(self, task_id: int, name: str, content: str, kind: str, base_dir: str = ".", mime: str = "") -> dict:
-        """Write `content` to {base_dir}/task-{task_id}/{name} and register an artefact row."""
+    def save_artefact(self, task_id: int, name: str, content: str | bytes, kind: str, base_dir: str = ".", mime: str = "") -> dict:
+        """Write `content` (text or binary bytes) to {base_dir}/task-{task_id}/{name} and register an artefact row."""
         name = os.path.basename(name) or f"artefact-{name}"
         relpath = os.path.join(f"task-{task_id}", name)
         full = os.path.join(base_dir, relpath)
         os.makedirs(os.path.dirname(full), exist_ok=True)
-        data = content if isinstance(content, str) else str(content)
-        with open(full, "w", encoding="utf-8") as fh:
-            fh.write(data)
+        if isinstance(content, (bytes, bytearray)):
+            with open(full, "wb") as fh:
+                fh.write(bytes(content))
+        else:
+            data = content if isinstance(content, str) else str(content)
+            with open(full, "w", encoding="utf-8") as fh:
+                fh.write(data)
         size = os.path.getsize(full)
         if not mime:
             mime = _guess_mime(name, kind)

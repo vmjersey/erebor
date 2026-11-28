@@ -1264,6 +1264,88 @@ def test_apply_difficulty_curve_preserves_llm_difficulties():
     assert [x[4] for x in wave_mid] == ["easy", "medium", "hard"]
 
 
+def test_orchestrator_uses_kg_in_verify_and_expand():
+    cfg = EreborConfig(max_decomposition_tasks=60)
+    orch = Orchestrator(cfg)
+    orch.question = "Test research question"
+    seen_prompts: list[str] = []
+
+    class FakeLLM:
+        last_from_reasoning = False
+
+        def chat(self, messages):
+            seen_prompts.append(messages[-1]["content"])
+            if "DESCRIPTION:" in messages[-1]["content"]:
+                return "VERIFIED: matches canonical symbols"
+            return "research | easy | Follow-up | Check gap | depends_on: #0"
+
+    orch.llm = FakeLLM()  # type: ignore[assignment]
+    kg_summary = "- [Symbol] w_i: calibration weight in [0, 1] [ASSUMES->Fixed Weights]"
+
+    async def _go():
+        v = await orch._verify(
+            {"id": 1, "title": "Proof", "description": "prove bound", "result": "Detailed proof using w_i in [0,1]." * 3},
+            kg_context=kg_summary,
+        )
+        assert v[0] == "verified"
+        items = await orch._expand_topic(
+            {"id": 1, "title": "Proof", "description": "prove bound", "result": "done"},
+            per_call=3,
+            kg_context=kg_summary,
+        )
+        assert len(items) == 1
+
+    asyncio.run(_go())
+    assert "CANONICAL KNOWLEDGE GRAPH" in seen_prompts[0]
+    assert "calibration weight in [0, 1]" in seen_prompts[0]
+    assert "Verified Knowledge Graph entities" in seen_prompts[1]
+    assert "calibration weight in [0, 1]" in seen_prompts[1]
+
+
+def test_orchestrator_early_stop_halts_expansion():
+    import json
+
+    cfg = EreborConfig(max_decomposition_tasks=60, allow_early_stop=True)
+    orch = Orchestrator(cfg)
+    orch.question = "Test question"
+
+    class FakeLLM:
+        last_from_reasoning = False
+
+        def chat(self, messages):
+            return "YES"
+
+    orch.llm = FakeLLM()  # type: ignore[assignment]
+
+    class FakeClient:
+        async def tool(self, name, **kw):
+            if name == "get_task_detail":
+                tid = kw["task_id"]
+                return json.dumps({"task": {"id": tid, "title": f"T{tid}", "result": f"Verified result {tid}"}})
+            if name == "query_graph":
+                return json.dumps({"nodes": [{"kind": "Theorem", "name": "Main Bound", "summary": "proved", "outgoing": []}]})
+            return "{}"
+
+    # 15 verified tasks out of 60 ceiling meets threshold -> early stop triggers
+    verified_tasks = [{"id": i, "state": "verified", "title": f"T{i}"} for i in range(1, 16)]
+
+    async def _go():
+        stopped = await orch._maybe_early_stop(FakeClient(), verified_tasks, ceiling=60)
+        assert stopped is True
+        assert orch._expansion_stopped is True
+
+        # Disabled when allow_early_stop=False
+        orch.cfg.allow_early_stop = False
+        orch._expansion_stopped = False
+        orch._last_early_stop_verified = 0
+        stopped2 = await orch._maybe_early_stop(FakeClient(), verified_tasks, ceiling=60)
+        assert stopped2 is False
+        assert orch._expansion_stopped is False
+
+    asyncio.run(_go())
+
+
+
 
 
 

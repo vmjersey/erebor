@@ -75,6 +75,8 @@ class Orchestrator:
         self.question = ""
         self._warned_no_agents = False
         self._completion_asked = False
+        self._expansion_stopped = False
+        self._last_early_stop_verified = 0
         self._last_tick = ""
         self._last_tick_ts = 0.0
         self._announced_question = ""
@@ -230,7 +232,33 @@ class Orchestrator:
         tail = max(int(limit * tail_ratio), 1)
         return result[: limit - tail] + "\n......[truncated; see tail below]......\n" + result[-tail:]
 
-    async def _verify(self, task: dict) -> tuple[str, str]:
+    async def _kg_context_for(self, c: EreborClient, query: str = "", limit: int = 12) -> str:
+        """Fetch a compact canonical Knowledge Graph summary from the daemon (best-effort)."""
+        try:
+            data = _loads(await c.tool("query_graph", query=(query or "")[:120], limit=limit)) or {}
+            nodes = data.get("nodes") or []
+            if not nodes and query:
+                data = _loads(await c.tool("query_graph", query="", limit=limit)) or {}
+                nodes = data.get("nodes") or []
+        except Exception:  # noqa: BLE001 - KG lookup must never block orchestration
+            return ""
+        if not nodes:
+            return ""
+        lines: list[str] = []
+        for n in nodes[:limit]:
+            kind = n.get("kind") or "Entity"
+            name = n.get("name") or ""
+            summ = (n.get("summary") or "")[:160]
+            rels = [
+                f"{e.get('relation')}->{e.get('target')}"
+                for e in (n.get("outgoing") or [])[:3]
+                if e.get("target")
+            ]
+            rel_txt = f" [{'; '.join(rels)}]" if rels else ""
+            lines.append(f"- [{kind}] {name}: {summ}{rel_txt}")
+        return "\n".join(lines)[:1800]
+
+    async def _verify(self, task: dict, kg_context: str = "") -> tuple[str, str]:
         """Judge a completed task. Returns (verdict, message) where verdict in verified|requeue|newtask."""
         result = task.get("result") or ""
         if len(result.strip()) < 20:
@@ -251,6 +279,13 @@ class Orchestrator:
                 "\n\nGROUND-TRUTH PODMAN EXECUTION LOG: (none recorded — the agent did NOT call "
                 "`execute` in Podman; reject as INCORRECT if the task required running code)"
             )
+        kg_block = ""
+        if kg_context:
+            kg_block = (
+                "\n\nCANONICAL KNOWLEDGE GRAPH (verified prior symbols, theorems & assumptions — "
+                "flag contradictions or notation drift):\n"
+                f"{kg_context}"
+            )
         llm = self.llm
         answer = ""
         for _ in range(2):
@@ -264,7 +299,7 @@ class Orchestrator:
                                 "content": (
                                     f"AGENT TYPE: {atype} (attempt #{attempt})\n"
                                     f"DESCRIPTION:\n{task['description']}\n\n"
-                                    f"RESULT:\n{shown}{exec_block}"
+                                    f"RESULT:\n{shown}{exec_block}{kg_block}"
                                 ),
                             },
                         ]
@@ -320,11 +355,19 @@ class Orchestrator:
 
     @staticmethod
     async def _call_compat(fn: Callable[..., Any], *args: Any) -> Any:
-        """Invoke `fn(*args)`, falling back to `fn()` if `fn` is a zero-arg test stub."""
+        """Invoke `fn(*args)`, trimming trailing optional args if `fn` is a narrower test stub."""
         try:
-            res = fn(*args)
-        except TypeError:
-            res = fn()
+            params = list(inspect.signature(fn).parameters.values())
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+            if not has_varargs:
+                pos_count = sum(
+                    1 for p in params
+                    if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                )
+                args = args[:pos_count]
+        except (TypeError, ValueError):
+            pass
+        res = fn(*args)
         if inspect.isawaitable(res):
             res = await res
         return res
@@ -366,25 +409,26 @@ class Orchestrator:
         candidates = [t for t in tasks if t["state"] == "completed" and t["id"] not in self._seen_completed]
         if not candidates:
             return
-        full_tasks: list[dict] = []
+        full_tasks: list[tuple[dict, str]] = []
         for t in candidates:
             tf = await self._full(c, t["id"]) or t  # lean list -> full result/description for judging
-            full_tasks.append(tf)
+            kg_ctx = await self._kg_context_for(c, query=tf.get("title") or "", limit=10)
+            full_tasks.append((tf, kg_ctx))
             await self._hb(c, "verifying", f"verifying task #{tf['id']}", tf["title"])
             await self._act(
                 c, tf["id"], "verify_start",
                 f"verifying via {self.cfg.llm.model} (timeout {self._judge_timeout():.0f}s; can take minutes)",
             )
 
-        async def _run_one(tf: dict) -> tuple[dict, tuple[str, str] | None, Exception | None, float]:
+        async def _run_one(tf: dict, kg_ctx: str) -> tuple[dict, tuple[str, str] | None, Exception | None, float]:
             t0 = time.time()
             try:
-                res = await self._verify(tf)
+                res = await self._call_compat(self._verify, tf, kg_ctx)
                 return tf, res, None, time.time() - t0
             except Exception as exc:  # noqa: BLE001
                 return tf, None, exc, time.time() - t0
 
-        outcomes = await asyncio.gather(*(_run_one(tf) for tf in full_tasks))
+        outcomes = await asyncio.gather(*(_run_one(tf, kg_ctx) for tf, kg_ctx in full_tasks))
 
         for t, res, err, elapsed in outcomes:
             if err is not None or res is None:
@@ -602,11 +646,44 @@ class Orchestrator:
                 log.info("decomposed question into %s sub-task(s) [%s]: %s", len(items), mix, self.question)
         await self._expand_work(c)
 
+    async def _maybe_early_stop(self, c: EreborClient, tasks: list, ceiling: int) -> bool:
+        """Check whether verified findings already sufficiently answer the research question.
+
+        When `allow_early_stop` is enabled and a real LLM is configured, periodically asks
+        `_decide_complete` once a meaningful verified foundation exists (and every 5 newly
+        verified tasks thereafter) so the orchestrator can halt further DAG expansion early
+        instead of always growing to `max_decomposition_tasks`.
+        """
+        if not getattr(self.cfg, "allow_early_stop", True) or not self.llm:
+            return False
+        verified_count = sum(1 for t in tasks if t.get("state") == "verified")
+        min_verified = max(8, min(15, ceiling // 3)) if ceiling else 8
+        if verified_count < min_verified:
+            return False
+        if verified_count - self._last_early_stop_verified < 5:
+            return False
+        self._last_early_stop_verified = verified_count
+        _ver, digest = await self._findings_digest(c, tasks)
+        kg_ctx = await self._kg_context_for(c, query="", limit=15)
+        combined = f"{digest}\n\nCanonical Knowledge Graph:\n{kg_ctx}" if kg_ctx else digest
+        if await self._decide_complete(combined):
+            self._expansion_stopped = True
+            msg = f"early-stop: research question sufficiently answered ({verified_count} verified tasks); halting further DAG expansion"
+            console(f"create-work: {msg}")
+            log.info(msg)
+            await self._hb(c, "running", "early-stop: halting DAG expansion", f"{verified_count} verified tasks")
+            return True
+        return False
+
     async def _expand_work(self, c: EreborClient) -> None:
         """Expand one under-developed node per call, growing the DAG toward max_decomposition_tasks."""
+        if self._expansion_stopped:
+            return
         ceiling = int(self.cfg.max_decomposition_tasks or 0)
         tasks = _loads(await c.resource("erebor://tasks")) or []
         if ceiling and len(tasks) >= ceiling:
+            return
+        if await self._maybe_early_stop(c, tasks, ceiling):
             return
         per_call = max(1, int(self.cfg.max_decomposition_per_call or 15))
         if ceiling:
@@ -641,7 +718,8 @@ class Orchestrator:
         for t in tasks:
             if t.get("state") != "removed":
                 diff_counts[normalize_difficulty(t.get("difficulty"))] += 1
-        raw_items = await self._call_compat(self._expand_topic, target, per_call, existing_titles, diff_counts)
+        kg_ctx = await self._kg_context_for(c, query=target.get("title") or "", limit=15)
+        raw_items = await self._call_compat(self._expand_topic, target, per_call, existing_titles, diff_counts, kg_ctx)
         if not raw_items:
             await c.tool("set_children_generated", task_id=target["id"])
             return
@@ -658,6 +736,7 @@ class Orchestrator:
         per_call: int,
         existing_titles: list[str] | None = None,
         difficulty_counts: dict[str, int] | None = None,
+        kg_context: str = "",
     ) -> list[tuple[str, str, str, set[int], str]]:
         if not self.llm:
             return []
@@ -669,6 +748,11 @@ class Orchestrator:
         ]
         if topic.get("result"):
             lines.append(f"Prior findings on this topic:\n{self._result_snippet(str(topic['result']), limit=3000)}")
+        if kg_context:
+            lines.append(
+                "Verified Knowledge Graph entities & relations (reuse canonical symbols/assumptions and target open gaps or CONTRADICTS links):\n"
+                + kg_context
+            )
         if existing_titles:
             lines.append(f"Existing tasks in the plan (do NOT duplicate these):\n- " + "\n- ".join(existing_titles[:40]))
         if difficulty_counts:

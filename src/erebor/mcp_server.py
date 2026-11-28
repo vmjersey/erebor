@@ -94,10 +94,19 @@ class EreborServer:
     def _register_tools(self) -> None:
         s = self.server
 
-        @s.tool(name="claim_task", description="Claim the highest-priority task: a queued task, or a running task whose agent's lease lapsed (crash recovery).")
-        def claim_task(agent_id: str | None = None) -> str:
+        @s.tool(name="claim_task", description="Claim the highest-priority task: a queued task, or a running task whose agent's lease lapsed (crash recovery). Optionally filter by allowed_types and allowed_difficulties.")
+        def claim_task(
+            agent_id: str | None = None,
+            allowed_types: list[str] | None = None,
+            allowed_difficulties: list[str] | None = None,
+        ) -> str:
             agent_id = agent_id or "agent"
-            got = self.store.claim_next(agent_id, self.lease_ttl_seconds)
+            got = self.store.claim_next(
+                agent_id,
+                self.lease_ttl_seconds,
+                allowed_types=allowed_types,
+                allowed_difficulties=allowed_difficulties,
+            )
             if not got:
                 return json.dumps({"claimed": False})
             task, prior_state = got
@@ -107,11 +116,15 @@ class EreborServer:
             detail = self.store.task_detail(task.id)
             parent_results = []
             parent_workdirs: dict[str, str] = {}
+            parent_artefacts: dict[str, list[str]] = {}
             for pid in self.store.get_dependencies(task.id):
                 pt = self.store.get_task(pid)
                 pdir = os.path.join(self.artefacts_path, f"task-{pid}")
                 if os.path.isdir(pdir):
                     parent_workdirs[str(pid)] = os.path.abspath(pdir)
+                p_arts = sorted({a["name"] for a in self.store.get_artefacts(pid) if a.get("name")})
+                if p_arts:
+                    parent_artefacts[str(pid)] = p_arts
                 if pt and (pt.result or "").strip():
                     parent_results.append(
                         {
@@ -126,11 +139,12 @@ class EreborServer:
                     "recovered": recovered,
                     "workdir": workdir,
                     "parent_workdirs": parent_workdirs,
+                    "parent_artefacts": parent_artefacts,
                     "lease_ttl": self.lease_ttl_seconds,
                     "task": _task_dict(task, self.store),
                     "prior_activity": detail["activity"] if detail else [],
                     "prior_transcript": [t["delta"] for t in (detail["transcript"] if detail else [])],
-                    "prior_artefacts": [a["name"] for a in (detail["artefacts"] if detail else [])],
+                    "prior_artefacts": sorted({a["name"] for a in (detail["artefacts"] if detail else []) if a.get("name")}),
                     "resume_context": task.resume_context or "",
                     "parent_results": parent_results,
                     "agent_types": self.store.get_agent_types(),
@@ -195,10 +209,37 @@ class EreborServer:
             self.store.append_transcript(task_id, delta)
             return json.dumps({"ok": True})
 
-        @s.tool(name="save_artefact", description="Persist a text artefact the agent produced for a task (writes to the task workdir).")
-        def save_artefact(task_id: int, name: str, content: str, kind: str = "text") -> str:
-            a = self.store.save_artefact(task_id, name, content, kind, base_dir=self.artefacts_path)
+        @s.tool(name="save_artefact", description="Persist a text or base64-encoded binary artefact produced for a task on the daemon.")
+        def save_artefact(task_id: int, name: str, content: str, kind: str = "text", encoding: str = "utf-8") -> str:
+            import base64
+
+            payload: str | bytes = content
+            if (encoding or "").strip().lower() == "base64":
+                payload = base64.b64decode(content.encode("ascii"))
+            a = self.store.save_artefact(task_id, name, payload, kind, base_dir=self.artefacts_path)
             return json.dumps({"ok": True, "artefact": a})
+
+        @s.tool(name="get_artefact", description="Fetch a task artefact over MCP (zero-shared-disk sync for remote workers).")
+        def get_artefact(task_id: int, name: str) -> str:
+            import base64
+
+            base_name = os.path.basename(name or "")
+            if not base_name:
+                return json.dumps({"ok": False, "error": "invalid artefact name"})
+            fpath = os.path.join(self.artefacts_path, f"task-{int(task_id)}", base_name)
+            if not os.path.isfile(fpath):
+                return json.dumps({"ok": False, "error": "artefact not found"})
+            max_bytes = 2 * 1024 * 1024
+            size = os.path.getsize(fpath)
+            if size > max_bytes:
+                return json.dumps({"ok": False, "error": f"artefact too large ({size} bytes > 2MB limit)"})
+            raw = open(fpath, "rb").read()
+            try:
+                text = raw.decode("utf-8")
+                return json.dumps({"ok": True, "name": base_name, "encoding": "utf-8", "content": text})
+            except UnicodeDecodeError:
+                b64 = base64.b64encode(raw).decode("ascii")
+                return json.dumps({"ok": True, "name": base_name, "encoding": "base64", "content": b64})
 
         @s.tool(name="report_usage", description="Report token/cost usage to the global budget from outside the daemon.")
         def report_usage(input_tokens: int, output_tokens: int, cost: float | None = None, model: str = "", task_id: int | None = None) -> str:
