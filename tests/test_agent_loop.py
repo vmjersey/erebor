@@ -174,7 +174,7 @@ def test_work_final_turn_disables_reasoning_fallback():
     def fake_chat_tools(messages, tools, **kw):
         return ChatResult(content=draft, tool_calls=[])
 
-    def fake_complete(messages, tools=None, temperature=0.2):
+    def fake_complete(messages, tools=None, temperature=0.2, **_kw):
         tail = messages[-1]["content"]
         if tail.startswith("Is the task complete?"):
             return SimpleNamespace(
@@ -538,6 +538,85 @@ def test_transient_llm_error_backs_off_without_pausing(tmp_path):
         assert h._llm_backoff_until > 0
     finally:
         h.shutdown()
+
+
+def test_duplicate_write_and_read_guard(monkeypatch, tmp_path):
+    from erebor.config import AgentType
+    import erebor.tools as tools_mod
+
+    calls = []
+    monkeypatch.setattr(tools_mod, "run_tool", lambda tc, ctx, args: (calls.append((tc.name, args)), "ok")[1])
+
+    cfg = AgentConfig(
+        agent_types=[AgentType(id="code", name="C", description="d", system_prompt="p", tools=["read", "write", "execute"])],
+    )
+    h = AgentHarness(cfg, name="t", workdir=str(tmp_path / "dup-rw"))
+
+    class FakeCL:
+        async def tool(self, *a, **k):
+            return "{}"
+
+    task = {"id": 1, "title": "T", "description": "d", "required_agent_type": "code"}
+    try:
+        # 1st write succeeds; identical 2nd write is blocked
+        assert asyncio.run(h._run_llm_tool(FakeCL(), 1, task, "write", {"path": "a.py", "content": "x = 1\n"})) == "ok"
+        r_dup_w = asyncio.run(h._run_llm_tool(FakeCL(), 1, task, "write", {"path": "a.py", "content": "x = 1\n"}))
+        assert "ALREADY WRITTEN" in r_dup_w
+
+        # 1st read succeeds; identical 2nd read is blocked
+        assert asyncio.run(h._run_llm_tool(FakeCL(), 1, task, "read", {"path": "a.py"})) == "ok"
+        r_dup_r = asyncio.run(h._run_llm_tool(FakeCL(), 1, task, "read", {"path": "a.py"}))
+        assert "ALREADY READ" in r_dup_r
+
+        # Writing different content succeeds AND invalidates the read guard for a.py
+        assert asyncio.run(h._run_llm_tool(FakeCL(), 1, task, "write", {"path": "a.py", "content": "x = 2\n"})) == "ok"
+        assert asyncio.run(h._run_llm_tool(FakeCL(), 1, task, "read", {"path": "a.py"})) == "ok"
+    finally:
+        h.shutdown()
+
+
+def test_completion_gate_caps_retries_and_is_tool_aware(tmp_path):
+    from erebor.config import AgentType, LLMConfig
+    from erebor.llm import ChatResult
+
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="test-key", model="test-model"),
+        max_loop_iterations=5,
+        agent_types=[AgentType(id="research", name="R", description="d", system_prompt="p", tools=["read", "write"])],
+    )
+    h = AgentHarness(cfg, name="t", workdir=str(tmp_path / "gate"))
+    gate_prompts: list[str] = []
+    gate_kwargs: list[dict] = []
+
+    class FakeLLM:
+        last_finish_reason = "stop"
+        last_from_reasoning = False
+
+        def chat_tools(self, messages, tools, **_kw):
+            return ChatResult(content="Draft answer with full derivations.", tool_calls=[])
+
+        def chat(self, messages, **kw):
+            gate_prompts.append(messages[-1]["content"])
+            gate_kwargs.append(kw)
+            return "NO"
+
+    class FakeCL:
+        async def tool(self, *a, **k):
+            return "{}"
+
+    h.llm = FakeLLM()  # type: ignore[assignment]
+    task = {"id": 9, "title": "T9", "description": "Check theorem", "required_agent_type": "research", "difficulty": "easy"}
+    try:
+        out = asyncio.run(h._work(FakeCL(), task, 9, [], ""))
+        assert "Draft answer" in out
+        # Gate was called only ONCE (capped at 1 retry instead of looping 5 times)
+        assert len(gate_prompts) == 1
+        assert "do NOT have an `execute` tool" in gate_prompts[0]
+        assert gate_kwargs[0].get("max_tokens") == 16
+        assert gate_kwargs[0].get("reasoning_effort") == "low"
+    finally:
+        h.shutdown()
+
 
 
 

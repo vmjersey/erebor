@@ -109,6 +109,8 @@ class AgentHarness:
         self._current_workdir: str | None = None
         self._current_parent_workdirs: dict[str, str] = {}
         self._seen_queries: set[tuple[str, str]] = set()
+        self._seen_writes: set[tuple[str, str]] = set()
+        self._seen_reads: set[tuple[str, str]] = set()
         self._last_ok_exec_log: str = ""
         self._lease_thread: threading.Thread | None = None
         self._agent_id: int | None = None
@@ -543,6 +545,8 @@ class AgentHarness:
             f"calling model {llm_cfg.model} [{diff}] (base={llm_cfg.base_url}, timeout={llm_cfg.timeout}s)",
         )
         self._seen_queries = set()
+        self._seen_writes = set()
+        self._seen_reads = set()
         self._last_ok_exec_log = ""
         messages, tools = self._build_initial_messages(task, context, resume)
         use_tools = bool(tools)
@@ -551,6 +555,7 @@ class AgentHarness:
         ran_exec = False
         exec_nudged = False
         fail_nudged = False
+        gate_rejects = 0
         if use_tools:
             console(f"  -> tool-capable turn ({len(tools)} schema(s): {[s['function']['name'] for s in tools]})")
 
@@ -709,21 +714,37 @@ class AgentHarness:
                 ran_inline = await self._maybe_run_inline_code(c, tid, task, result, messages)
             if not ran_inline:
                 messages.append({"role": "assistant", "content": result})
-            await self._act(c, tid, "llm_start", f"checking task completion via {llm_cfg.model} (this call can take minutes)")
+            if gate_rejects >= 1:
+                # Already gave the agent one completion-gate retry; stop looping and submit.
+                break
+            await self._act(c, tid, "llm_start", f"checking task completion via {llm_cfg.model}")
             t_gate = time.time()
+            gate_prompt = "Is the task complete? Reply YES or NO (EXACTLY one word)."
+            if use_tools and not has_exec_tool:
+                gate_prompt += (
+                    " Note: you do NOT have an `execute` tool in this session — "
+                    "do NOT reply NO solely because code or tests were not executed."
+                )
             done_resp = await asyncio.to_thread(
+                _call_with_llm_overrides,
                 llm.chat,
-                messages + [{"role": "user", "content": "Is the task complete? Reply YES or NO."}],
+                messages + [{"role": "user", "content": gate_prompt}],
+                max_tokens=16,
+                reasoning_effort="low",
             )
-            done = done_resp.strip().upper()
-            await self._act(c, tid, "llm_done", f"completion check: '{done}' in {time.time()-t_gate:.1f}s")
+            done = done_resp.strip().upper().lstrip("*_ ")
+            await self._act(c, tid, "llm_done", f"completion check: '{done[:40]}' in {time.time()-t_gate:.1f}s")
             if done.startswith("YES"):
                 break
+            gate_rejects += 1
             if not ran_inline:
                 messages.append(
                     {
                         "role": "user",
-                        "content": "Continue working on the task and complete all remaining requirements in the description.",
+                        "content": (
+                            "Continue working on the task and complete all remaining requirements "
+                            "achievable with your available tools, then present the final deliverable."
+                        ),
                     }
                 )
         result = result or ""
@@ -778,6 +799,39 @@ class AgentHarness:
 
     async def _run_llm_tool(self, c: EreborClient, tid: int, task: dict, name: str, args: dict) -> str:
         """Execute one LLM-requested tool call; returns a string for the model."""
+        if name == "write":
+            import hashlib
+
+            w_path = str(args.get("path") or args.get("filename") or "").strip()
+            w_content = str(args.get("content") or "")
+            w_hash = hashlib.sha256(w_content.encode("utf-8", errors="replace")).hexdigest()[:16]
+            w_key = (w_path, w_hash)
+            if w_path and w_key in self._seen_writes:
+                log.info("task #%s [dup_guard] blocked duplicate write(%s)", tid, w_path)
+                return (
+                    f"ALREADY WRITTEN ({w_path}): you already wrote these exact file contents in this task. "
+                    "Do NOT rewrite the same file again — run `execute` (if available), make a genuine edit, "
+                    "or finalize your deliverable now."
+                )
+            if w_path:
+                self._seen_writes.add(w_key)
+                # Invalidate cached read guard for this path since its contents changed.
+                self._seen_reads = {k for k in self._seen_reads if k[0] != w_path}
+        elif name == "read":
+            r_path = str(args.get("path") or args.get("filename") or "").strip()
+            r_range = f"{args.get('start_line', '')}:{args.get('end_line', '')}:{args.get('max_chars', '')}"
+            r_key = (r_path, r_range)
+            if r_path and r_key in self._seen_reads:
+                log.info("task #%s [dup_guard] blocked duplicate read(%s)", tid, r_path)
+                return (
+                    f"ALREADY READ ({r_path}): you already read this exact file/range and it has not changed. "
+                    "Use the contents already in context and proceed to your next step."
+                )
+            if r_path:
+                self._seen_reads.add(r_key)
+        elif name == "execute":
+            # Execution may create or modify files in the workdir; clear read cache.
+            self._seen_reads.clear()
         if name in ("web_search", "arxiv_search"):
             norm_q = " ".join(str(args.get("query", "")).lower().split())
             if norm_q and (name, norm_q) in self._seen_queries:

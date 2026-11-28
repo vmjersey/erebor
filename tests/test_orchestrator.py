@@ -1416,6 +1416,20 @@ def test_paused_run_verifies_completed_but_skips_vetting_and_expansion(server_en
     assert store.get_run().status == "paused"
 
 
+def test_parse_decomposition_promotes_execution_tasks_to_code():
+    raw = (
+        "research | easy | Survey NexCP | Summarize Barber 2023 theorems. | depends_on: #0\n"
+        "research | medium | Validate Split CP | Write split_cp.py and run unit-test simulation on 5000 draws. | depends_on: #1\n"
+        "planner | hard | Prove bound | Derive bound and check edge case with SymPy. | depends_on: #1\n"
+    )
+    parsed = Orchestrator._parse_decomposition(raw)
+    assert len(parsed) == 3
+    assert parsed[0][2] == "research"  # pure lit survey stays research
+    assert parsed[1][2] == "code"      # script + unit-test simulation promoted to code
+    assert parsed[2][2] == "planner"   # planner already has execute, stays planner
+
+
+
 
 
 

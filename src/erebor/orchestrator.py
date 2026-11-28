@@ -981,6 +981,21 @@ class Orchestrator:
                 refs.add(val)
         return refs
 
+    _CODE_EXEC_RE = re.compile(
+        r"\b(?:"
+        r"unit[- ]?tests?|pytest|sympy|numpy|scipy|pandas|matplotlib|scikit-learn|"
+        r"simulat(?:e|ion|ed|ing|or)|benchmark(?:s|ing)?|grid[- ]?sweep|monte[- ]?carlo|"
+        r"numerical\s+verif\w*|empirical\s+verif\w*|ks[- ]?test|p[- ]?value|"
+        r"python\s+script|execute\s+the\s+script|run\s+the\s+(?:script|simulation|experiment|test)"
+        r")\b|\b[A-Za-z0-9_]+\.py\b",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _needs_code_execution(title: str, desc: str) -> bool:
+        """True when a task clearly requires running Python code / empirical validation."""
+        return bool(Orchestrator._CODE_EXEC_RE.search(f"{title} {desc}"))
+
     @staticmethod
     def _parse_decomposition(answer: str, allowed_types: set[str] | None = None) -> list[tuple[str, str, str, set[int], str]]:
         out: list[tuple[str, str, str, set[int], str]] = []
@@ -1014,6 +1029,13 @@ class Orchestrator:
             if title.strip().upper() in ("TITLE", "<TITLE>", "[TITLE]") or desc.strip().lower() in ("description", "desc", "<description>"):
                 continue
             atype = Orchestrator._map_agent_type(raw_type, allowed=allowed_types)
+            pool = allowed_types if allowed_types is not None else Orchestrator._ALLOWED_AGENT_TYPES
+            if (
+                atype in ("research", "extraction", "reviewer", "editor")
+                and "code" in pool
+                and Orchestrator._needs_code_execution(title, desc)
+            ):
+                atype = "code"
             refs |= Orchestrator._extract_refs(desc)
             if not refs and out and (atype in ("extraction", "reviewer", "editor") or "parent output" in desc.lower()):
                 refs = set(range(1, len(out) + 1))
