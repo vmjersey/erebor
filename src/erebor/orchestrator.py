@@ -20,6 +20,7 @@ from .config import (
     DEFAULT_DIFFICULTY,
     TASK_DIFFICULTIES,
     AgentType,
+    BudgetConfig,
     EreborConfig,
     OrchestratorConfig,
     escalate_difficulty,
@@ -54,8 +55,10 @@ class Orchestrator:
         agent_types: list[AgentType] | None = None,
         poll_interval: float | None = None,
         max_concurrent_judgements: int | None = None,
+        reset_running: bool = False,
     ) -> None:
         self.cfg = cfg
+        self.reset_running = bool(reset_running)
         self.agent_types = agent_types or []
         ep = getattr(cfg, "daemon_endpoint", "") or ""
         self.url = ep if ep else f"http://{cfg.mcp.host}:{cfg.mcp.port}/mcp"
@@ -63,7 +66,8 @@ class Orchestrator:
         conc = max_concurrent_judgements if max_concurrent_judgements is not None else getattr(cfg, "max_concurrent_judgements", 4)
         self.max_concurrent_judgements = max(1, int(conc))
         self._judge_sem = asyncio.Semaphore(self.max_concurrent_judgements)
-        self.budget = Budget(caps=cfg.budget, pricing=cfg.pricing)
+        caps = getattr(cfg, "budget", None) or BudgetConfig()
+        self.budget = Budget(caps=caps, pricing=cfg.pricing)
         self.usage = UsageReporter(self.url)
         self.budget.on_record = self.usage.push
         self.llm = LLMClient(cfg.llm, self.budget) if cfg.llm.api_key else None
@@ -335,19 +339,26 @@ class Orchestrator:
 
     async def _check_stop_or_budget(self, c: EreborClient, run: dict) -> bool:
         if run.get("status") in ("answered", "ended", "budget_exhausted"):
-            console(f"run is {run.get('status')!r}; orchestrator winding down (set api_key in agent.toml for real research)")
+            self._paused = False
+            console(f"run is {run.get('status')!r}; orchestrator winding down")
             log.info("run is %s; orchestrator winding down", run.get("status"))
             self._stop = True
             return True
         exhausted = self.budget.exhausted()
-        if not exhausted and (self.cfg.budget.max_tokens or self.cfg.budget.max_money):
-            usage = _loads(await c.resource("erebor://usage")) or {}
-            tot_tok = int(usage.get("tokens_in", 0) or 0) + int(usage.get("tokens_out", 0) or 0)
-            tot_cost = float(usage.get("cost", 0.0) or 0.0)
-            if (self.cfg.budget.max_tokens and tot_tok >= self.cfg.budget.max_tokens) or (
-                self.cfg.budget.max_money and tot_cost >= self.cfg.budget.max_money
-            ):
+        if not exhausted:
+            try:
+                usage = _loads(await c.resource("erebor://usage")) or {}
+            except Exception:  # noqa: BLE001
+                usage = {}
+            if usage.get("exhausted"):
                 exhausted = "budget_exhausted"
+            else:
+                max_tok = int(usage.get("max_tokens") or self.budget.caps.max_tokens or 0)
+                max_money = float(usage.get("max_money") or self.budget.caps.max_money or 0.0)
+                tot_tok = int(usage.get("tokens_in", 0) or 0) + int(usage.get("tokens_out", 0) or 0)
+                tot_cost = float(usage.get("cost", 0.0) or 0.0)
+                if (max_tok and tot_tok >= max_tok) or (max_money and tot_cost >= max_money):
+                    exhausted = "budget_exhausted"
         if exhausted:
             await c.tool("end_erebor", reason=exhausted)
             return True
@@ -510,7 +521,7 @@ class Orchestrator:
 
     @staticmethod
     def _effectively_done(t: dict) -> bool:
-        if t["state"] in ("verified", "removed", "failed", "incomplete"):
+        if t["state"] in ("verified", "removed", "failed"):
             return True
         if t["state"] == "queued" and t.get("unsatisfiable"):
             return True
@@ -541,25 +552,33 @@ class Orchestrator:
         states = {t["state"] for t in tasks}
         if not terminal:
             self._completion_asked = False  # new active work appeared; a later terminal phase re-consults
-        if terminal and run.get("status") == "running":
-            # Ask the completion judge once per terminal phase, then finalize regardless.
-            if not self._completion_asked:
-                _detailed, digest = await self._findings_digest(c, tasks)
-                done = await self._call_compat(self._decide_complete, digest)
-                self._completion_asked = True
-                console(f"all active tasks are done ({sorted(states)}); completion decision: {'done' if done else 'more work needed'}")
-                log.info("completion decision for run: %s", "done" if done else "more-work-needed; will finalize next tick")
-            else:
-                done = True  # already asked once; auto-publish
-            if done:
-                report = await self._build_report(c, tasks)
-                await c.tool("publish_report", markdown=report)
-                for t in tasks:
-                    if t["state"] == "verified":
-                        await self._act(c, t["id"], "report", "contributed to final report (orchestrator)")
-                await self._hb(c, "publishing", "final report published")
-                console("final report published")
-                log.info("published final report")
+            return
+        if run.get("status") != "running":
+            return
+        if int(run.get("expand_request") or 0) > 0:
+            return
+        if self._completion_asked or run.get("awaiting_steering"):
+            return  # waiting for human steering (generate N tasks or publish report)
+        _detailed, digest = await self._findings_digest(c, tasks)
+        done = await self._call_compat(self._decide_complete, digest)
+        self._completion_asked = True
+        console(f"all active tasks are done ({sorted(states)}); completion decision: {'done' if done else 'awaiting human steering'}")
+        log.info("completion decision for run: %s", "done" if done else "more-work-needed; awaiting human steering")
+        if done:
+            report = await self._build_report(c, tasks)
+            await c.tool("publish_report", markdown=report)
+            for t in tasks:
+                if t["state"] == "verified":
+                    await self._act(c, t["id"], "report", "contributed to final report (orchestrator)")
+            await self._hb(c, "publishing", "final report published")
+            console("final report published")
+            log.info("published final report")
+        else:
+            try:
+                await c.tool("set_run_steering", awaiting_steering=True)
+            except Exception:  # noqa: BLE001
+                pass
+            await self._hb(c, "steering", "awaiting human steering (generate more tasks or publish report)")
 
     async def _check_agent_availability(self, c: EreborClient, tasks: list) -> None:
         agents = _loads(await c.resource("erebor://agents")) or []
@@ -588,6 +607,13 @@ class Orchestrator:
         self._log_tick_summary(run, tasks)
         if await self._check_stop_or_budget(c, run):
             return
+
+        if run.get("status") == "paused":
+            self._paused = True
+            await self._verify_completed_tasks(c, tasks)
+            await self._hb(c, "paused", "run is paused (verifying completed tasks)")
+            return
+        self._paused = False
 
         # 0. Create work: decompose the question into sub-tasks when idle
         await self._create_work(c, run)
@@ -629,7 +655,7 @@ class Orchestrator:
             return
         tasks = _loads(await c.resource("erebor://tasks")) or []
         if self._decomposed_question != self.question:
-            active = [t for t in tasks if t["state"] in ("proposed", "queued", "running", "failed", "completed", "incomplete", "verified")]
+            active = [t for t in tasks if t["state"] in ("proposed", "queued", "running", "failed", "completed", "verified")]
             if active:
                 if not self._warned_skip:
                     console(f"create-work: skipped initial decomposition (already {len(active)} active task(s)); continuing expansion")
@@ -644,7 +670,7 @@ class Orchestrator:
                 mix = self._format_batch_mix(raw_items, items)
                 console(f"create-work: decomposed question into {len(items)} sub-task(s) [{mix}]", to_log=False)
                 log.info("decomposed question into %s sub-task(s) [%s]: %s", len(items), mix, self.question)
-        await self._expand_work(c)
+        await self._expand_work(c, run=run)
 
     async def _maybe_early_stop(self, c: EreborClient, tasks: list, ceiling: int) -> bool:
         """Check whether verified findings already sufficiently answer the research question.
@@ -675,34 +701,42 @@ class Orchestrator:
             return True
         return False
 
-    async def _expand_work(self, c: EreborClient) -> None:
-        """Expand one under-developed node per call, growing the DAG toward max_decomposition_tasks."""
-        if self._expansion_stopped:
-            return
-        ceiling = int(self.cfg.max_decomposition_tasks or 0)
+    async def _expand_work(self, c: EreborClient, run: dict | None = None) -> None:
+        """Expand one verified node per call, growing the DAG toward max_decomposition_tasks
+        (or fulfilling a human-steered `expand_request` from the dashboard)."""
+        expand_req = int((run or {}).get("expand_request") or 0)
         tasks = _loads(await c.resource("erebor://tasks")) or []
-        if ceiling and len(tasks) >= ceiling:
-            return
-        if await self._maybe_early_stop(c, tasks, ceiling):
-            return
-        per_call = max(1, int(self.cfg.max_decomposition_per_call or 15))
-        if ceiling:
-            per_call = min(per_call, ceiling - len(tasks))
-        if per_call <= 0:
-            return
+        ceiling = int(self.cfg.max_decomposition_tasks or 0)
+        max_depth = int(self.cfg.max_decomposition_depth or 10)
+        if expand_req > 0:
+            per_call = min(max(1, int(self.cfg.max_decomposition_per_call or 15)), expand_req)
+        else:
+            if self._expansion_stopped:
+                return
+            if ceiling and len(tasks) >= ceiling:
+                return
+            if await self._maybe_early_stop(c, tasks, ceiling):
+                return
+            per_call = max(1, int(self.cfg.max_decomposition_per_call or 15))
+            if ceiling:
+                per_call = min(per_call, ceiling - len(tasks))
+            if per_call <= 0:
+                return
+        # Grounded expansion: only expand `verified` tasks whose DAG depth from roots is under the cap.
         expandable = [
             t for t in tasks
-            if not t.get("children_generated")
-            and t.get("state") not in ("removed", "failed")
-            and (t.get("followup_depth") or 0) < int(self.cfg.max_decomposition_depth or 10)
+            if t.get("state") == "verified"
+            and not t.get("children_generated")
+            and int(t.get("dag_depth") or 0) < max_depth
         ]
+        if not expandable and expand_req > 0:
+            # Human explicitly requested more tasks: allow expanding the highest-priority verified task.
+            expandable = [t for t in tasks if t.get("state") == "verified"]
         if not expandable:
             return
-        # Prefer expanding verified/completed tasks (which have findings to ground child tasks)
-        # before untouched queued tasks.
         expandable.sort(
             key=lambda t: (
-                0 if t.get("state") in ("verified", "completed") else 1,
+                int(t.get("dag_depth") or 0),
                 -int(t.get("priority") or 0),
                 int(t.get("id") or 0),
             )
@@ -722,11 +756,17 @@ class Orchestrator:
         raw_items = await self._call_compat(self._expand_topic, target, per_call, existing_titles, diff_counts, kg_ctx)
         if not raw_items:
             await c.tool("set_children_generated", task_id=target["id"])
+            if expand_req > 0:
+                await c.tool("set_run_steering", awaiting_steering=True, consume_expand=expand_req)
             return
-        items = [self._unpack_item(it) for it in raw_items]
+        items = [self._unpack_item(it) for it in raw_items][:per_call]
         await self._create_batch(c, items, parent=target["id"])
         await c.tool("set_children_generated", task_id=target["id"])
-        mix = self._format_batch_mix(raw_items, items)
+        if expand_req > 0:
+            self._completion_asked = False
+            self._expansion_stopped = False
+            await c.tool("set_run_steering", awaiting_steering=False, consume_expand=len(items))
+        mix = self._format_batch_mix(raw_items[:len(items)], items)
         console(f"create-work: expanded #{target['id']} '{target['title'][:40]}' into {len(items)} sub-task(s) [{mix}]", to_log=False)
         log.info("expanded task #%s '%s' into %s sub-task(s) [%s]", target["id"], target["title"][:40], len(items), mix)
 
@@ -890,6 +930,9 @@ class Orchestrator:
             llm = self.llm
             tgt = self.cfg.difficulty_target or {"easy": 55, "medium": 30, "hard": 15}
             ceiling = int(self.cfg.max_decomposition_tasks or 0)
+            per_call = max(1, int(self.cfg.max_decomposition_per_call or 15))
+            if ceiling > 0:
+                per_call = min(per_call, ceiling)
             plan_scope = f"all {ceiling} planned tasks" if ceiling > 0 else "the full plan"
             answer = await self._judge(
                 lambda: llm.chat(
@@ -899,8 +942,10 @@ class Orchestrator:
                             "role": "user",
                             "content": (
                                 f"Research question: {question}\n"
+                                f"Batch size: emit up to {per_call} atomic sub-tasks (aim for ~{per_call} distinct "
+                                "tasks across the three stages proportionally).\n"
                                 "Initial wave guidance: make root (`depends_on: #0`) tasks `easy` foundational "
-                                "building blocks (~70-80% easy, ~20-30% medium, 0-1 dependent hard capstone; "
+                                "building blocks (~70-80% easy, ~20-30% medium, at most ~5-10% dependent hard capstones; "
                                 "never label a `depends_on: #0` root task as `hard`). Do NOT force the final "
                                 f"ratio into this first batch — deeper expansion waves will ramp up so {plan_scope} "
                                 f"converges to ~{tgt.get('easy', 55)}% easy, "
@@ -911,7 +956,7 @@ class Orchestrator:
                 )
             )
             if not getattr(llm, "last_from_reasoning", False):
-                parsed = self._parse_decomposition(answer, allowed_types=self._effective_agent_types())[: self.cfg.max_decomposition_per_call]
+                parsed = self._parse_decomposition(answer, allowed_types=self._effective_agent_types())[:per_call]
                 if parsed:
                     return parsed
         # heuristic fallback (no intra-batch dependencies)
@@ -928,7 +973,7 @@ class Orchestrator:
         refs: set[int] = set()
         for a, b in re.findall(r"#(\d+)\s*[-–—]\s*#?(\d+)", text):
             lo, hi = int(a), int(b)
-            if 1 <= lo <= hi <= 100:
+            if 1 <= lo <= hi <= 1000:
                 refs.update(range(lo, hi + 1))
         for x in re.findall(r"#(\d+)\b", text):
             val = int(x)
@@ -1168,7 +1213,7 @@ class Orchestrator:
         return self.question or ""
 
     def _serialize_agent_types(self) -> list[dict[str, Any]]:
-        """Serialize [[agent_types]] from orchestrator.toml (resolving relative skill paths)."""
+        """Serialize [[agent_types]] from orchestrator.toml (embedding custom skill file contents for remote workers)."""
         from pathlib import Path
         from .skills import BUILTIN_SKILLS
 
@@ -1176,16 +1221,24 @@ class Orchestrator:
         base_dir = getattr(self.cfg, "config_dir", "") or self.workdir
         out: list[dict[str, Any]] = []
         for at in types_list:
-            resolved_skills: list[str] = []
+            resolved_skills: list[Any] = []
             for sk in getattr(at, "skills", None) or []:
+                if isinstance(sk, dict):
+                    resolved_skills.append(sk)
+                    continue
                 s = str(sk or "").strip()
                 if not s:
                     continue
-                if s in BUILTIN_SKILLS or Path(s).is_absolute():
+                if s in BUILTIN_SKILLS:
                     resolved_skills.append(s)
-                else:
-                    cand = Path(base_dir) / s
-                    resolved_skills.append(str(cand.resolve()) if cand.is_file() else s)
+                    continue
+                cand = Path(s) if Path(s).is_absolute() else (Path(base_dir) / s)
+                if cand.is_file():
+                    text = cand.read_text(encoding="utf-8", errors="replace").strip()
+                    if text:
+                        resolved_skills.append({"name": s, "content": text})
+                        continue
+                resolved_skills.append(s)
             out.append(
                 {
                     "id": at.id,
@@ -1215,6 +1268,12 @@ class Orchestrator:
             ) or {}
             if self.cfg.max_requeues is None and "max_requeues" in reg:
                 self.cfg.max_requeues = int(reg["max_requeues"])
+            if isinstance(reg.get("budget"), dict):
+                b = reg["budget"]
+                self.budget.caps = BudgetConfig(
+                    max_tokens=int(b.get("max_tokens") or 0),
+                    max_money=float(b.get("max_money") or 0.0),
+                )
             if isinstance(reg.get("pricing"), dict):
                 for m, rates in reg["pricing"].items():
                     if isinstance(rates, dict) and m not in self.budget.pricing:
@@ -1226,16 +1285,18 @@ class Orchestrator:
                 log.info("published %s agent type definition(s) to daemon", len(serialized_types))
             console(f"connected to daemon at {self.url} [uid={self.agent_uid[:8]} workdir={self.workdir}]")
             log.info("orchestrator connected to daemon at %s", self.url)
-            recovery = _loads(await c.tool("requeue_running_tasks")) or {}
+            recovery = _loads(await c.tool("requeue_running_tasks", force=self.reset_running)) or {}
             pushed = recovery.get("count", 0)
             if pushed:
-                console(f"fresh start: pushed {pushed} running task(s) back to queued")
-                log.info("fresh start: pushed %s running task(s) back to queued", pushed)
+                mode = "forced reset" if self.reset_running else "reclaimed expired leases"
+                console(f"fresh start ({mode}): pushed {pushed} running task(s) back to queued")
+                log.info("fresh start (%s): pushed %s running task(s) back to queued", mode, pushed)
             await self._hb(c, "connected", "orchestrator connected")
             while not self._stop:
                 try:
                     await self._tick(c)
-                    await self._hb(c, "active", "orchestrator running")  # liveness pulse (deduped in the store)
+                    if not getattr(self, "_paused", False):
+                        await self._hb(c, "active", "orchestrator running")  # liveness pulse (deduped in the store)
                 except Exception as exc:  # noqa: BLE001
                     console(f"tick error: {type(exc).__name__}: {exc}")
                     await self._hb(c, "error", f"tick error: {type(exc).__name__}", str(exc)[:300])

@@ -63,6 +63,7 @@ def test_llm_connection_error_releases_not_fails():
 def test_generic_task_error_still_marks_failed():
     calls = asyncio.run(_run_once(RuntimeError))
     assert _bool("mark_failed", calls)
+    assert not _bool("release_task", calls)
     assert not _bool("submit_result", calls)
 def test_work_uses_per_type_system_prompt():
     from erebor.config import AgentType
@@ -285,13 +286,13 @@ def test_work_adapts_reasoning_and_max_tokens_on_finish_length():
     finally:
         h.shutdown()
 
-    assert "Final self-contained deliverable." in out
+    assert "Complete theorem and proof." in out
     # First call used config defaults (None overrides); after finish=length empty output,
     # second call stepped down reasoning_effort to "low" and doubled max_tokens to 16384.
     assert seen_calls[0] == ("chat_tools", None, None)
     assert seen_calls[1] == ("chat_tools", 16384, "low")
-    # Finalization also inherited the adapted overrides
-    assert seen_calls[-1] == ("chat", 16384, "low")
+    # Redundant finalization call is skipped since turn 2 already produced a complete draft.
+    assert len(seen_calls) == 3  # turn 1 (empty), turn 2 (draft), completion gate (YES)
 
 
 def test_fetch_arxiv_dup_guard_and_per_paper_cap(monkeypatch):
@@ -402,7 +403,7 @@ def test_tool_budget_two_turn_warning_injected():
 
     # With max_tool_turns=4, warning is injected after tool turn 2 (4 - 2), so turn 3 sees it
     assert saw_warning == [3]
-    assert "Final self-contained deliverable." in out
+    assert "Complete theorem and proof." in out
 
 
 def test_zero_shared_disk_artefact_staging_and_upload(tmp_path):
@@ -444,9 +445,11 @@ def test_zero_shared_disk_artefact_staging_and_upload(tmp_path):
             assert (Path(stage_dir) / "notes.txt").read_text() == "prior note"
             assert (Path(parent_dirs[str(p.id)]) / "helper.py").read_text() == "VAL = 42\n"
 
-            # Worker writes a new Python file + binary PNG in its local stage_dir
+            # Worker writes a new Python file, binary PNG, and a nested subdirectory file
             (Path(stage_dir) / "run.py").write_text("print(42)\n")
             (Path(stage_dir) / "plot.png").write_bytes(b"\x89PNG\r\n\x1a\nFAKE")
+            (Path(stage_dir) / "plots").mkdir()
+            (Path(stage_dir) / "plots" / "fig1.txt").write_text("nested plot data\n")
 
             await h._upload_staged_artefacts(c, ch.id, stage_dir, mtimes)
 
@@ -455,9 +458,87 @@ def test_zero_shared_disk_artefact_staging_and_upload(tmp_path):
     finally:
         h.shutdown()
 
-    # Daemon received both text and binary artefacts over MCP!
+    # Daemon received text, binary, and nested subdirectory artefacts over MCP!
     assert (daemon_art / f"task-{ch.id}" / "run.py").read_text() == "print(42)\n"
     assert (daemon_art / f"task-{ch.id}" / "plot.png").read_bytes() == b"\x89PNG\r\n\x1a\nFAKE"
+    assert (daemon_art / f"task-{ch.id}" / "plots" / "fig1.txt").read_text() == "nested plot data\n"
+
+
+def test_fatal_403_auto_pauses_and_backs_off(tmp_path):
+    from erebor.llm import LLMConnectionError
+
+    cfg = AgentConfig()
+    h = AgentHarness(cfg, name="w1", workdir=str(tmp_path / "w1"))
+    tool_calls: list[tuple[str, dict]] = []
+
+    class FakeClient:
+        async def tool(self, name: str, **kw):
+            tool_calls.append((name, kw))
+            if name == "claim_task":
+                return json.dumps({
+                    "claimed": True,
+                    "task": {"id": 7, "title": "T7", "description": "D7", "difficulty": "medium", "required_agent_type": "research"},
+                    "workdir": str(tmp_path / "t7"),
+                    "lease_ttl": 60,
+                })
+            return json.dumps({"ok": True})
+
+    async def _fail_work(*_a, **_kw):
+        raise LLMConnectionError(
+            "https://openrouter.ai/api/v1",
+            "PermissionDeniedError: Error code: 403 - Key limit exceeded",
+            status_code=403,
+        )
+
+    h._work = _fail_work  # type: ignore[method-assign]
+    try:
+        handled = asyncio.run(h._run_once(FakeClient()))
+        assert handled is False
+        assert any(name == "pause_run" for name, _ in tool_calls)
+        assert any(name == "release_task" for name, _ in tool_calls)
+        assert h._llm_error_streak == 1
+        assert h._llm_backoff_until > 0
+    finally:
+        h.shutdown()
+
+
+def test_transient_llm_error_backs_off_without_pausing(tmp_path):
+    from erebor.llm import LLMConnectionError
+
+    cfg = AgentConfig()
+    h = AgentHarness(cfg, name="w2", workdir=str(tmp_path / "w2"))
+    tool_calls: list[tuple[str, dict]] = []
+
+    class FakeClient:
+        async def tool(self, name: str, **kw):
+            tool_calls.append((name, kw))
+            if name == "claim_task":
+                return json.dumps({
+                    "claimed": True,
+                    "task": {"id": 8, "title": "T8", "description": "D8", "difficulty": "easy", "required_agent_type": "research"},
+                    "workdir": str(tmp_path / "t8"),
+                    "lease_ttl": 60,
+                })
+            return json.dumps({"ok": True})
+
+    async def _fail_work(*_a, **_kw):
+        raise LLMConnectionError(
+            "https://openrouter.ai/api/v1",
+            "APITimeoutError: Request timed out",
+            status_code=504,
+        )
+
+    h._work = _fail_work  # type: ignore[method-assign]
+    try:
+        handled = asyncio.run(h._run_once(FakeClient()))
+        assert handled is False
+        assert not any(name == "pause_run" for name, _ in tool_calls)
+        assert any(name == "release_task" for name, _ in tool_calls)
+        assert h._llm_error_streak == 1
+        assert h._llm_backoff_until > 0
+    finally:
+        h.shutdown()
+
 
 
 

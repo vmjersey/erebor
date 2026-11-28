@@ -144,7 +144,7 @@ def test_spec_for_wires_registry_and_config():
     tools = parse_tools({"doi_lookup": {"type": "http", "url": "https://e"}})
     schemas = spec_for(at, tools)
     names = [s["function"]["name"] for s in schemas]
-    assert names == ["search_context", "arxiv_search", "doi_lookup", "read"]
+    assert names == ["search_context", "query_graph", "arxiv_search", "doi_lookup", "read"]
 
 
 def test_web_search_bing_challenge_regex(monkeypatch):

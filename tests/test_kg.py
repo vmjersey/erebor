@@ -152,12 +152,32 @@ def test_mcp_verify_ingests_kg_and_requeue_cleans_up(tmp_path):
     assert got["count"] == 1
     assert got["nodes"][0]["name"] == "alpha_t"
 
-    # Fail -> requeue cleans up KG for that task
-    store.transition(t.id, "removed")
+    # Verify provenance preservation: a second task referencing alpha_t does NOT overwrite t's ownership
     t2 = store.add_task("Temp", "d", "research", 10, "completed", "agent")
     store.set_result(t2.id, "alpha_t temp")
     verify_fn(task_id=t2.id)
-    store._conn.execute("UPDATE tasks SET state='completed' WHERE id=?", (t2.id,))
-    store._conn.commit()
     requeue_fn(task_id=t2.id)
+    assert store.kg_stats()["nodes"] == 1  # t's node is preserved!
+
+    # Requeueing the originating task t cleans up its KG node
+    requeue_fn(task_id=t.id)
     assert store.kg_stats()["nodes"] == 0
+
+
+def test_query_kg_or_matching_ranks_relevant_nodes(tmp_path):
+    store = TaskStore(tmp_path / "or_kg.db")
+    t1 = store.add_task("T1", "d", "planner", 10, "verified", "o")
+    store.ingest_kg_payload(
+        t1.id,
+        {
+            "nodes": [
+                {"name": "Triangle Estimator", "kind": "Algorithm", "summary": "Sub-quadratic streaming estimator"},
+                {"name": "Reservoir Sampling", "kind": "Algorithm", "summary": "Classical baseline"},
+            ],
+            "edges": [],
+        },
+    )
+    # Full task title contains words not all present in one node — OR matching still finds Triangle Estimator first!
+    res = store.query_kg(query="Implement streaming triangle estimator benchmark")
+    assert res["count"] >= 1
+    assert res["nodes"][0]["name"] == "Triangle Estimator"

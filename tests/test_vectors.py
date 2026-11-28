@@ -40,3 +40,6 @@ def test_vector_chunking_metadata_filter_and_distance_cutoff(tmp_path):
     # Deleting by task_id removes all chunks belonging to that task
     vs.delete("task-10", task_id=10)
     assert vs.count() == 1
+    assert vs.enabled is True
+    vs_disabled = VectorStore(tmp_path / "vs2")
+    assert vs_disabled.enabled is False

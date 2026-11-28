@@ -126,7 +126,7 @@ Sample file: [`configs/erebor.toml`](../configs/erebor.toml).
 
 - **`[vector_db]`** — `path` (`"./vector_store"`), `chunk_chars` (`1500`), `chunk_overlap` (`200`), `max_distance` (`0.75` cosine distance cutoff).
 - **`[llm]`** — Used by the daemon for **KG extraction** on `verify_task` and **agentic paper generation** (`/paper` / `erebor paper`). Keys: `api_key`, `base_url`, `model`, `temperature`, `timeout`, `max_retries`, `max_output_tokens`, `reasoning_effort`.
-- **`[embeddings]`** — OpenAI-compatible embeddings endpoint for ChromaDB (`api_key`, `base_url`, `model_name`, `timeout`). If `api_key` is empty, semantic indexing/search falls back or is disabled.
+- **`[embeddings]`** — OpenAI-compatible embeddings endpoint for ChromaDB (`api_key`, `base_url`, `model_name`, `timeout`). If `api_key` is empty, it automatically falls back to `[llm].api_key` (if both are empty, semantic indexing/search is disabled).
 - **`[podman]` & `[podman.images]`** — Authoritative container execution settings (`timeout`, `run_flags`, `images.default`, `images.code`, `images.research`). Automatically synced to worker agents on `register_agent` (local `agent.toml` overrides win).
 - **`[budget]`** — Global caps: `max_tokens` (`0` = unlimited) and `max_money` in USD (`0.0` = unlimited). Reaching either cap sets run status to `budget_exhausted`.
 - **`[pricing."<model>"]`** — Per-model fallback pricing in USD per 1M tokens (`input`, `output`), used when an API does not return `total_cost`. Synced automatically to both the orchestrator and worker agents on `register_agent`.
@@ -156,7 +156,7 @@ Opened with `PRAGMA journal_mode=WAL` and `PRAGMA foreign_keys=ON` behind a re-e
 - `task_dependencies` — Directed DAG edges `(task_id, depends_on)`.
 - `task_activity` — Timestamped stage log (`claim`, `search`, `tool`, `exec`, `llm_start`, `llm_done`, `nudge`, `retry`, `verify_start`, `verify_done`, `verify`, `result`, `error`, `released`).
 - `task_transcript` — Raw streamed LLM token deltas.
-- `task_verdicts` — Orchestrator review history (`verified`, `requeued`, `incomplete`, `failed`) with judge notes.
+- `task_verdicts` — Orchestrator review history (`verified`, `requeued`, `failed`) with judge notes.
 - `artefacts` — Registered files stored under `artefacts/task-<id>/` (`result.md`, `partial_result.md`, `main.py`, `last_execute.log`, plots, etc.).
 - `agents` — Registered worker harnesses and orchestrator (`uid` unique key, `name`, `agent_type`, `status`, `pid`, `workdir`, `hostname`, `last_seen`, `status_message`).
 - `orchestrator_activity` — Rolling 500-line orchestrator liveness & action log.
@@ -168,28 +168,29 @@ Opened with `PRAGMA journal_mode=WAL` and `PRAGMA foreign_keys=ON` behind a re-e
 **Task State Transitions (`VALID_TRANSITIONS`):**
 ```text
 proposed ──▶ queued ──▶ running ──▶ completed ──▶ verified  (indexed in ChromaDB + KG)
-   │           ▲  │        │            │
-   │           │  │        ├──▶ failed  ├──▶ queued (orchestrator requeue)
-   │           │  │        │            ├──▶ incomplete (transient marker)
+   │           ▲  │        │            │             │
+   │           │  │        ├──▶ failed  ├──▶ queued (orchestrator/dashboard requeue)
    │           │  │        │            └──▶ failed (exhausted max_requeues / superseded)
-   ▼           │  ▼        ▼            ▼
-removed ◀──────┴──┴────────┴────────────┴── (any state can transition to removed)
+   ▼           │  ▼        ▼            ▼             ▼
+removed ◀──────┴──┴────────┴────────────┴─────────────┘ (any state can transition to removed;
+                                                         dashboard Requeue returns completed/failed/verified/removed to queued)
 ```
 
-- **Terminal states for dependency satisfaction:** `verified`, `removed`, `failed`, `incomplete`. A queued task is **ready** only when all `depends_on` parents are `verified` (tasks blocked behind a `failed`/`removed` parent are flagged `unsatisfiable` / `never runs`).
+- **Terminal states for dependency satisfaction:** `verified`, `removed`, `failed`. A queued task is **ready** only when all `depends_on` parents are `verified` (tasks blocked behind a `failed`/`removed` parent are flagged `unsatisfiable` / `never runs`).
 - **Audit log (`audit.jsonl`):** Every task state transition is appended as a JSONL record `{ts, actor, task_id, from, to, detail}`.
 
 ### 2. Verified-Only Semantic Memory (`src/erebor/store/vectors.py`)
 
 - Embedded `chromadb.PersistentClient` (`task_context` collection, cosine distance).
 - **Verified-only discipline:** Tasks are chunked (`chunk_chars=1500`, `chunk_overlap=200`, paragraph/line-aligned) and upserted **only** when `verify_task` succeeds.
-- If a task is later requeued or failed (`requeue_task`, `fail_task`, `mark_final_retry`), its chunks are deleted from ChromaDB so stale/incorrect drafts never pollute `search_context`.
+- If a task is later requeued or failed (`requeue_task`, `fail_task`, or dashboard **Requeue**), its chunks are deleted from ChromaDB so stale/incorrect drafts never pollute `search_context`.
 
 ### 3. Verified-Only Research Knowledge Graph (`src/erebor/store/kg.py`)
 
 - On `verify_task`, the daemon runs a single `temperature=0.0` structured JSON extraction call via `self.llm` (falling back to deterministic `arXiv:` citation extraction if offline) to extract up to 12 canonical entities and 15 typed edges and upsert them into `kg_nodes` / `kg_edges`.
 - Extraction failures are logged and **never block** task verification.
-- On `requeue_task`, `fail_task`, or `mark_final_retry`, task-sourced KG edges and orphaned nodes are cleaned up via `delete_kg_for_task`.
+- `query_graph` uses ranked OR-matching across query tokens (weighting entity name matches higher than summaries), and node upserts preserve the original defining `source_task_id`.
+- On `requeue_task`, `fail_task`, or dashboard **Requeue**, task-sourced KG edges and orphaned nodes are cleaned up via `delete_kg_for_task`.
 
 ---
 
@@ -197,10 +198,9 @@ removed ◀──────┴──┴────────┴────
 
 Before opening the MCP server and dashboard, the daemon runs a deterministic recovery sweep:
 
-1. **Give up over-cap tasks:** Marks any `queued` task with `requeue_count > max_requeues` as `failed`.
-2. **Reset stuck `running` tasks:** Moves any `running` tasks left behind by a prior crash back to `queued` with cleared leases so workers can reclaim them cleanly.
-3. **Resolve stale `incomplete` tasks:** Requeues any transient `incomplete` tasks left mid-transition.
-4. **Recover blocked tasks:** Requeues transiently-failed tasks under `max_requeues` and cascade-fails queued tasks permanently blocked behind dead parents so the DAG never deadlocks.
+1. **Give up over-cap tasks:** Marks any non-terminal task with `requeue_count > max_requeues` as `failed`.
+2. **Reclaim expired `running` leases:** Moves only `running` tasks whose lease has expired back to `queued` (leaving live workers undisturbed).
+3. **Recover blocked tasks:** Requeues transiently-failed tasks under `max_requeues` and cascade-fails queued tasks permanently blocked behind dead parents so the DAG never deadlocks.
 
 ---
 
@@ -221,7 +221,7 @@ Before opening the MCP server and dashboard, the daemon runs a deterministic rec
 ### Tools
 
 - **Worker Tools:** `claim_task`, `renew_lease`, `release_task`, `submit_result`, `mark_failed`, `report_usage`, `report_activity`, `report_transcript`, `save_artefact`, `search_context`, `query_graph`, `register_agent`, `propose_task`.
-- **Orchestrator Tools:** `set_agent_types`, `approve_task`, `reject_task`, `verify_task`, `mark_incomplete`, `fail_task`, `requeue_task`, `requeue_running_tasks`, `mark_final_retry`, `create_task`, `get_dependents`, `add_dependencies`, `replace_dependencies`, `set_children_generated`, `add_verdict`, `orchestrator_heartbeat`, `publish_report`, `finalize_report`, `create_paper`, `end_erebor`.
+- **Orchestrator Tools:** `set_agent_types`, `approve_task`, `reject_task`, `verify_task`, `fail_task`, `requeue_task`, `requeue_running_tasks`, `set_run_steering`, `create_task`, `get_dependents`, `add_dependencies`, `replace_dependencies`, `set_children_generated`, `add_verdict`, `orchestrator_heartbeat`, `publish_report`, `finalize_report`, `create_paper`, `end_erebor`.
 - **General / Inspection Tools:** `get_task_detail` (full task body + latest `last_execute.log` / `exec_stdout.txt`), `set_priority`, `edit_task_description`, `start_run`.
 
 ---
@@ -230,12 +230,13 @@ Before opening the MCP server and dashboard, the daemon runs a deterministic rec
 
 | Route | Purpose |
 | --- | --- |
-| `/` | **Queue:** Run progress banner, clickable state/difficulty sidebar with hover definitions, search (`#id`/title/desc), state/agent/difficulty/sort filters, `+ Propose Task` drawer, and task table with `Blocked by` links |
-| `/task/{id}` | **Task Drill-Down:** Full metadata, collapsible **Manage Task** drawer (priority, description, End), Result with copy button, per-task Usage, live SSE **Activity** & **Raw transcript** streams (`/task/{id}/stream`), Review history, and Artefacts viewer/downloader |
+| `/` | **Queue:** Run progress banner (with **Awaiting Steering** controls when paused), clickable state/difficulty sidebar with hover definitions, search (`#id`/title/desc), state/agent/difficulty/sort filters, `+ Propose Task` drawer, and task table with `Blocked by` links |
+| `/dag` | **DAG Visualizer:** Interactive layered `<canvas>` view of the task dependency graph (depth from roots, state-colored nodes, directed `depends_on` edges, pan/zoom/fit, and click-to-inspect sidebar backed by `/dag/api`) |
+| `/task/{id}` | **Task Drill-Down:** Full metadata, collapsible **Manage Task** drawer (priority, description, **Requeue Task**, End), Result with copy button, per-task Usage, live SSE **Activity** & **Raw transcript** streams (`/task/{id}/stream`), Review history, and Artefacts viewer/downloader |
 | `/agents` | **Agents:** KPI summary strip (`Total`, `Working`, `Idle`, `Active Leases`), `All`/`Working`/`Idle` filter, and live worker cards showing current task, elapsed time, lease countdown, model/token/cost, latest activity step + mini-feed, or last completed task |
 | `/orchestrator` | **Orchestrator:** Liveness status (`active`/`stuck`), heartbeat age, current action, and live polling activity log (`/orchestrator/api`) |
 | `/memory` | **Verified Memory Explorer:** Two tabs — **Semantic Search** (live ChromaDB queries with similarity % bars, cosine distance, agent/cutoff filters, keyword highlights, and `/memory/api`) and **Knowledge Graph** (interactive force-directed `<canvas>` plot with drag/pan/zoom, hover neighborhood isolation, kind toggles, live Node Inspector, entity cards, `/memory/kg/api`, and `/memory/kg/graph`) |
-| `/run`, `/report`, `/paper` | Run controls (`Publish report`, `End run`), rendered Markdown report/paper views, downloads (`/report/download`, `/paper/download`), and live background agentic paper generation (`/create-paper`, `/paper/api`) |
+| `/run`, `/report`, `/paper` | Run controls (`Publish report`, `End run`, and **Generate more tasks** steering control via `/expand-tasks`), rendered Markdown report/paper views, downloads (`/report/download`, `/paper/download`), and live background agentic paper generation (`/create-paper`, `/paper/api`) |
 | `/usage` | KPI cards with `[budget]` cap gauges, SVG **Cost Share by Model** donut chart, and `By model` / `By task` tables |
 | `/analytics` | Verification pass rate, 1st-pass rate, throughput/duration, cost per verified task, productive vs failed spend, SVG **Task State Distribution** and **Cost by Agent Type** charts, difficulty mix bar, slow/stuck task detector, and recent retries/issues |
 | `/health` | JSON health check (`{"ok": true}`) |

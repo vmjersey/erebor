@@ -61,6 +61,10 @@ class VectorStore:
         self.chunk_overlap = int(chunk_overlap)
         self.max_distance = max_distance
 
+    @property
+    def enabled(self) -> bool:
+        return self._ef is not None
+
     def _embed(self, text: str) -> list[float]:
         if self._ef is None:
             raise RuntimeError("no embeddings config; cannot embed")

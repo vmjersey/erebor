@@ -56,6 +56,7 @@ erebor orchestrator --config ../../configs/orchestrator.toml --log-file orchestr
 | --- | --- | --- |
 | `--config PATH` | `$EREBOR_ORCHESTRATOR_CONFIG` or `orchestrator.toml` | Path to `orchestrator.toml` |
 | `--log-file PATH` | `[logging].file` or `orchestrator.log` | Log file path (resolved relative to `cwd`) |
+| `--reset-running` | `false` | Force-reset all currently `running` tasks back to `queued` on startup (default only reclaims expired leases, leaving live workers undisturbed) |
 
 ### Persistent Identity
 
@@ -98,9 +99,9 @@ Sample file: [`configs/orchestrator.toml`](../configs/orchestrator.toml).
 When `Orchestrator.run_forever()` connects to the daemon:
 
 1. **Registers itself** via `register_agent(name="orchestrator", agent_type="orchestrator", ...)`.
-2. **Syncs daemon settings:** Inherits `max_requeues` (if unset locally) and per-model `[pricing.*]` rates from `erebor.toml`.
-3. **Publishes `[[agent_types]]`:** Calls `set_agent_types` so all worker processes receive the latest personas, tool allowlists, and skills.
-4. **Orphan recovery:** Calls `requeue_running_tasks` once to return any stale `running` tasks from a prior crash back to `queued`.
+2. **Syncs daemon settings:** Inherits `max_requeues` (if unset locally), global `[budget]` caps, and per-model `[pricing.*]` rates from `erebor.toml`.
+3. **Publishes `[[agent_types]]`:** Calls `set_agent_types` (embedding custom `.md` skill file contents inline for remote workers) so all worker processes receive the latest personas, tool allowlists, and skills.
+4. **Orphan recovery:** Calls `requeue_running_tasks(force=False)` to reclaim only expired `running` leases (leaving live workers undisturbed). Pass `--reset-running` to force-reset all `running` tasks back to `queued`.
 5. **Emits heartbeats:** Sends `orchestrator_heartbeat` throughout every tick so `/orchestrator` shows live status (`active` vs `stuck`) and current action.
 
 ---
@@ -115,7 +116,7 @@ Every `poll_interval` seconds, `_tick()` reads `erebor://run` and `erebor://task
   TYPE | DIFFICULTY | TITLE | description | depends_on: #k
   ```
   Intra-batch `#k` references are rewritten to real database task IDs and wired via `add_dependencies`.
-- **Iterative expansion:** While `len(tasks) < max_decomposition_tasks` (and early-stop has not triggered), picks one unexpanded task (`children_generated == 0`, preferring already `verified`/`completed` tasks so children are grounded in real findings), fetches its full payload via `get_task_detail`, queries the **Knowledge Graph** (`query_graph`) for canonical entities and `CONTRADICTS` gaps, and calls `EXPAND_SYSTEM` with existing task titles (to prevent duplicates) and current vs. target `[difficulty]` counts.
+- **Grounded iterative expansion:** While `len(tasks) < max_decomposition_tasks` (and early-stop has not triggered), picks one unexpanded **`verified`** task (`children_generated == 0` and `dag_depth < max_decomposition_depth`, where `dag_depth` is measured from root tasks in `task_dependencies`), fetches its full payload via `get_task_detail`, queries the **Knowledge Graph** (`query_graph`) for canonical entities and `CONTRADICTS` gaps, and calls `EXPAND_SYSTEM` with existing task titles (to prevent duplicates) and current vs. target `[difficulty]` counts. When a human clicks **Generate more tasks** in the dashboard, the orchestrator fulfills that `expand_request` quota even if `max_decomposition_tasks` or early-stop was reached.
 - **No forced difficulty downgrading:** Every task keeps the `easy`/`medium`/`hard` difficulty chosen by the LLM.
 - **Routing discipline:** `AGENT_CAPABILITIES` enforces tool boundaries (e.g., never assigning Monte Carlo simulations or measured-runtime tasks to `research`, which lacks `execute`, and framing `planner` proofs as *"derive and prove, or falsify with a counterexample and prove the sharpest corrected version"*).
 
@@ -142,9 +143,9 @@ Every `poll_interval` seconds, `_tick()` reads `erebor://run` and `erebor://task
 
 ### 5. Completion Check, Early Stopping & Report Publishing (`_maybe_early_stop`, `_check_completion`, `_build_report`)
 - **Autonomous early stopping (`allow_early_stop = true`):** Once a verified foundation exists (`>= max(8, min(15, ceiling // 3))` verified tasks, re-checked every 5 newly verified tasks), the orchestrator builds a findings digest + canonical KG summary and asks `DECIDE_COMPLETE_SYSTEM` whether the research question is already sufficiently answered. If `YES`, it halts further DAG expansion so remaining queued/running tasks finish cleanly and the run publishes early instead of expanding all the way to `max_decomposition_tasks`.
-- **Final completion & publishing:** When the queue has no `proposed`, `queued`, `running`, or `completed` tasks remaining (and at least one `verified` task exists), builds a compact digest of verified findings and asks `DECIDE_COMPLETE_SYSTEM` whether the research question is sufficiently answered.
-- If `YES` (or expansion ceiling/early-stop is reached), generates an executive introduction (`REPORT_INTRO_SYSTEM`), compiles all verified task deliverables into structured Markdown, and calls `publish_report` (marking the run `answered`).
-- **Manual early finish:** Researchers can also conclude a run at any time via **Publish report** on `/run` (or `erebor publish`), or bound spend via `[budget]` in `erebor.toml`.
+- **Final completion & human-in-the-loop steering:** When the queue has no `proposed`, `queued`, `running`, or `completed` tasks remaining (and at least one `verified` task exists), builds a compact digest of verified findings and asks `DECIDE_COMPLETE_SYSTEM` whether the research question is sufficiently answered.
+- If `YES`, generates an executive introduction (`REPORT_INTRO_SYSTEM`), compiles all verified task deliverables into structured Markdown, and calls `publish_report` (marking the run `answered`).
+- If `NO`, marks the run `awaiting_steering` and waits for human input on the dashboard — use **Generate more tasks** (specifying `N` tasks) to expand the DAG further, or **Publish report** (`erebor publish`) to conclude as-is.
 
 ---
 

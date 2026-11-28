@@ -37,6 +37,7 @@ def _task_dict(t: Task, store: TaskStore | None = None, lean: bool = False) -> d
         d["ready"] = store.dependencies_satisfied(t.id)
         d["unsatisfiable"] = store.unsatisfiable(t.id)
         d["followups"] = store.get_followups(t.id)
+        d["dag_depth"] = store.task_dag_depth(t.id)
     return d
 
 
@@ -223,10 +224,10 @@ class EreborServer:
         def get_artefact(task_id: int, name: str) -> str:
             import base64
 
-            base_name = os.path.basename(name or "")
-            if not base_name:
+            safe_name = TaskStore._safe_artefact_name(name or "")
+            if not (name or "").strip():
                 return json.dumps({"ok": False, "error": "invalid artefact name"})
-            fpath = os.path.join(self.artefacts_path, f"task-{int(task_id)}", base_name)
+            fpath = os.path.join(self.artefacts_path, f"task-{int(task_id)}", *safe_name.split("/"))
             if not os.path.isfile(fpath):
                 return json.dumps({"ok": False, "error": "artefact not found"})
             max_bytes = 2 * 1024 * 1024
@@ -236,10 +237,10 @@ class EreborServer:
             raw = open(fpath, "rb").read()
             try:
                 text = raw.decode("utf-8")
-                return json.dumps({"ok": True, "name": base_name, "encoding": "utf-8", "content": text})
+                return json.dumps({"ok": True, "name": safe_name, "encoding": "utf-8", "content": text})
             except UnicodeDecodeError:
                 b64 = base64.b64encode(raw).decode("ascii")
-                return json.dumps({"ok": True, "name": base_name, "encoding": "base64", "content": b64})
+                return json.dumps({"ok": True, "name": safe_name, "encoding": "base64", "content": b64})
 
         @s.tool(name="report_usage", description="Report token/cost usage to the global budget from outside the daemon.")
         def report_usage(input_tokens: int, output_tokens: int, cost: float | None = None, model: str = "", task_id: int | None = None) -> str:
@@ -289,6 +290,13 @@ class EreborServer:
         def start_run(question: str) -> str:
             _, rs = self.store.start_run(question)
             return json.dumps({"ok": True, "status": rs.status})
+
+        @s.tool(name="pause_run", description="Soft-pause the current run (blocks new task claims while active tasks finish).")
+        def pause_run(reason: str = "") -> str:
+            paused, rs = self.store.pause_run()
+            if paused and reason:
+                self.store.audit.record("agent", None, "running", "paused", detail=reason[:300])
+            return json.dumps({"ok": True, "paused": paused, "status": rs.status})
 
         @s.tool(name="end_erebor", description="End Erebor run.")
         def end_erebor(reason: str = "ended") -> str:
@@ -340,12 +348,7 @@ class EreborServer:
                     log.warning("verify_task: kg indexing failed for task %s (%s); task still verified", task_id, type(exc).__name__)
             return json.dumps({"ok": True})
 
-        @s.tool(name="mark_incomplete", description="Orchestrator: mark a completed task as incomplete (a follow-up task carries the remaining work; the original is then failed once replaced).")
-        def mark_incomplete(task_id: int) -> str:
-            t = self.store.transition(task_id, "incomplete", actor="orchestrator", detail="judged incomplete")
-            return json.dumps({"ok": True, "state": t.state if t else None})
-
-        @s.tool(name="fail_task", description="Orchestrator: move a completed/incomplete task to the terminal `failed` state (it was superseded by replacement sub-tasks or given up after max requeues).")
+        @s.tool(name="fail_task", description="Orchestrator: move a completed task to the terminal `failed` state (it was superseded by replacement sub-tasks or given up after max requeues).")
         def fail_task(task_id: int) -> str:
             cur = self.store.get_task(task_id)
             if not cur:
@@ -384,19 +387,15 @@ class EreborServer:
             self.store.incr_requeue_count(task_id)
             return json.dumps({"ok": True})
 
-        @s.tool(name="requeue_running_tasks", description="Orchestrator: on startup, push every currently-running task back to queued (crash/orphan recovery).")
-        def requeue_running_tasks() -> str:
-            ids = self.store.reset_stuck_running()
+        @s.tool(name="requeue_running_tasks", description="Orchestrator: on startup, reclaim expired running leases back to queued (or force-reset all running tasks when force=True).")
+        def requeue_running_tasks(force: bool = False) -> str:
+            ids = self.store.reset_stuck_running() if force else self.store.reset_expired_running()
             return json.dumps({"ok": True, "count": len(ids)})
 
-        @s.tool(name="mark_final_retry", description="Orchestrator: give a completed task one last requeue, seeded with its own partial output, so it has a final retry before the follow-up chain stops.")
-        def mark_final_retry(task_id: int, new_description: str = "") -> str:
-            cid = self.store.forget_embedding(task_id)
-            if cid and self.vectors is not None:
-                self.vectors.delete(cid, task_id=task_id)
-            self.store.delete_kg_for_task(task_id)
-            t = self.store.final_retry_task(task_id, new_description)
-            return json.dumps({"ok": True, "state": t.state if t else None})
+        @s.tool(name="set_run_steering", description="Orchestrator: set awaiting_steering flag and optionally consume human-requested expansion quota.")
+        def set_run_steering(awaiting_steering: bool = False, consume_expand: int = 0) -> str:
+            rs = self.store.set_steering(awaiting=awaiting_steering, consume_expand=consume_expand)
+            return json.dumps({"ok": True, "awaiting_steering": rs.awaiting_steering, "expand_request": rs.expand_request})
 
         @s.tool(name="create_task", description="Orchestrator: create a task directly in queued state.")
         def create_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, followup_of: int | None = None, difficulty: str = "medium") -> str:
@@ -439,10 +438,15 @@ class EreborServer:
         def create_paper() -> str:
             from .paper import generate_research_paper
             rs = self.store.get_run()
-            if not rs.final_report:
-                return json.dumps({"ok": False, "error": "No final report available"})
+            report_text = rs.final_report or ""
+            if not report_text.strip():
+                verified_tasks = self.store.get_tasks(["verified"])
+                if verified_tasks:
+                    report_text = self.store.format_report(verified_tasks, question=rs.question)
+            if not report_text.strip():
+                return json.dumps({"ok": False, "error": "No final report or verified tasks available"})
             paper_text = generate_research_paper(
-                rs.final_report,
+                report_text,
                 question=rs.question,
                 llm=self.llm,
                 store=self.store,
@@ -465,6 +469,10 @@ class EreborServer:
                         "timeout": int(getattr(self.podman, "timeout", 120) or 120),
                     },
                     "max_requeues": self.max_requeues,
+                    "budget": {
+                        "max_tokens": int(self.budget.caps.max_tokens or 0),
+                        "max_money": float(self.budget.caps.max_money or 0.0),
+                    },
                     "pricing": {
                         m: {"input": float(ip), "output": float(op)}
                         for m, (ip, op) in (self.budget.pricing or {}).items()
@@ -534,6 +542,8 @@ class EreborServer:
                     "has_report": bool(rs.final_report),
                     "paper_link": "/paper" if rs.final_paper else None,
                     "has_paper": bool(rs.final_paper),
+                    "awaiting_steering": bool(rs.awaiting_steering),
+                    "expand_request": int(rs.expand_request or 0),
                 }
             )
 
@@ -563,6 +573,9 @@ class EreborServer:
                     "tokens_in": self.budget.tokens_in,
                     "tokens_out": self.budget.tokens_out,
                     "cost": self.budget.cost,
+                    "max_tokens": int(self.budget.caps.max_tokens or 0),
+                    "max_money": float(self.budget.caps.max_money or 0.0),
+                    "exhausted": bool(self.budget.exhausted()),
                     "by_model": by_model,
                 }
             )

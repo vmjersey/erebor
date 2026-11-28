@@ -14,7 +14,6 @@ class TaskState(StrEnum):
     RUNNING = "running"
     COMPLETED = "completed"
     VERIFIED = "verified"
-    INCOMPLETE = "incomplete"
     FAILED = "failed"
     REMOVED = "removed"
 
@@ -112,7 +111,6 @@ class EreborConfig:
     podman: PodmanConfig = field(default_factory=PodmanConfig)
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     pricing: dict[str, tuple[float, float]] = field(default_factory=dict)  # model -> (in,out) per 1M tokens
-    orchestrator_agent_max: int = 3
     lease_ttl_seconds: float = 240.0
     orchestrator_stale_seconds: float = 60.0  # how old a heartbeat may be before the dashboard flags the orchestrator as stuck
     max_followup_depth: int = 5
@@ -199,7 +197,6 @@ class OrchestratorConfig:
     poll_interval: float = 1.0
     max_concurrent_judgements: int = 4
     llm: LLMConfig = field(default_factory=LLMConfig)
-    budget: BudgetConfig = field(default_factory=BudgetConfig)
     pricing: dict[str, tuple[float, float]] = field(default_factory=dict)
     max_followup_depth: int = 5
     max_requeues: int | None = None  # None = inherit from daemon (erebor.toml)
@@ -261,6 +258,8 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
             model_name=e.get("model_name", cfg.embeddings.model_name),
             timeout=float(e.get("timeout", cfg.embeddings.timeout)),
         )
+    if not cfg.embeddings.api_key and cfg.llm.api_key:
+        cfg.embeddings.api_key = cfg.llm.api_key
 
     if "podman" in data:
         cfg.podman = parse_podman(data["podman"])
@@ -272,7 +271,6 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
     if "pricing" in data:
         cfg.pricing = parse_pricing(data["pricing"])
 
-    cfg.orchestrator_agent_max = int(data.get("orchestrator_agent_max", cfg.orchestrator_agent_max))
     cfg.lease_ttl_seconds = float(data.get("lease_ttl_seconds", cfg.lease_ttl_seconds))
     cfg.orchestrator_stale_seconds = float(data.get("orchestrator_stale_seconds", cfg.orchestrator_stale_seconds))
     cfg.max_followup_depth = int(data.get("max_followup_depth", cfg.max_followup_depth))
@@ -290,18 +288,6 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
             d: max(0, int(raw_diff.get(d, cfg.difficulty_target[d])))
             for d in TASK_DIFFICULTIES
         }
-
-    for raw in data.get("agent_types", []):
-        cfg.agent_types.append(
-            AgentType(
-                id=raw["id"],
-                name=raw.get("name", raw["id"]),
-                description=raw.get("description", ""),
-                system_prompt=raw.get("system_prompt", ""),
-                tools=list(raw.get("tools", [])),
-                skills=list(raw.get("skills", [])),
-            )
-        )
 
     if "logging" in data:
         lg = data["logging"]
@@ -380,9 +366,6 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
 
     if "llm" in data:
         cfg.llm = parse_llm(data["llm"])
-    if "budget" in data:
-        b = data["budget"]
-        cfg.budget = BudgetConfig(max_tokens=int(b.get("max_tokens", 0)), max_money=float(b.get("max_money", 0.0)))
     if "pricing" in data:
         cfg.pricing = parse_pricing(data["pricing"])
 

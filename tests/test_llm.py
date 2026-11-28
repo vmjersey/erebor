@@ -174,3 +174,27 @@ def test_request_kwargs_per_call_overrides():
     assert cfg.reasoning_effort == "medium"
 
 
+def test_chat_stream_includes_stream_options_and_tracks_reasoning():
+    cfg = LLMConfig(api_key="x", base_url="http://llm.test/v1", model="gpt-4o-mini")
+    b = Budget()
+    client = LLMClient(cfg, b)
+    seen_kwargs = {}
+
+    class _Chunk:
+        def __init__(self, reason=None, finish_reason=None):
+            self.choices = [
+                type("_Ch", (), {"delta": type("_D", (), {"content": None, "reasoning_content": reason})(), "finish_reason": finish_reason})()
+            ]
+            self.usage = None
+
+    def _create(_self, **kw):
+        seen_kwargs.update(kw)
+        return iter([_Chunk(reason="thinking...", finish_reason="length")])
+
+    client._client = type("_S", (), {"chat": type("_C", (), {"completions": type("_P", (), {"create": _create})()})()})()
+    out = client.chat_stream([{"role": "user", "content": "hi"}])
+    assert seen_kwargs.get("stream_options") == {"include_usage": True}
+    assert out == "thinking..."
+    assert client.last_from_reasoning is True
+
+

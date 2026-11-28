@@ -107,8 +107,7 @@ class Daemon:
         """Startup recovery of the queue before any agent can claim work.
 
         - Give up on tasks whose requeue tally exceeds max_requeues.
-        - Re-queue any stale `incomplete` marker left by a crash (their work is unfinished;
-          failing them would poison their dependents).
+        - Reclaim only expired `running` leases (leaving live workers undisturbed).
         - Requeue transient failed tasks (e.g. LLM-connectivity blips) and cascade-fail any
           queued task that is now permanently blocked by a truly gave-up parent, so a
           deadlocked graph can finish instead of freezing.
@@ -117,14 +116,10 @@ class Daemon:
         if n:
             console(f"erebor-daemon: gave up on {n} task(s) over the requeue cap ({self.cfg.max_requeues})")
             log.warning("startup sweep: %s queued task(s) over requeue cap marked failed", n)
-        reset_running = self.store.reset_stuck_running()
+        reset_running = self.store.reset_expired_running()
         if reset_running:
-            console(f"erebor-daemon: pushed {len(reset_running)} running task(s) back to queued")
-            log.info("startup sweep: pushed %s running task(s) back to queued", len(reset_running))
-        resolved = self.store.resolve_stale_incomplete()
-        if resolved:
-            console(f"erebor-daemon: requeued {resolved} stale incomplete task(s)")
-            log.warning("startup sweep: %s stale incomplete task(s) requeued", resolved)
+            console(f"erebor-daemon: reclaimed {len(reset_running)} expired running task(s) back to queued")
+            log.info("startup sweep: reclaimed %s expired running task(s) back to queued", len(reset_running))
         rec = self.store.recover_blocked_tasks(int(self.cfg.max_requeues or 0))
         if rec["requeued"]:
             console(f"erebor-daemon: requeued {len(rec['requeued'])} transient failed task(s)")
@@ -132,7 +127,7 @@ class Daemon:
         if rec["cascaded"]:
             console(f"erebor-daemon: cascade-failed {len(rec['cascaded'])} task(s) blocked behind a dead parent")
             log.warning("startup sweep: cascade-failed %s blocked tasks", len(rec["cascaded"]))
-        return n + len(reset_running) + resolved + len(rec["requeued"]) + len(rec["cascaded"])
+        return n + len(reset_running) + len(rec["requeued"]) + len(rec["cascaded"])
 
     def run(self) -> None:
         # Give up on over-requeued queued tasks before anything can claim them.

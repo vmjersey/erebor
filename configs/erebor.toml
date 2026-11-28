@@ -37,7 +37,7 @@ timeout = 60            # per-request timeout (seconds); prevents hangs on unres
 max_retries = 1
 
 [embeddings]
-api_key = ""            # defaults to [llm] if empty is not enough here
+api_key = ""            # falls back to [llm].api_key when empty
 base_url = "https://api.openai.com/v1"
 model_name = "text-embedding-3-small"
 timeout = 60

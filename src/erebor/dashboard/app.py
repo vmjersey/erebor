@@ -20,6 +20,7 @@ from ..store.vectors import VectorStore
 
 NAV = [
     ("/", "Queue", "queue"),
+    ("/dag", "DAG", "dag"),
     ("/agents", "Agents", "agents"),
     ("/orchestrator", "Orchestrator", "orchestrator"),
     ("/memory", "Memory", "memory"),
@@ -313,7 +314,7 @@ def _base_html(current: str = "queue") -> str:
       .pill.state-verified,.pill.state-answered,.pill.state-active{{background:var(--ok-bg); color:var(--ok)}}
       .pill.state-running,.pill.state-working{{background:rgba(14,165,233,.16); color:#0284c7}}
       html[data-theme="dark"] .pill.state-running,html[data-theme="dark"] .pill.state-working{{background:rgba(56,189,248,.18); color:#38bdf8}}
-      .pill.state-completed{{background:var(--warn-bg); color:var(--warn)}}
+      .pill.state-completed,.pill.state-paused{{background:var(--warn-bg); color:var(--warn)}}
       .pill.state-queued,.pill.state-idle{{background:rgba(148,163,184,.16); color:#475569}}
       html[data-theme="dark"] .pill.state-queued,html[data-theme="dark"] .pill.state-idle{{background:rgba(148,163,184,.18); color:#cbd5e1}}
       .pill.state-proposed{{background:rgba(99,102,241,.14); color:#4f46e5}}
@@ -350,6 +351,11 @@ def _base_html(current: str = "queue") -> str:
       html[data-theme="dark"] .sw-btn-primary:hover{{color:#0b111b}}
       .sw-btn-danger{{color:var(--bad); border-color:rgba(239,68,68,.35)}}
       .sw-btn-danger:hover{{background:var(--bad-bg); border-color:var(--bad); color:var(--bad)}}
+      .sw-btn-ok{{color:var(--ok); border-color:rgba(34,197,94,.4)}}
+      .sw-btn-ok:hover{{background:var(--ok-bg); border-color:var(--ok); color:var(--ok)}}
+      .sw-btn-warn{{color:var(--warn); border-color:rgba(234,179,8,.45)}}
+      .sw-btn-warn:hover{{background:var(--warn-bg); border-color:var(--warn); color:var(--warn)}}
+      .sw-btn:disabled{{opacity:.42; cursor:not-allowed; pointer-events:none}}
       .sw-kpi-grid{{display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:.85rem; margin-bottom:1.15rem}}
       .sw-chart-grid{{display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:1.15rem; margin-bottom:1.15rem}}
       .sw-donut-wrap{{display:flex; align-items:center; gap:1.25rem; flex-wrap:wrap}}
@@ -387,6 +393,15 @@ def _base_html(current: str = "queue") -> str:
       .sw-table-wrap{{overflow-x:auto; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface)}}
       .sw-layout{{display:flex; gap:1.35rem; align-items:flex-start}}
       .sw-sidebar{{flex:0 0 220px; position:sticky; top:72px}}
+      .sw-sidebar-right{{flex:0 0 205px; position:sticky; top:72px}}
+      .sw-ctrl-card{{
+        background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
+        padding:1rem; box-shadow:var(--shadow);
+      }}
+      .sw-ctrl-stack{{display:flex; flex-direction:column; gap:.55rem; margin-top:.75rem}}
+      .sw-ctrl-stack form{{margin:0}}
+      .sw-ctrl-btn{{width:100%; text-align:center; padding:.48rem .75rem; font-weight:600}}
+      .sw-ctrl-hint{{font-size:.76rem; color:var(--muted); margin-top:.75rem; line-height:1.45}}
       .sw-content{{flex:1; min-width:0}}
       .sw-stat{{
         background:var(--surface); border:1px solid var(--border); border-radius:10px;
@@ -427,7 +442,7 @@ def _base_html(current: str = "queue") -> str:
       .line:last-child{{border-bottom:none}}
       .line code{{color:var(--muted); margin-right:.5rem; font-size:.78rem}}
       button{{font:inherit}}
-      @media (max-width: 900px){{ .sw-layout{{flex-direction:column}} .sw-sidebar{{width:100%; position:static}} }}
+      @media (max-width: 1100px){{ .sw-layout{{flex-direction:column}} .sw-sidebar,.sw-sidebar-right{{width:100%; position:static}} }}
     </style></head><body>
     <header class="sw-header"><div class="sw-header-inner">
       <a class="sw-brand" href="/" style="text-decoration:none">
@@ -546,7 +561,7 @@ def build_app(
     def _has_report_source(rs) -> bool:
         if rs.final_report and rs.final_report.strip():
             return True
-        for p in (Path("report.md"), Path(artefacts_path) / "report.md", Path("runs/01/report.md")):
+        for p in (Path("report.md"), Path(artefacts_path) / "report.md"):
             if p.is_file():
                 return True
         return bool(store.get_tasks(["verified"]))
@@ -567,7 +582,7 @@ def build_app(
         )
 
     _SEMANTIC_STATES = {
-        "verified", "running", "completed", "queued", "proposed", "incomplete",
+        "verified", "running", "completed", "queued", "proposed",
         "failed", "removed", "blocked", "working", "idle", "active", "stuck",
         "answered", "ended", "budget_exhausted",
     }
@@ -649,7 +664,6 @@ def build_app(
             "verified": sum(1 for t in all_tasks if t.state == "verified"),
             "running": sum(1 for t in all_tasks if t.state == "running"),
             "completed": sum(1 for t in all_tasks if t.state == "completed"),
-            "incomplete": sum(1 for t in all_tasks if t.state == "incomplete"),
             "failed": sum(1 for t in all_tasks if t.state == "failed"),
             "removed": sum(1 for t in all_tasks if t.state == "removed"),
             "blocked": sum(1 for t in all_tasks if t.state == "queued" and t.id not in ready),
@@ -771,7 +785,6 @@ def build_app(
             ("running", "Running", {"state": "running"}, counts["running"], "ok", "Tasks currently claimed and being executed by an active worker agent."),
             ("awaiting", "Awaiting verification", {"state": "completed"}, counts["completed"], "bad", "Tasks completed by an agent and waiting for the orchestrator to verify their results."),
             ("verified", "Verified", {"state": "verified"}, counts["verified"], "ok", "Tasks whose results passed orchestrator verification, are indexed in ChromaDB, and contribute to the final report."),
-            ("incomplete", "Incomplete", {"state": "incomplete"}, counts["incomplete"], "", "Transient marker for a completed task judged partially done while waiting to be requeued or replaced."),
             ("failed", "Failed", {"state": "failed"}, counts["failed"], "bad", "Terminal state for tasks that exhausted max_requeues (and were superseded by rewrite sub-tasks) or are permanently blocked."),
             ("removed", "Removed", {"state": "removed"}, counts["removed"], "", "Tasks manually ended from the dashboard or rejected by the orchestrator."),
         ]
@@ -832,8 +845,79 @@ def build_app(
         agent_type_opts = "".join(
             f"<option value='{_escape(at)}'>{_escape(at)}</option>" for at in agent_type_choices
         )
+        steering_banner = ""
+        if rs_top.awaiting_steering and rs_top.status == "running":
+            steering_banner = (
+                "<div class='sw-card' style='border-left:4px solid var(--warn); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:.75rem'>"
+                "<div><span class='pill state-completed'>Awaiting Steering</span> "
+                "<b>All current tasks finished, but the orchestrator judged more work may be needed.</b></div>"
+                "<div class='sw-fields'>"
+                "<form class='sw-fields' method='post' action='/expand-tasks'>"
+                "<input type='hidden' name='next' value='/'>"
+                "<label>Generate</label><input type='number' name='count' value='5' min='1' max='50' style='width:68px'>"
+                "<button class='sw-btn sw-btn-primary'>Generate tasks</button></form>"
+                "<form class='sw-form' method='post' action='/publish-report'><button class='sw-btn'>Publish report</button></form>"
+                "</div></div>"
+            )
+        can_start = rs_top.status == "paused" or (rs_top.status == "idle" and bool((rs_top.question or "").strip()))
+        can_pause = rs_top.status == "running"
+        can_stop = rs_top.status in ("running", "paused")
+        start_title = (
+            "Resume the paused run"
+            if rs_top.status == "paused"
+            else "Start the run using the configured question"
+            if rs_top.status == "idle" and (rs_top.question or "").strip()
+            else "No configured question to start"
+            if rs_top.status == "idle"
+            else f"Cannot start while run is {rs_top.status}"
+        )
+        pause_title = (
+            "Soft-pause: stop new task claims while active tasks finish and completed tasks continue verifying"
+            if can_pause
+            else f"Cannot pause while run is {rs_top.status}"
+        )
+        stop_title = (
+            "End the run (stops task claiming and orchestration)"
+            if can_stop
+            else f"Run is already {rs_top.status}"
+        )
+        ctrl_hint = (
+            "Soft pause active: running tasks finish and completed tasks still verify; new claims and task generation are held."
+            if rs_top.status == "paused"
+            else "Run is active. Pause holds new claims; Stop ends the run."
+            if rs_top.status == "running"
+            else "Ready to start with the configured question."
+            if can_start
+            else "Run is idle with no question set yet."
+            if rs_top.status == "idle"
+            else f"Run finished ({rs_top.status})."
+        )
+        controls_panel = (
+            f"<aside class='sw-sidebar sw-sidebar-right'>"
+            f"<div class='sw-ctrl-card'>"
+            f"<div style='display:flex; align-items:center; justify-content:space-between; gap:.5rem'>"
+            f"<h3 style='margin:0'>Controls</h3>{_pill(rs_top.status)}"
+            f"</div>"
+            f"<div class='sw-ctrl-stack'>"
+            f"<form method='post' action='/run/start'>"
+            f"<input type='hidden' name='next' value='/'>"
+            f"<button class='sw-btn sw-btn-ok sw-ctrl-btn' title='{_escape(start_title)}'{'' if can_start else ' disabled'}>&#9654; Start</button>"
+            f"</form>"
+            f"<form method='post' action='/run/pause'>"
+            f"<input type='hidden' name='next' value='/'>"
+            f"<button class='sw-btn sw-btn-warn sw-ctrl-btn' title='{_escape(pause_title)}'{'' if can_pause else ' disabled'}>&#9208; Pause</button>"
+            f"</form>"
+            f"<form method='post' action='/run/stop' onsubmit=\"return confirm('Stop this run? Workers and the orchestrator will stop and the run will be marked ended.');\">"
+            f"<input type='hidden' name='next' value='/'>"
+            f"<button class='sw-btn sw-btn-danger sw-ctrl-btn' title='{_escape(stop_title)}'{'' if can_stop else ' disabled'}>&#9209; Stop</button>"
+            f"</form>"
+            f"</div>"
+            f"<div class='sw-ctrl-hint'>{_escape(ctrl_hint)}</div>"
+            f"</div>"
+            f"</aside>"
+        )
         return _base_html("queue") + (
-            f"{run_banner}"
+            f"{run_banner}{steering_banner}"
             f"<div class='sw-layout'>"
             f"<aside class='sw-sidebar'>"
             f"<h3 style='margin-top:0'>Queue summary</h3>{stat_cells}"
@@ -855,8 +939,227 @@ def build_app(
             f"<div class='sw-table-wrap'><table><thead><tr><th>ID</th><th>Title</th><th>Desc</th>"
             f"<th>Agent</th><th>Difficulty</th><th>State</th><th>Blocked by</th><th>Requeues</th><th>End</th></tr></thead>"
             f"<tbody>{rows}</tbody></table></div>"
-            f"</div></div>"
+            f"</div>"
+            f"{controls_panel}"
+            f"</div>"
         ) + _end_html()
+
+    @app.get("/dag/api")
+    def dag_api() -> Response:
+        return Response(
+            json.dumps(store.get_dag_data()),
+            media_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/dag", response_class=HTMLResponse)
+    def dag_page(request: Request) -> str:
+        dag = store.get_dag_data()
+        n_nodes = len(dag["nodes"])
+        n_edges = len(dag["edges"])
+        max_d = max((n["depth"] for n in dag["nodes"]), default=0)
+        state_colors_js = json.dumps(
+            {
+                "verified": "#4ade80",
+                "running": "#38bdf8",
+                "completed": "#fbbf24",
+                "queued": "#94a3b8",
+                "proposed": "#a5b4fc",
+                "failed": "#f87171",
+                "removed": "#475569",
+            }
+        )
+        legend = "".join(
+            f"<span class='sw-kg-pill' style='cursor:default'><span class='sw-kg-dot' style='background:{col}'></span>{st}</span>"
+            for st, col in (
+                ("verified", "#4ade80"),
+                ("running", "#38bdf8"),
+                ("completed", "#fbbf24"),
+                ("queued", "#94a3b8"),
+                ("proposed", "#a5b4fc"),
+                ("failed", "#f87171"),
+            )
+        )
+        dag_script = f"""
+        <script>
+        (function(){{
+          var canvas = document.getElementById('dag-canvas');
+          if (!canvas) return;
+          var ctx = canvas.getContext('2d');
+          var inspector = document.getElementById('dag-inspector');
+          var COLORS = {state_colors_js};
+          var nodes = [], edges = [], byId = {{}};
+          var cam = {{x: 0, y: 0, s: 1}};
+          var hovered = null, selected = null, panning = false;
+          var dragStart = {{x: 0, y: 0, cx: 0, cy: 0}};
+
+          function esc(s) {{
+            return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+          }}
+          function resize() {{
+            var dpr = window.devicePixelRatio || 1;
+            var w = canvas.clientWidth || 760, h = canvas.clientHeight || 540;
+            canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          }}
+          resize();
+          window.addEventListener('resize', resize);
+
+          function screenToWorld(sx, sy) {{
+            var w = canvas.clientWidth, h = canvas.clientHeight;
+            return {{ x: (sx - w/2) / cam.s - cam.x, y: (sy - h/2) / cam.s - cam.y }};
+          }}
+          function hitTest(sx, sy) {{
+            var p = screenToWorld(sx, sy);
+            for (var i = nodes.length - 1; i >= 0; i--) {{
+              var n = nodes[i];
+              var dx = p.x - n.x, dy = p.y - n.y;
+              if (dx*dx + dy*dy <= 22*22) return n;
+            }}
+            return null;
+          }}
+          function fitView() {{
+            if (!nodes.length) return;
+            var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+            nodes.forEach(function(n){{
+              if (n.x < minX) minX = n.x; if (n.x > maxX) maxX = n.x;
+              if (n.y < minY) minY = n.y; if (n.y > maxY) maxY = n.y;
+            }});
+            var w = canvas.clientWidth || 760, h = canvas.clientHeight || 540;
+            var spanX = Math.max(120, maxX - minX + 160), spanY = Math.max(120, maxY - minY + 140);
+            cam.s = Math.max(0.2, Math.min(1.6, Math.min(w / spanX, h / spanY)));
+            cam.x = -(minX + maxX) / 2; cam.y = -(minY + maxY) / 2;
+          }}
+          function renderInspector(n) {{
+            if (!inspector) return;
+            if (!n) {{
+              inspector.innerHTML = '<div class="sw-stat-label">Task Inspector</div><p class="dim" style="font-size:.84rem">Click any task node to inspect its state, dependencies, and jump to its detail page.</p>';
+              return;
+            }}
+            var col = COLORS[n.state] || '#94a3b8';
+            var deps = (n.parents || []).map(function(pid){{
+              var p = byId[pid];
+              return p ? '<div class="line" style="font-size:.8rem"><a href="/task/'+p.id+'">#'+p.id+' '+esc(p.title)+'</a> <span class="dim">['+esc(p.state)+']</span></div>' : '';
+            }}).join('') || '<div class="dim" style="font-size:.8rem">Root task (no dependencies)</div>';
+            inspector.innerHTML =
+              '<div style="display:flex; justify-content:space-between; align-items:center; gap:.4rem">' +
+                '<span class="sw-kg-pill" style="cursor:default"><span class="sw-kg-dot" style="background:'+col+'"></span>'+esc(n.state)+'</span>' +
+                '<a href="/task/'+n.id+'" class="sw-btn sw-btn-primary" style="font-size:.76rem; padding:.18rem .5rem">Open Task #'+n.id+' &rarr;</a>' +
+              '</div>' +
+              '<div style="font-weight:700; font-size:1rem">#'+n.id+' '+esc(n.title)+'</div>' +
+              '<div style="font-size:.8rem; color:var(--muted)">Agent: <b>'+esc(n.agent_type||'-')+'</b> &middot; Difficulty: <b>'+esc(n.difficulty)+'</b> &middot; Depth: <b>'+n.depth+'</b> &middot; Requeues: <b>'+n.requeue_count+'</b></div>' +
+              '<div class="sw-stat-label" style="margin-top:.35rem">Depends on</div>' + deps;
+          }}
+          function draw() {{
+            var w = canvas.clientWidth || 760, h = canvas.clientHeight || 540;
+            var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+            ctx.clearRect(0, 0, w, h);
+            ctx.save();
+            ctx.translate(w/2, h/2);
+            ctx.scale(cam.s, cam.s);
+            ctx.translate(cam.x, cam.y);
+            var focus = hovered || selected;
+            edges.forEach(function(e){{
+              var s = byId[e.src], t = byId[e.dst];
+              if (!s || !t) return;
+              var hi = focus && (e.src === focus.id || e.dst === focus.id);
+              ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(t.x, t.y);
+              ctx.strokeStyle = hi ? (dark ? '#7dd3fc' : '#0284c7') : (dark ? 'rgba(148,163,184,0.3)' : 'rgba(100,116,139,0.35)');
+              ctx.lineWidth = (hi ? 2.0 : 1.0) / cam.s;
+              ctx.stroke();
+              var ang = Math.atan2(t.y - s.y, t.x - s.x);
+              var ax = t.x - Math.cos(ang) * 18, ay = t.y - Math.sin(ang) * 18;
+              var al = 7 / cam.s;
+              ctx.beginPath(); ctx.moveTo(ax, ay);
+              ctx.lineTo(ax - al*Math.cos(ang - 0.42), ay - al*Math.sin(ang - 0.42));
+              ctx.lineTo(ax - al*Math.cos(ang + 0.42), ay - al*Math.sin(ang + 0.42));
+              ctx.closePath(); ctx.fillStyle = ctx.strokeStyle; ctx.fill();
+            }});
+            nodes.forEach(function(n){{
+              var col = COLORS[n.state] || '#94a3b8';
+              ctx.beginPath(); ctx.arc(n.x, n.y, 14, 0, Math.PI * 2);
+              ctx.fillStyle = col; ctx.fill();
+              if (n === selected || n === hovered) {{
+                ctx.lineWidth = 2.6 / cam.s; ctx.strokeStyle = dark ? '#fff' : '#0f172a'; ctx.stroke();
+              }}
+              ctx.font = (10 / cam.s) + 'px system-ui, sans-serif';
+              ctx.fillStyle = '#0b111b'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+              ctx.fillText('#' + n.id, n.x, n.y);
+              if (cam.s >= 0.7 || n === selected || n === hovered) {{
+                var lbl = n.title.length > 24 ? n.title.slice(0, 22) + '...' : n.title;
+                ctx.fillStyle = dark ? '#e2e8f0' : '#0f172a'; ctx.textBaseline = 'top';
+                ctx.fillText(lbl, n.x, n.y + 18);
+              }}
+            }});
+            ctx.restore();
+            requestAnimationFrame(draw);
+          }}
+          canvas.addEventListener('mousedown', function(ev){{
+            var r = canvas.getBoundingClientRect();
+            var sx = ev.clientX - r.left, sy = ev.clientY - r.top;
+            var hit = hitTest(sx, sy);
+            if (hit) {{ selected = hit; renderInspector(hit); }}
+            else {{ panning = true; dragStart = {{x: sx, y: sy, cx: cam.x, cy: cam.y}}; }}
+          }});
+          window.addEventListener('mousemove', function(ev){{
+            var r = canvas.getBoundingClientRect();
+            var sx = ev.clientX - r.left, sy = ev.clientY - r.top;
+            if (panning) {{ cam.x = dragStart.cx + (sx - dragStart.x)/cam.s; cam.y = dragStart.cy + (sy - dragStart.y)/cam.s; }}
+            else {{ hovered = hitTest(sx, sy); canvas.style.cursor = hovered ? 'pointer' : 'grab'; }}
+          }});
+          window.addEventListener('mouseup', function(){{ panning = false; }});
+          canvas.addEventListener('wheel', function(ev){{
+            ev.preventDefault();
+            cam.s = Math.max(0.2, Math.min(3.0, cam.s * (ev.deltaY < 0 ? 1.14 : 0.88)));
+          }}, {{passive: false}});
+          var zIn = document.getElementById('dag-zoom-in'), zOut = document.getElementById('dag-zoom-out'), zFit = document.getElementById('dag-fit');
+          if (zIn) zIn.addEventListener('click', function(){{ cam.s = Math.min(3.0, cam.s * 1.25); }});
+          if (zOut) zOut.addEventListener('click', function(){{ cam.s = Math.max(0.2, cam.s * 0.8); }});
+          if (zFit) zFit.addEventListener('click', fitView);
+
+          fetch('/dag/api').then(function(r){{ return r.json(); }}).then(function(d){{
+            var layers = {{}};
+            (d.nodes || []).forEach(function(n){{
+              layers[n.depth] = layers[n.depth] || [];
+              layers[n.depth].push(n);
+            }});
+            nodes = [];
+            Object.keys(layers).map(Number).sort(function(a,b){{ return a-b; }}).forEach(function(depth){{
+              var row = layers[depth];
+              var spacingX = 150, spacingY = 110;
+              var startX = -((row.length - 1) * spacingX) / 2;
+              row.forEach(function(n, idx){{
+                var item = Object.assign({{}}, n, {{ x: startX + idx * spacingX, y: depth * spacingY }});
+                nodes.push(item); byId[item.id] = item;
+              }});
+            }});
+            edges = d.edges || [];
+            fitView();
+            if (nodes.length) {{ selected = nodes[0]; renderInspector(nodes[0]); }}
+            requestAnimationFrame(draw);
+          }}).catch(function(){{}});
+        }})();
+        </script>
+        """
+        return _base_html("dag") + (
+            f"<div class='sw-card' style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:.75rem'>"
+            f"<div><h1 style='margin:0'>Task Dependency DAG</h1>"
+            f"<p class='dim' style='margin:.2rem 0 0'>{n_nodes} tasks &middot; {n_edges} dependency edges &middot; max depth {max_d}</p></div>"
+            f"<div class='sw-fields'>{legend}</div></div>"
+            f"<div class='sw-card'>"
+            f"<div class='sw-kg-toolbar'><div class='dim' style='font-size:.82rem'>Layered top-to-bottom by DAG depth from roots. Click a node to inspect.</div>"
+            f"<div class='sw-fields'>"
+            f"<button type='button' id='dag-zoom-in' class='sw-btn'>+</button>"
+            f"<button type='button' id='dag-zoom-out' class='sw-btn'>&minus;</button>"
+            f"<button type='button' id='dag-fit' class='sw-btn'>Fit</button>"
+            f"</div></div>"
+            f"<div class='sw-kg-stage'>"
+            f"<div class='sw-kg-canvas-wrap'><canvas id='dag-canvas'></canvas></div>"
+            f"<aside id='dag-inspector' class='sw-kg-inspector'>"
+            f"<div class='sw-stat-label'>Task Inspector</div>"
+            f"<p class='dim' style='font-size:.84rem'>Click any task node to inspect its state, dependencies, and open its detail page.</p>"
+            f"</aside></div></div>"
+        ) + _end_html(auto_refresh=False) + dag_script
 
     @app.get("/agents", response_class=HTMLResponse)
     def agents(request: Request, status: str = "") -> str:
@@ -1879,12 +2182,31 @@ def build_app(
                 else ""
             )
         )
+        steering_ctl = ""
+        if rs.status in ("running", "answered"):
+            pending_note = f" <span class='pill state-running'>+{rs.expand_request} queued for generation</span>" if rs.expand_request else ""
+            await_note = " <span class='pill state-completed'>Awaiting Steering</span>" if rs.awaiting_steering else ""
+            steering_ctl = (
+                f"<div style='margin-top:.85rem; padding-top:.85rem; border-top:1px solid var(--border)'>"
+                f"<form class='sw-fields' method='post' action='/expand-tasks'>"
+                f"<input type='hidden' name='next' value='/run'>"
+                f"<label><b>Orchestrator steering:</b> Generate</label>"
+                f"<input type='number' name='count' value='5' min='1' max='50' style='width:72px'>"
+                f"<button class='sw-btn sw-btn-primary'>Generate more tasks</button>"
+                f"{await_note}{pending_note}</form></div>"
+            )
         return _base_html("run") + (
             f"<div class='sw-card'><h1>Run {status}</h1>"
             f"<p><b>Question:</b> {_escape(rs.question or '-')}</p>"
             f"<p><b>Started:</b> {_rel_time(rs.started_at)}</p>"
-            f"<p>{publish}{end_run}{report_ctl}{paper_ctl}</p></div>"
+            f"<p>{publish}{end_run}{report_ctl}{paper_ctl}</p>"
+            f"{steering_ctl}</div>"
         ) + _end_html()
+
+    @app.post("/expand-tasks")
+    def expand_tasks(count: int = Form(5), next: str = Form("/run")) -> RedirectResponse:
+        store.request_expansion(count)
+        return RedirectResponse(_safe_next(next), status_code=303)
 
     @app.post("/publish-report")
     def publish_report() -> RedirectResponse:
@@ -2121,7 +2443,6 @@ def build_app(
             ("Running", sum(1 for t in all_tasks if t.state == "running"), "#0ea5e9"),
             ("Awaiting verify", sum(1 for t in all_tasks if t.state == "completed"), "#eab308"),
             ("Queued", sum(1 for t in all_tasks if t.state == "queued"), "#94a3b8"),
-            ("Incomplete", sum(1 for t in all_tasks if t.state == "incomplete"), "#f97316"),
             ("Failed", sum(1 for t in all_tasks if t.state == "failed"), "#dc2626"),
             ("Proposed", sum(1 for t in all_tasks if t.state == "proposed"), "#818cf8"),
         ]
@@ -2275,7 +2596,7 @@ def build_app(
         rs = store.get_run()
         report_text = rs.final_report or ""
         if not report_text.strip():
-            for p in (Path("report.md"), Path(artefacts_path) / "report.md", Path("runs/01/report.md")):
+            for p in (Path("report.md"), Path(artefacts_path) / "report.md"):
                 if p.is_file():
                     try:
                         report_text = p.read_text(encoding="utf-8")
@@ -2340,6 +2661,7 @@ def build_app(
                     "error": paper_job["error"],
                     "activity": paper_job["activity"],
                     "paper": rs.final_paper or "",
+                    "paper_html": _render_md(rs.final_paper or ""),
                 }
             ),
             media_type="application/json",
@@ -2428,10 +2750,12 @@ def build_app(
               logBox.scrollTop = logBox.scrollHeight;
             }
             if (liveMsg) { liveMsg.textContent = d.running ? ('— ' + (d.message||'')) : ''; }
-            if (d.paper && body) {
+            if (d.paper && body && d.paper !== window._lastPaperMd) {
+              window._lastPaperMd = d.paper;
               if (empty) empty.style.display = 'none';
               body.style.display = 'block';
-              body.textContent = d.paper;
+              if (d.paper_html) body.innerHTML = d.paper_html;
+              else body.textContent = d.paper;
             }
           }).catch(function(){});
         }
@@ -2474,10 +2798,43 @@ def build_app(
         store.transition(id, state)
         return RedirectResponse("/", status_code=303)
 
+    @app.post("/requeue")
+    def requeue(id: int = Form(...), next: str = Form("/")) -> RedirectResponse:
+        t = store.get_task(id)
+        if t and t.state in ("completed", "failed", "verified", "removed"):
+            cid = store.forget_embedding(id)
+            if cid and vectors is not None:
+                vectors.delete(cid, task_id=id)
+            store.delete_kg_for_task(id)
+            store.set_result(id, "")
+            store.transition(id, "queued", actor="dashboard", detail="requeued from dashboard")
+        return RedirectResponse(_safe_next(next), status_code=303)
+
     @app.post("/add-task")
     def add_task(title: str = Form(...), description: str = Form(...), agent_type: str = Form(""), priority: int = Form(0), difficulty: str = Form("medium")) -> RedirectResponse:
         store.add_task(title, description, agent_type or None, priority, "proposed", "dashboard", difficulty=difficulty)
         return RedirectResponse("/", status_code=303)
+
+    @app.post("/run/start")
+    def run_start(next: str = Form("/")) -> RedirectResponse:
+        store.resume_or_start_run()
+        target = next if next.startswith("/") else "/"
+        return RedirectResponse(target, status_code=303)
+
+    @app.post("/run/pause")
+    def run_pause(next: str = Form("/")) -> RedirectResponse:
+        store.pause_run()
+        target = next if next.startswith("/") else "/"
+        return RedirectResponse(target, status_code=303)
+
+    @app.post("/run/stop")
+    def run_stop(next: str = Form("/")) -> RedirectResponse:
+        rs = store.get_run()
+        if rs.status in ("running", "paused"):
+            rs.status = "ended"
+            store.set_run(rs)
+        target = next if next.startswith("/") else "/"
+        return RedirectResponse(target, status_code=303)
 
     @app.post("/end")
     def end(id: int | None = Form(None)) -> RedirectResponse:
@@ -2533,6 +2890,15 @@ def build_app(
             if tusage
             else ""
         )
+        requeue_task_form = (
+            f"<form class='sw-form' method='post' action='/requeue' "
+            f"onsubmit=\"return confirm('Requeue task #{t.id}? This clears its current result and returns it to queued.')\">"
+            f"<input type='hidden' name='id' value='{t.id}'>"
+            f"<input type='hidden' name='next' value='/task/{t.id}'>"
+            f"<button class='sw-btn'>Requeue Task</button></form>"
+            if t.state in ("completed", "failed", "verified", "removed")
+            else ""
+        )
         end_task_form = (
             f"<form class='sw-form' method='post' action='/end' "
             f"onsubmit=\"return confirm('Remove task #{t.id}? This marks it as removed.')\">"
@@ -2543,7 +2909,7 @@ def build_app(
         )
         manage_card = f"""
         <details class='sw-card sw-drawer'>
-          <summary>Manage Task (Priority / Description{(' / End' if t.state != 'removed' else '')})</summary>
+          <summary>Manage Task (Priority / Description{(' / Requeue' if requeue_task_form else '')}{(' / End' if t.state != 'removed' else '')})</summary>
           <div style='display:flex; flex-direction:column; gap:.85rem'>
             <div class='sw-fields'>
               <form class='sw-fields' method='post' action='/set-priority'>
@@ -2553,6 +2919,7 @@ def build_app(
                 <input id='task-prio' type='number' name='priority' value='{t.priority}' style='width:90px'>
                 <button class='sw-btn'>Update priority</button>
               </form>
+              {requeue_task_form}
               {end_task_form}
             </div>
             <form method='post' action='/edit-desc' style='display:flex; flex-direction:column; gap:.5rem'>

@@ -2,11 +2,29 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+build/
+dist/
+*.egg-info/
+
+# Runtime state & artefacts
 *.db
 *.db-wal
 *.db-shm
+erebor.db
 vector_store/
+artefacts/
+staged/
 *.log
 audit.jsonl
-erebor.db
-*.egg-info
+
+# Process identity & PID files
+.erebor_agent_id
+.erebor_orchestrator_id
+.erebor_agent.pid
+.swarm_agent_id
+.swarm_orchestrator_id
+
+# Editor swap/backup files
+*.swp
+*.swo
+*~

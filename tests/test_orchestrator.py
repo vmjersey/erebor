@@ -159,19 +159,27 @@ def test_expansion_builds_dependency_tree_and_respects_ceiling(server_env):
     cfg = EreborConfig()
     cfg.max_decomposition_tasks = 9
     cfg.max_decomposition_per_call = 3
-    cfg.max_decomposition_depth = 10
+    cfg.max_decomposition_depth = 2
 
     async def _driver():
         orch = Orchestrator(cfg, poll_interval=0.02)
         orch.url = url
         orch.llm = _make_decomposer()
         async with EreborClient(url).connect() as c:
-            for _ in range(6):
+            await orch._tick(c)  # initial decompose -> 3 queued roots; none verified yet -> no expansion
+            assert len(store.get_tasks()) == 3
+            # Verify all roots so grounded expansion can proceed
+            for root in store.get_tasks():
+                store.transition(root.id, "running")
+                store.set_result(root.id, "Verified root finding.")
+                store.transition(root.id, "completed")
+                store.transition(root.id, "verified")
+            for _ in range(5):
                 await orch._tick(c)
 
     asyncio.run(_driver())
     all_tasks = store.get_tasks()
-    # grew beyond the 3 roots once tasks had findings, and never past the ceiling
+    # grew beyond the 3 roots once tasks were verified, and never past the ceiling
     assert len(all_tasks) > 3
     assert len(all_tasks) <= 9
     # the DAG wired real dependencies (children depend on their batch siblings + parent)
@@ -302,7 +310,9 @@ def test_run_completes_with_permanently_blocked_dependent(server_env):
     port = server_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
     store = server_env["store"]
-    parent = store.add_task("Parent", "a desc", None, 0, "incomplete", "orchestrator")
+    parent = store.add_task("Parent", "a desc", None, 0, "failed", "orchestrator")
+    for _ in range(3):
+        store.incr_requeue_count(parent.id)
     t = store.add_task("T", "a desc", None, 0, "verified", "agent")
     store.set_result(t.id, "A real result body that is long enough to be a report.")
     child = store.add_task("Child", "depends on parent", None, 0, "queued", "o")
@@ -314,6 +324,7 @@ def test_run_completes_with_permanently_blocked_dependent(server_env):
     async def _driver():
         orch = Orchestrator(EreborConfig(), poll_interval=0.05)
         orch.url = url
+        orch._given_up.add(parent.id)
         orch._decide_complete = _make_decision(calls, True)
         async with EreborClient(url).connect() as c:
             await orch._tick(c)
@@ -322,13 +333,11 @@ def test_run_completes_with_permanently_blocked_dependent(server_env):
     rs = asyncio.run(_driver())
     assert rs.status == "answered"
     assert rs.final_report
-    # the dependent is never run and never cascaded to incomplete: it just stays
-    # queued and blocked forever, and the run still finishes.
     assert store.get_task(child.id).state == "queued"
     assert child.id not in {x.id for x in store.ready_queued()}
 
 
-def test_all_verified_no_judge_then_auto_publishes(server_env):
+def test_all_verified_no_judge_waits_for_human_steering_and_expands(server_env):
     port = server_env["port"]
     url = f"http://127.0.0.1:{port}/mcp"
     store = server_env["store"]
@@ -349,12 +358,20 @@ def test_all_verified_no_judge_then_auto_publishes(server_env):
             rs1 = store.get_run()
             await orch._tick(c)
             rs2 = store.get_run()
-        return rs1, rs2
+            # Human requests 2 more tasks via dashboard steering
+            store.request_expansion(2)
+            orch.llm = _make_decomposer()
+            await orch._tick(c)
+            rs3 = store.get_run()
+        return rs1, rs2, rs3
 
-    rs1, rs2 = asyncio.run(_driver())
-    assert calls["n"] == 1  # only asked once, never on repeat ticks
-    assert rs1.status == "running" and rs1.final_report is None  # not published on judge=NO
-    assert rs2.status == "answered" and rs2.final_report  # auto-published next tick regardless
+    rs1, rs2, rs3 = asyncio.run(_driver())
+    assert calls["n"] == 1  # only asked once per terminal phase
+    assert rs1.status == "running" and rs1.final_report is None and rs1.awaiting_steering is True
+    assert rs2.status == "running" and rs2.final_report is None and rs2.awaiting_steering is True  # does NOT auto-publish
+    assert rs3.awaiting_steering is False
+    assert rs3.expand_request == 0
+    assert len(store.get_tasks()) == 3  # original + 2 newly generated tasks
 
 
 def test_finalize_report_tool(server_env):
@@ -1343,6 +1360,61 @@ def test_orchestrator_early_stop_halts_expansion():
         assert orch._expansion_stopped is False
 
     asyncio.run(_go())
+
+
+def test_decompose_question_passes_max_decomposition_per_call_in_prompt():
+    from erebor.prompts import DECOMPOSE_SYSTEM, EXPAND_SYSTEM
+
+    assert "up to 15" not in DECOMPOSE_SYSTEM
+    assert "up to 10" not in EXPAND_SYSTEM
+
+    cfg = EreborConfig(max_decomposition_tasks=200, max_decomposition_per_call=150)
+    orch = Orchestrator(cfg)
+    captured = {}
+
+    class FakeLLM:
+        last_from_reasoning = False
+
+        def chat(self, messages):
+            captured["user"] = messages[1]["content"]
+            return "research | easy | T1 | Desc 1 | depends_on: #0\n"
+
+    orch.llm = FakeLLM()  # type: ignore[assignment]
+    out = asyncio.run(orch._decompose_question("Big open problem?"))
+    assert len(out) == 1
+    assert "up to 150 atomic sub-tasks" in captured["user"]
+
+
+def test_paused_run_verifies_completed_but_skips_vetting_and_expansion(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+
+    _arm_running(store, question="What is the bound?")
+    t_comp = store.add_task("Completed task", "Check bound.", "research", 5, "completed", "agent")
+    store.set_result(t_comp.id, "Proved the bound is <= 2 with full derivation.")
+    t_prop = store.add_task("Proposed task", "Extra work.", "research", 1, "proposed", "dashboard")
+    store.pause_run()
+
+    class _FakeLLM:
+        def chat(self, messages, **_kw):
+            return "VERIFIED: solid derivation"
+
+    async def _driver():
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
+        orch.url = url
+        orch.llm = _FakeLLM()  # type: ignore[assignment]
+        async with EreborClient(url).connect() as c:
+            await orch._tick(c)
+        assert orch._paused is True
+
+    asyncio.run(_driver())
+    assert store.get_task(t_comp.id).state == "verified"
+    # Proposed task should remain unvetted while paused
+    assert store.get_task(t_prop.id).state == "proposed"
+    # Run remains paused (no completion/answered transition)
+    assert store.get_run().status == "paused"
+
 
 
 

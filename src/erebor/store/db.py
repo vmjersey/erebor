@@ -15,22 +15,20 @@ from ..logging import AuditLog
 
 VALID_TRANSITIONS = {
     "proposed": {"queued", "removed"},
-    "queued": {"running", "removed", "incomplete"},
+    "queued": {"running", "removed"},
     "running": {"completed", "failed", "removed"},
-    "completed": {"verified", "queued", "incomplete", "failed", "removed"},
-    "failed": {"queued", "incomplete", "removed"},
-    "incomplete": {"removed", "failed", "queued"},
-    "verified": {"removed"},
-    "removed": set(),
+    "completed": {"verified", "queued", "failed", "removed"},
+    "failed": {"queued", "removed"},
+    "verified": {"queued", "removed"},
+    "removed": {"queued"},
 }
 
 
 # A task's depends_on parents are "terminal" when they reach any of these states; a task
-# whose parents are all terminal (or that has no parents) is ready to be claimed. `failed`
+# whose parents are all verified (or that has no parents) is ready to be claimed. `failed`
 # is the terminal state for an original task that was superseded by replacement sub-tasks or
-# that the orchestrator gave up on (requeued past max_requeues); `incomplete` is kept only
-# as a transient marker used *while* a task is waiting to be requeued or replaced.
-TERMINAL_STATES = ("verified", "removed", "failed", "incomplete")
+# that the orchestrator gave up on (requeued past max_requeues).
+TERMINAL_STATES = ("verified", "removed", "failed")
 
 
 def _now() -> str:
@@ -72,7 +70,6 @@ class Task:
     lease_owner: str | None = None
     followup_of: int | None = None
     followup_depth: int = 0
-    final_retry: int = 0
     requeue_count: int = 0
     resume_context: str = ""
     children_generated: int = 0
@@ -92,7 +89,6 @@ class Task:
             "updated_at": self.updated_at,
             "followup_of": self.followup_of,
             "followup_depth": self.followup_depth,
-            "final_retry": self.final_retry,
             "requeue_count": self.requeue_count,
             "resume_context": self.resume_context,
             "children_generated": self.children_generated,
@@ -118,10 +114,12 @@ class Agent:
 @dataclass
 class RunState:
     question: str = ""
-    status: str = "idle"  # idle | running | answered | ended | budget_exhausted
+    status: str = "idle"  # idle | running | paused | answered | ended | budget_exhausted
     final_report: str | None = None
     final_paper: str | None = None
     started_at: str | None = None
+    awaiting_steering: bool = False
+    expand_request: int = 0
 
 
 class TaskStore:
@@ -312,6 +310,10 @@ class TaskStore:
                 "((LENGTH(title) - LENGTH(REPLACE(title, '[incomplete] ', ''))) / LENGTH('[incomplete] ')) "
                 "WHERE followup_depth == 0 AND title LIKE '[incomplete] %'"
             )
+            # Migrate any legacy `incomplete` tasks from older DBs back to `queued`.
+            self._conn.execute(
+                "UPDATE tasks SET state='queued', lease_until=NULL, lease_owner=NULL WHERE state='incomplete'"
+            )
             acols = {r[1] for r in self._conn.execute("PRAGMA table_info(agents)")}
             if "uid" not in acols:
                 self._conn.execute("ALTER TABLE agents ADD COLUMN uid TEXT")
@@ -351,6 +353,8 @@ class TaskStore:
                 "final_report": state.final_report or "",
                 "final_paper": state.final_paper or "",
                 "started_at": state.started_at or "",
+                "awaiting_steering": "1" if state.awaiting_steering else "0",
+                "expand_request": str(max(0, int(state.expand_request or 0))),
             }
             for k, v in data.items():
                 self._conn.execute(
@@ -362,13 +366,41 @@ class TaskStore:
     def get_run(self) -> RunState:
         with self._lock:
             rows = {r["key"]: r["value"] for r in self._conn.execute("SELECT key,value FROM run_state")}
+        try:
+            exp_req = max(0, int(rows.get("expand_request") or 0))
+        except (TypeError, ValueError):
+            exp_req = 0
         return RunState(
             question=rows.get("question", ""),
             status=rows.get("status", "idle"),
             final_report=rows.get("final_report") or None,
             final_paper=rows.get("final_paper") or None,
             started_at=rows.get("started_at") or None,
+            awaiting_steering=rows.get("awaiting_steering") == "1",
+            expand_request=exp_req,
         )
+
+    def request_expansion(self, count: int) -> RunState:
+        """Queue a human-steered request for the orchestrator to generate `count` additional tasks."""
+        n = max(1, min(100, int(count or 1)))
+        with self._lock:
+            rs = self.get_run()
+            rs.expand_request = int(rs.expand_request or 0) + n
+            rs.awaiting_steering = False
+            if rs.status == "answered":
+                rs.status = "running"
+            self.set_run(rs)
+            return rs
+
+    def set_steering(self, awaiting: bool, consume_expand: int = 0) -> RunState:
+        """Update human-steering flag and optionally consume part/all of `expand_request`."""
+        with self._lock:
+            rs = self.get_run()
+            rs.awaiting_steering = bool(awaiting)
+            if consume_expand:
+                rs.expand_request = max(0, int(rs.expand_request or 0) - int(consume_expand))
+            self.set_run(rs)
+            return rs
 
     def save_paper(self, paper: str) -> RunState:
         """Persist a generated research paper in run_state."""
@@ -415,6 +447,32 @@ class TaskStore:
             rs.started_at = rs.started_at or _now()
             self.set_run(rs)
             return True, rs
+
+    def pause_run(self) -> tuple[bool, RunState]:
+        """Soft-pause a running run (blocks new claims & orchestrator ticks; running tasks finish naturally)."""
+        with self._lock:
+            rs = self.get_run()
+            if rs.status != "running":
+                return False, rs
+            rs.status = "paused"
+            self.set_run(rs)
+            return True, rs
+
+    def resume_or_start_run(self) -> tuple[bool, RunState]:
+        """Resume a `paused` run or start an `idle` run that already has a question."""
+        with self._lock:
+            rs = self.get_run()
+            if rs.status == "paused":
+                rs.status = "running"
+                rs.started_at = rs.started_at or _now()
+                self.set_run(rs)
+                return True, rs
+            if rs.status == "idle" and (rs.question or "").strip():
+                rs.status = "running"
+                rs.started_at = rs.started_at or _now()
+                self.set_run(rs)
+                return True, rs
+            return False, rs
 
     @staticmethod
     def format_report(tasks: Iterable[Task | dict[str, Any]], intro: str | None = None, question: str = "") -> str:
@@ -626,7 +684,7 @@ class TaskStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id, requeue_count, state FROM tasks "
-                "WHERE state NOT IN ('verified','removed','incomplete','failed') AND requeue_count > ?",
+                "WHERE state NOT IN ('verified','removed','failed') AND requeue_count > ?",
                 (int(max_requeues),),
             ).fetchall()
             hits = [(r["id"], r["requeue_count"], r["state"]) for r in rows]
@@ -646,33 +704,6 @@ class TaskStore:
         for tid, n, from_state in hits:
             self.audit.record("daemon", tid, from_state, "failed", detail=f"over requeue cap ({int(max_requeues)}) at startup")
         return len(hits)
-
-    def resolve_stale_incomplete(self) -> int:
-        """Resolve any lingering ``incomplete`` task back to ``queued``.
-
-        ``incomplete`` is only a transient marker used while a task waits to be requeued or
-        replaced. A task left in ``incomplete`` (e.g. after a crash between judging a task
-        incomplete and spawning its follow-up) has unfinished work and should be re-queued so
-        an agent redoes it — NOT failed, which would permanently block its dependents.
-        """
-        with self._lock:
-            ids = [
-                r["id"] for r in self._conn.execute(
-                    "SELECT id FROM tasks WHERE state='incomplete'"
-                ).fetchall()
-            ]
-        if not ids:
-            return 0
-        with self._lock, self._conn:
-            for tid in ids:
-                self._conn.execute(
-                    "UPDATE tasks SET state='queued', lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
-                    (_now(), tid),
-                )
-            self._conn.commit()
-        for tid in ids:
-            self.audit.record("daemon", tid, "incomplete", "queued", detail="stale incomplete resolved to queued at startup")
-        return len(ids)
 
     def recover_blocked_tasks(self, max_requeues: int) -> dict[str, list[int]]:
         """Unblock a deadlocked dependency graph from terminal `failed` parents.
@@ -833,11 +864,83 @@ class TaskStore:
         for p in deps:
             if p not in present:
                 return True  # parent row deleted
-            if present[p] in ("incomplete", "removed", "failed"):
+            if present[p] in ("removed", "failed"):
                 return True
             if present[p] == "queued" and self.unsatisfiable(p, visited):
                 return True
         return False
+
+    def task_dag_depth(self, task_id: int) -> int:
+        """Return the longest path length from any root task (0 for roots) in `task_dependencies`."""
+        with self._lock:
+            rows = self._conn.execute("SELECT task_id, depends_on FROM task_dependencies").fetchall()
+        parents_map: dict[int, list[int]] = {}
+        for r in rows:
+            parents_map.setdefault(int(r["task_id"]), []).append(int(r["depends_on"]))
+        memo: dict[int, int] = {}
+
+        def _depth(tid: int, stack: set[int]) -> int:
+            if tid in memo:
+                return memo[tid]
+            if tid in stack:
+                return 0
+            ps = parents_map.get(tid) or []
+            if not ps:
+                memo[tid] = 0
+                return 0
+            stack.add(tid)
+            d = 1 + max(_depth(p, stack) for p in ps)
+            stack.remove(tid)
+            memo[tid] = d
+            return d
+
+        return _depth(int(task_id), set())
+
+    def get_dag_data(self) -> dict[str, Any]:
+        """Return tasks, dependency edges, and DAG depths for dashboard visualization."""
+        tasks = self.get_tasks()
+        with self._lock:
+            dep_rows = self._conn.execute("SELECT task_id, depends_on FROM task_dependencies").fetchall()
+        parents_map: dict[int, list[int]] = {}
+        edges: list[dict[str, int]] = []
+        task_ids = {t.id for t in tasks}
+        for r in dep_rows:
+            cid, pid = int(r["task_id"]), int(r["depends_on"])
+            parents_map.setdefault(cid, []).append(pid)
+            if cid in task_ids and pid in task_ids:
+                edges.append({"src": pid, "dst": cid})
+        memo: dict[int, int] = {}
+
+        def _depth(tid: int, stack: set[int]) -> int:
+            if tid in memo:
+                return memo[tid]
+            if tid in stack:
+                return 0
+            ps = [p for p in (parents_map.get(tid) or []) if p in task_ids]
+            if not ps:
+                memo[tid] = 0
+                return 0
+            stack.add(tid)
+            d = 1 + max(_depth(p, stack) for p in ps)
+            stack.remove(tid)
+            memo[tid] = d
+            return d
+
+        nodes = [
+            {
+                "id": t.id,
+                "title": t.title,
+                "state": t.state,
+                "agent_type": t.required_agent_type or "",
+                "difficulty": t.difficulty,
+                "priority": t.priority,
+                "requeue_count": t.requeue_count,
+                "depth": _depth(t.id, set()),
+                "parents": parents_map.get(t.id) or [],
+            }
+            for t in tasks
+        ]
+        return {"nodes": nodes, "edges": edges}
 
     def mark_children_generated(self, task_id: int) -> None:
         with self._lock, self._conn:
@@ -862,6 +965,8 @@ class TaskStore:
         type_set = {str(x).strip().lower() for x in (allowed_types or []) if str(x).strip()}
         diff_set = {normalize_difficulty(str(x)) for x in (allowed_difficulties or []) if str(x).strip()}
         with self._lock:
+            if self.get_run().status in ("paused", "ended", "answered", "budget_exhausted"):
+                return None
             queued = self.ready_queued()
             expired = [t for t in self.get_tasks(["running"]) if self.lease_expired(t.lease_until)]
             candidates = queued + expired
@@ -913,6 +1018,24 @@ class TaskStore:
 
     def find_expired_running(self) -> list[Task]:
         return [t for t in self.get_tasks(["running"]) if self.lease_expired(t.lease_until)]
+
+    def reset_expired_running(self) -> list[int]:
+        """Push only `running` tasks whose lease has expired back to `queued` (leaves live workers alone)."""
+        ids = [t.id for t in self.find_expired_running()]
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        now = _now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                f"UPDATE tasks SET state='queued', lease_until=NULL, lease_owner=NULL, updated_at=?"
+                f" WHERE state='running' AND id IN ({marks})",
+                (now, *ids),
+            )
+            self._conn.commit()
+        for tid in ids:
+            self.audit.record("orchestrator", tid, "running", "queued", detail="expired-lease reset")
+        return ids
 
     def reset_stuck_running(self) -> list[int]:
         """Push all `running` tasks back to `queued` on orchestrator startup/restart."""
@@ -972,33 +1095,6 @@ class TaskStore:
             )
             self._conn.commit()
         return self.get_task(task_id)
-
-    def final_retry_task(self, task_id: int, new_description: str = "") -> Task | None:
-        """Give a completed task one last requeue: clear its result, seed its own partial
-        output as resume context, mark it as final-retried, and send it back to queued.
-        Only valid from `completed`."""
-        with self._lock:
-            t = self.get_task(task_id)
-            if not t or t.state != "completed":
-                return t
-            resume = (t.result or "")[-RESUME_CONTEXT_CHARS:]
-            with self._conn:
-                if new_description:
-                    self._conn.execute(
-                        "UPDATE tasks SET result='', final_retry=1, requeue_count=requeue_count+1, resume_context=?, description=?, state='queued', "
-                        "lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
-                        (resume, new_description, _now(), task_id),
-                    )
-                else:
-                    self._conn.execute(
-                        "UPDATE tasks SET result='', final_retry=1, requeue_count=requeue_count+1, resume_context=?, state='queued', "
-                        "lease_until=NULL, lease_owner=NULL, updated_at=? WHERE id=?",
-                        (resume, _now(), task_id),
-                    )
-                self._conn.commit()
-            retried = self.get_task(task_id)
-        self.audit.record("orchestrator", task_id, "completed", "queued", detail="final retry")
-        return retried
 
     def delete_task(self, task_id: int) -> None:
         with self._lock, self._conn:
@@ -1081,11 +1177,20 @@ class TaskStore:
         rows = self.get_transcript(task_id)
         return "".join(r["delta"] for r in rows)
 
+    @staticmethod
+    def _safe_artefact_name(name: str) -> str:
+        """Normalize an artefact name, allowing safe relative subpaths (e.g. `plots/fig1.png`)."""
+        from pathlib import PurePosixPath
+
+        raw = str(name or "").replace("\\", "/").strip().lstrip("/")
+        parts = [p for p in PurePosixPath(raw).parts if p not in ("", ".", "..", "/")]
+        return "/".join(parts) if parts else "artefact"
+
     # ---- artefacts ----
     def save_artefact(self, task_id: int, name: str, content: str | bytes, kind: str, base_dir: str = ".", mime: str = "") -> dict:
         """Write `content` (text or binary bytes) to {base_dir}/task-{task_id}/{name} and register an artefact row."""
-        name = os.path.basename(name) or f"artefact-{name}"
-        relpath = os.path.join(f"task-{task_id}", name)
+        name = self._safe_artefact_name(name)
+        relpath = os.path.join(f"task-{task_id}", *name.split("/"))
         full = os.path.join(base_dir, relpath)
         os.makedirs(os.path.dirname(full), exist_ok=True)
         if isinstance(content, (bytes, bytearray)):
@@ -1422,10 +1527,10 @@ class TaskStore:
                 (norm, k),
             ).fetchone()
             if existing:
-                # Keep the richer summary if the new one is empty; otherwise refresh
+                # Keep the richer summary if the new one is empty; preserve original creator task_id
                 new_summ = summ if summ else (existing["summary"] or "")
                 new_meta = meta_json if metadata else (existing["metadata_json"] or "{}")
-                new_tid = int(source_task_id) if source_task_id is not None else existing["source_task_id"]
+                new_tid = existing["source_task_id"] if existing["source_task_id"] is not None else (int(source_task_id) if source_task_id is not None else None)
                 self._conn.execute(
                     "UPDATE kg_nodes SET name=?, summary=?, metadata_json=?, source_task_id=?, updated_at=? WHERE id=?",
                     (clean_name, new_summ, new_meta, new_tid, now, existing["id"]),
@@ -1565,20 +1670,42 @@ class TaskStore:
             clauses.append("source_task_id = ?")
             params.append(int(task_id))
         q_clean = (query or "").strip().lower()
-        if q_clean:
-            # Match all space-separated tokens against name, summary, or metadata_json
-            tokens = [tok for tok in q_clean.split() if tok][:6]
+        tokens = [tok for tok in q_clean.split() if len(tok) >= 2][:10] if q_clean else []
+        if q_clean and not tokens:
+            tokens = [q_clean]
+        if tokens:
+            # Ranked OR-matching across query tokens (name weighted higher than summary/metadata)
+            or_clauses = []
             for tok in tokens:
                 like = f"%{tok}%"
-                clauses.append("(LOWER(name) LIKE ? OR LOWER(summary) LIKE ? OR LOWER(metadata_json) LIKE ?)")
+                or_clauses.append("(LOWER(name) LIKE ? OR LOWER(summary) LIKE ? OR LOWER(metadata_json) LIKE ?)")
                 params.extend([like, like, like])
+            clauses.append("(" + " OR ".join(or_clauses) + ")")
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._lock:
+            fetch_lim = max(lim * 4, 100) if tokens else lim
             node_rows = self._conn.execute(
                 f"SELECT * FROM kg_nodes {where} ORDER BY updated_at DESC, id DESC LIMIT ?",
-                (*params, lim),
+                (*params, fetch_lim),
             ).fetchall()
             nodes = [self._kg_node_dict(r) for r in node_rows]
+            if tokens:
+                def _score(n: dict[str, Any]) -> tuple[int, str, int]:
+                    nl = (n.get("name") or "").lower()
+                    sl = (n.get("summary") or "").lower()
+                    ml = str(n.get("metadata") or "").lower()
+                    sc = 0
+                    if q_clean in nl:
+                        sc += 6
+                    for tok in tokens:
+                        if tok in nl:
+                            sc += 3
+                        elif tok in sl or tok in ml:
+                            sc += 1
+                    return (sc, str(n.get("updated_at") or ""), int(n.get("id") or 0))
+
+                nodes.sort(key=_score, reverse=True)
+                nodes = nodes[:lim]
             node_ids = [n["id"] for n in nodes]
             out_map: dict[int, list[dict[str, Any]]] = {nid: [] for nid in node_ids}
             in_map: dict[int, list[dict[str, Any]]] = {nid: [] for nid in node_ids}
@@ -1745,7 +1872,6 @@ class TaskStore:
             lease_owner=r["lease_owner"],
             followup_of=r["followup_of"],
             followup_depth=r["followup_depth"] or 0,
-            final_retry=r["final_retry"] or 0,
             requeue_count=r["requeue_count"] or 0,
             resume_context=r["resume_context"] or "",
             children_generated=r["children_generated"] or 0,

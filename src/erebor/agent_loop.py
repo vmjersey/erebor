@@ -233,20 +233,23 @@ class AgentHarness:
         return "\n\n".join(parts)
 
     async def _download_artefact_to(self, c: EreborClient, task_id: int, name: str, dest_dir: str) -> bool:
-        """Fetch a single artefact from the daemon over MCP and write it into `dest_dir`."""
+        """Fetch a single artefact from the daemon over MCP and write it into `dest_dir` (preserving subpaths)."""
         import base64
+        from pathlib import PurePosixPath
 
-        base_name = os.path.basename(name or "")
-        if not base_name:
+        raw = str(name or "").replace("\\", "/").strip().lstrip("/")
+        parts = [p for p in PurePosixPath(raw).parts if p not in ("", ".", "..", "/")]
+        if not parts:
             return False
+        rel_name = "/".join(parts)
         try:
-            resp = _loads(await c.tool("get_artefact", task_id=int(task_id), name=base_name)) or {}
+            resp = _loads(await c.tool("get_artefact", task_id=int(task_id), name=rel_name)) or {}
         except Exception:  # noqa: BLE001
             return False
         if not resp.get("ok"):
             return False
-        os.makedirs(dest_dir, exist_ok=True)
-        dest = os.path.join(dest_dir, base_name)
+        dest = os.path.join(dest_dir, *parts)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
         enc = str(resp.get("encoding") or "utf-8").lower()
         content = resp.get("content") or ""
         try:
@@ -272,13 +275,17 @@ class AgentHarness:
         for aname in claimed.get("prior_artefacts") or []:
             await self._download_artefact_to(c, tid, str(aname), stage_root)
 
-        # Snapshot initial mtimes so we only upload newly created/modified files
+        # Snapshot initial mtimes recursively so we only upload newly created/modified files
         initial_mtimes: dict[str, float] = {}
         try:
-            for fn in os.listdir(stage_root):
-                fp = os.path.join(stage_root, fn)
-                if os.path.isfile(fp):
-                    initial_mtimes[fn] = os.path.getmtime(fp)
+            for root, dirs, files in os.walk(stage_root):
+                dirs[:] = [d for d in dirs if d != "_parents" and not d.startswith(".")]
+                for fn in files:
+                    if fn.startswith("."):
+                        continue
+                    fp = os.path.join(root, fn)
+                    rel = os.path.relpath(fp, stage_root).replace(os.sep, "/")
+                    initial_mtimes[rel] = os.path.getmtime(fp)
         except OSError:
             pass
 
@@ -301,32 +308,39 @@ class AgentHarness:
     async def _upload_staged_artefacts(
         self, c: EreborClient, tid: int, stage_dir: str, initial_mtimes: dict[str, float]
     ) -> None:
-        """Upload any newly created or modified files from the worker's local staging directory
+        """Recursively upload newly created or modified files from the worker's staging directory
         back to the daemon via `save_artefact` over MCP."""
         import base64
 
         skip = {"result.md", "last_execute.log", "partial_result.md"}
         max_bytes = 2 * 1024 * 1024
+        found: list[tuple[str, str]] = []
         try:
-            entries = sorted(os.listdir(stage_dir))
+            for root, dirs, files in os.walk(stage_dir):
+                dirs[:] = sorted(d for d in dirs if d != "_parents" and not d.startswith("."))
+                for fn in sorted(files):
+                    if fn.startswith("."):
+                        continue
+                    fp = os.path.join(root, fn)
+                    rel = os.path.relpath(fp, stage_dir).replace(os.sep, "/")
+                    if rel in skip:
+                        continue
+                    found.append((rel, fp))
         except OSError:
             return
-        for fn in entries:
-            if fn in skip or fn.startswith("."):
-                continue
-            fp = os.path.join(stage_dir, fn)
+        for rel, fp in found:
             if not os.path.isfile(fp):
                 continue
             try:
                 mtime = os.path.getmtime(fp)
-                if fn in initial_mtimes and mtime <= initial_mtimes[fn]:
+                if rel in initial_mtimes and mtime <= initial_mtimes[rel]:
                     continue
                 if os.path.getsize(fp) > max_bytes:
                     continue
                 raw = open(fp, "rb").read()
             except OSError:
                 continue
-            ext = os.path.splitext(fn)[1].lower()
+            ext = os.path.splitext(rel)[1].lower()
             kind = (
                 "image" if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
                 else "code" if ext in (".py", ".sh", ".js", ".ts")
@@ -335,10 +349,10 @@ class AgentHarness:
             )
             try:
                 text = raw.decode("utf-8")
-                await c.tool("save_artefact", task_id=tid, name=fn, content=text, kind=kind, encoding="utf-8")
+                await c.tool("save_artefact", task_id=tid, name=rel, content=text, kind=kind, encoding="utf-8")
             except UnicodeDecodeError:
                 b64 = base64.b64encode(raw).decode("ascii")
-                await c.tool("save_artefact", task_id=tid, name=fn, content=b64, kind=kind, encoding="base64")
+                await c.tool("save_artefact", task_id=tid, name=rel, content=b64, kind=kind, encoding="base64")
             except Exception:  # noqa: BLE001
                 pass
 
@@ -379,6 +393,8 @@ class AgentHarness:
             await self._act(c, tid, "search", f"found {len(hits)} prior context hit(s)")
 
         submitted = False
+        failed = False
+        llm_failed = False
         draft: str | None = None
         try:
             # 3+4. build the response from the LLM, then run produced code in-container
@@ -399,27 +415,49 @@ class AgentHarness:
                 if not (resp or {}).get("ok", True):
                     raise RuntimeError((resp or {}).get("error") or "submit_result rejected")
                 submitted = True
+                self._llm_error_streak = 0
+                self._llm_backoff_until = 0.0
                 console(f"erebor-agent {self.name}: completed #{tid} in {elapsed:.1f}s", to_log=False)
                 log.info("agent %s completed task %s in %.1fs", self.name, tid, elapsed)
         except LLMConnectionError as exc:
-            console(f"erebor-agent {self.name}: LLM COMMUNICATION FAILED — cannot reach {exc.base_url}: {exc}")
-            log.warning("agent %s could not reach LLM for task %s: %s", self.name, tid, exc)
+            self._llm_error_streak = getattr(self, "_llm_error_streak", 0) + 1
+            fatal = exc.is_fatal_auth_or_quota
+            if fatal:
+                backoff = min(300.0, 30.0 * (2 ** (self._llm_error_streak - 1)))
+                try:
+                    await c.tool("pause_run", reason=str(exc)[:240])
+                except Exception:  # noqa: BLE001
+                    pass
+                console(
+                    f"erebor-agent {self.name}: FATAL LLM AUTH/QUOTA ERROR ({exc.status_code or '401/402/403'}) — "
+                    f"auto-paused run and backing off {backoff:.0f}s: {exc}"
+                )
+            else:
+                backoff = min(120.0, 5.0 * (2 ** (self._llm_error_streak - 1)))
+                console(
+                    f"erebor-agent {self.name}: LLM COMMUNICATION FAILED — cannot reach {exc.base_url} "
+                    f"(backing off {backoff:.0f}s): {exc}"
+                )
+            self._llm_backoff_until = time.time() + backoff
+            log.warning("agent %s could not reach LLM for task %s (backoff=%.0fs): %s", self.name, tid, backoff, exc)
             await self._act(c, tid, "error", f"LLM unreachable: {exc}")
+            llm_failed = True
         except Exception as exc:  # noqa: BLE001
             console(f"erebor-agent {self.name}: FAILED #{tid}: {type(exc).__name__}: {exc}")
             log.warning("agent %s failed task %s: %s", self.name, tid, exc)
             await self._act(c, tid, "error", f"{type(exc).__name__}: {exc}")
             await c.tool("mark_failed", task_id=tid, detail=str(exc)[:500])
+            failed = True
         finally:
             self._stop_lease()
-            if not submitted:
-                # We are closing (or errored) with unfinished work: persist a partial result
-                # as an artefact and return the task to the queue so another agent can continue.
+            if not submitted and not failed:
+                # We are closing (or hit an LLM transport blip) with unfinished work: persist a partial
+                # result as an artefact and return the task to the queue so another agent can continue.
                 partial = draft if draft and draft.strip() else None
                 await c.tool("release_task", task_id=tid, actor=self.name, partial_result=partial)
                 await self._act(c, tid, "released", f"{self.name} released task for another agent")
                 console(f"erebor-agent {self.name}: released #{tid} (unfinished work saved, task requeued)")
-        return True
+        return not llm_failed
 
     def _build_initial_messages(self, task: dict, context: list, resume: str = "") -> tuple[list[dict], list[dict]]:
         from .skills import load_skills
@@ -694,6 +732,9 @@ class AgentHarness:
         if self._stop:
             # Shutdown observed: return partial work now; _run_once releases the task.
             return result or ""
+        if result.strip():
+            # Agent already produced a complete non-tool-call deliverable; skip redundant finalization call.
+            return result
         await self._act(c, tid, "llm_start", f"writing final result via {llm_cfg.model} (this call can take minutes)")
         t_fin = time.time()
         final_prompt = "Final written result now (no preamble). Output the complete, self-contained deliverable."
@@ -706,7 +747,7 @@ class AgentHarness:
         )
         if getattr(llm, "last_from_reasoning", False):
             final = ""
-        if not (final or "").strip() and not result.strip():
+        if not (final or "").strip():
             # Trim bulky tool outputs, step down reasoning_effort, and bump max_tokens so
             # the model doesn't exhaust its budget inside reasoning a second time.
             adapt_note = _adapt_for_length()
@@ -733,8 +774,6 @@ class AgentHarness:
             if getattr(llm, "last_from_reasoning", False):
                 final = ""
         await self._act(c, tid, "llm_done", f"final result: {len(final)} chars in {time.time()-t_fin:.1f}s")
-        if len(result.strip()) >= 200 and len((final or "").strip()) < len(result.strip()) // 2:
-            return result
         return final if (final or "").strip() else result
 
     async def _run_llm_tool(self, c: EreborClient, tid: int, task: dict, name: str, args: dict) -> str:
@@ -1033,6 +1072,10 @@ class AgentHarness:
             )
             log.info("agent %s connected to daemon at %s", self.name, self.url)
             while not self._stop:
+                backoff_until = getattr(self, "_llm_backoff_until", 0.0)
+                if backoff_until > time.time():
+                    await asyncio.sleep(min(1.0, max(0.1, backoff_until - time.time())))
+                    continue
                 handled = await self._run_once(c)
                 if not handled:
                     await asyncio.sleep(1.0)

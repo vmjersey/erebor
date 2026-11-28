@@ -38,9 +38,30 @@ class LLMConnectionError(RuntimeError):
     LLM connectivity problem clearly instead of a generic per-task error.
     """
 
-    def __init__(self, base_url: str, detail: str) -> None:
+    def __init__(self, base_url: str, detail: str, status_code: int | None = None) -> None:
         self.base_url = base_url
+        self.status_code = status_code
         super().__init__(f"cannot reach LLM at {base_url}: {detail}")
+
+    @property
+    def is_fatal_auth_or_quota(self) -> bool:
+        """True for HTTP 401/402/403 auth, permission, or key/credit limit errors."""
+        if self.status_code in (401, 402, 403):
+            return True
+        if isinstance(self.__cause__, (openai.AuthenticationError, openai.PermissionDeniedError)):
+            return True
+        msg = str(self).lower()
+        return any(
+            tok in msg
+            for tok in (
+                "error code: 401",
+                "error code: 402",
+                "error code: 403",
+                "key limit exceeded",
+                "insufficient credits",
+                "quota exceeded",
+            )
+        )
 
 
 def _raise_transport_error(exc: BaseException, base_url: str) -> None:
@@ -60,7 +81,8 @@ def _raise_transport_error(exc: BaseException, base_url: str) -> None:
             openai.APIError,
         ),
     ):
-        raise LLMConnectionError(base_url, f"{type(exc).__name__}: {exc}") from exc
+        status_code = getattr(exc, "status_code", None)
+        raise LLMConnectionError(base_url, f"{type(exc).__name__}: {exc}", status_code=status_code) from exc
     raise exc
 
 
@@ -348,14 +370,23 @@ class LLMClient:
         kwargs = self._request_kwargs(messages, tools, max_tokens=max_tokens, reasoning_effort=reasoning_effort)
         kwargs["temperature"] = self.config.temperature if temperature is None else temperature
         kwargs["stream"] = True
+        kwargs["stream_options"] = {"include_usage": True}
         try:
             stream = self._client.chat.completions.create(**kwargs)
+        except (openai.BadRequestError, openai.APIError):
+            kwargs.pop("stream_options", None)
+            try:
+                stream = self._client.chat.completions.create(**kwargs)
+            except Exception as exc:  # noqa: BLE001
+                _raise_transport_error(exc, self.config.base_url)
+                raise
         except Exception as exc:  # noqa: BLE001
             _raise_transport_error(exc, self.config.base_url)
             raise
         chunks: list[str] = []
         reasoning: list[str] = []
         self.last_finish_reason = ""
+        self.last_from_reasoning = False
         inp, out, cost = 0, 0, None
         try:
             for ev in stream:
@@ -395,10 +426,11 @@ class LLMClient:
             _raise_transport_error(exc, self.config.base_url)
             raise
         full = "".join(chunks)
-        if not full:
+        if not full and reasoning:
             # Some reasoning models only stream chain-of-thought; fall back so the
-            # call isn't silently empty / flagged as a 0-char result.
+            # call isn't silently empty, while flagging last_from_reasoning.
             full = "".join(reasoning)
+            self.last_from_reasoning = True
         # usage may also be attached to the stream object itself
         if not inp and not out:
             try:

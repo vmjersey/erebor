@@ -45,23 +45,30 @@ BUILTIN_SKILLS: dict[str, str] = {
     "adversarial_boundary_audit": (
         "SKILL: Adversarial Boundary Audit\n"
         "Before finalizing any proof, bound, or algorithm specification, test all five boundary checks:\n"
-        "1. Constant extremes: test err_t == 0 for all t and err_t == 1 for all t (catches clipping/projection slack errors).\n"
-        "2. Measurability & base case: check n=1 (F_0 = sigma(empty) forces w_1 constant) and verify no step-t quantity peeks at Y_t or R_t.\n"
-        "3. Sign & monotonicity: verify update directions stabilize coverage/width and that pre-change drift under H_0 has the right sign.\n"
-        "4. Constraints & atomic support: verify simplex/normalization constraints survive any reparametrization and test step/atomic distributions.\n"
-        "5. Term-by-term scaling: verify every factor (T, gamma, alpha, eta) in the boxed bound matches the recursion and numerical check."
+        "1. Degenerate & extreme inputs: test boundary/constant/zero/max-value inputs (catches clipping, division-by-zero, or slack errors).\n"
+        "2. Base case & causality: check minimal size (e.g. n=0 or n=1) and verify no step peeks at unobserved future information.\n"
+        "3. Sign, direction & monotonicity: verify inequality directions, update signs, and stability under adversarial or worst-case inputs.\n"
+        "4. Invariants & constraints: verify domain/normalization/conservation constraints survive every transformation and test discontinuous or discrete cases.\n"
+        "5. Term-by-term scaling: verify every parameter and asymptotic factor in the final bound matches both the derivation and numerical sanity checks."
     ),
 }
 
 
-def load_skills(skill_refs: list[str], base_dir: str | Path | None = None) -> str:
-    """Resolve built-in skill names or markdown file paths into a prompt block."""
+def load_skills(skill_refs: list, base_dir: str | Path | None = None) -> str:
+    """Resolve built-in skill names, inline skill dicts (`{name, content}`), or markdown file paths into a prompt block."""
     if not skill_refs:
         return ""
     blocks: list[str] = []
     seen: set[str] = set()
     base = Path(base_dir) if base_dir else None
     for raw in skill_refs:
+        if isinstance(raw, dict):
+            key = str(raw.get("name") or "").strip() or str(hash(raw.get("content") or ""))
+            text = str(raw.get("content") or "").strip()
+            if text and key not in seen:
+                seen.add(key)
+                blocks.append(text)
+            continue
         ref = str(raw or "").strip()
         if not ref or ref in seen:
             continue

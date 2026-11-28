@@ -49,6 +49,7 @@ def _default_orchestrator_config() -> str:
 def _add_orchestrator_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
     p.add_argument("--config", default=_default_orchestrator_config())
     p.add_argument("--log-file", default="", help="path to the orchestrator's log file (default: orchestrator.log in the working directory)")
+    p.add_argument("--reset-running", action="store_true", help="force-reset all currently running tasks back to queued on startup (default: only reclaim expired leases)")
     return p
 
 
@@ -129,13 +130,19 @@ def _remove_pid_file(workdir: str, expected_pid: int | None = None) -> None:
 
 
 def _daemon_live_workdirs(daemon_endpoint: str) -> set[str]:
-    """Query `erebor://agents` on the daemon for workdirs whose registered PID is currently alive."""
+    """Query `erebor://agents` on the daemon for workdirs on THIS host whose registered PID is currently alive."""
+    import socket
+
     live: set[str] = set()
     if not daemon_endpoint:
         return live
+    local_host = socket.gethostname()
     try:
         agents = _loads(read_resource_sync(daemon_endpoint, "erebor://agents")) or []
         for a in agents:
+            host = str(a.get("hostname") or "").strip()
+            if host and host != local_host:
+                continue
             wdir = a.get("workdir")
             pid = a.get("pid")
             if wdir and pid and _pid_alive(int(pid)):
@@ -261,7 +268,7 @@ def orchestrator_main(argv: list[str] | None = None) -> None:
     from .orchestrator import Orchestrator
 
     setup_logging(args.log_file or cfg.logging.file or default_log_file("orchestrator"), cfg.logging.level)
-    asyncio.run(Orchestrator(cfg).run_forever())
+    asyncio.run(Orchestrator(cfg, reset_running=bool(getattr(args, "reset_running", False))).run_forever())
 
 
 def _endpoint(cfg_path: str) -> str:

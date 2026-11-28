@@ -66,9 +66,8 @@ def test_agent_runs_tool_calls_loop_and_returns_final(tmp_path):
         return out
 
     result = asyncio.run(_drive())
-    assert result == "Final written result here."
-    # After the tool loop, the file the model wrote via execute/read exists if it used write tool,
-    # but our fake only called read — assert the loop consumed multiple LLM turns (tool + final).
+    assert result == "I combined the findings into a final answer."
+    # After the tool loop, the agent already produced a complete draft; redundant finalization is skipped.
     assert llm.turns == 2
 
 
@@ -211,7 +210,7 @@ def test_code_agent_nudged_when_write_not_followed_by_execute(tmp_path):
     task = {"id": 7, "title": "Sim", "description": "run sim", "required_agent_type": "code"}
 
     result = asyncio.run(h._work(FakeClient(), task, 7, [], resume=""))
-    assert result == "Final code + stdout."
+    assert result == "Executed and verified."
     assert llm.turns == 3
     assert len(llm.seen_nudges) == 1
     assert "modified files with `write`" in llm.seen_nudges[0]

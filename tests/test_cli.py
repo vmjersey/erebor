@@ -176,3 +176,28 @@ def test_erebor_agent_multi_count_skips_live_agent_slots(tmp_path, monkeypatch):
     for i in range(1, 9):
         assert (tmp_path / f"agent-{i}" / ".erebor_agent.pid").read_text().strip() == str(os.getpid())
 
+
+def test_orchestrator_accepts_reset_running_flag():
+    import erebor.cli as cli
+
+    p = cli._add_orchestrator_args(__import__("argparse").ArgumentParser())
+    assert p.parse_args([]).reset_running is False
+    assert p.parse_args(["--reset-running"]).reset_running is True
+
+
+def test_daemon_live_workdirs_filters_by_hostname(monkeypatch):
+    import json
+    import os
+    import socket
+    import erebor.cli as cli
+
+    local_host = socket.gethostname()
+    fake_agents = [
+        {"workdir": "/tmp/local-w", "pid": os.getpid(), "hostname": local_host},
+        {"workdir": "/tmp/remote-w", "pid": os.getpid(), "hostname": "other-remote-host"},
+    ]
+    monkeypatch.setattr(cli, "read_resource_sync", lambda ep, uri: json.dumps(fake_agents))
+    live = cli._daemon_live_workdirs("http://127.0.0.1:8000/mcp")
+    assert os.path.abspath("/tmp/local-w") in live
+    assert os.path.abspath("/tmp/remote-w") not in live
+

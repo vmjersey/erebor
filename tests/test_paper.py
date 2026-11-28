@@ -385,3 +385,28 @@ def test_paper_agent_query_graph_tool(tmp_path):
     assert out["nodes"][0]["outgoing"][0]["target"] == "w_i"
 
 
+def test_audit_manuscript_strict_arxiv_doi_check(tmp_path):
+    loop = PaperAgentLoop(
+        "# Research Report\n\n## Finding\n\nVerified arXiv:2202.13415 and DOI 10.1234/abc.567.\n",
+        question="Test?",
+        artefacts_path=str(tmp_path),
+    )
+    loop._dispatch_tool("set_outline", {"title": "T", "abstract": "A", "sections": ["Conclusion"]})
+    loop._dispatch_tool("write_section", {"heading": "Conclusion", "content": "Done."})
+    loop._dispatch_tool(
+        "set_references",
+        {
+            "references": [
+                "Barber et al. (2023). Conformal prediction. arXiv:2202.13415.",
+                "Smith et al. (2024). Real DOI paper. doi:10.1234/abc.567.",
+                "Fake Author (2025). Hallucinated paper. arXiv:9999.99999.",
+            ]
+        },
+    )
+    audit = json.loads(loop._dispatch_tool("audit_manuscript", {}))
+    assert audit["status"] == "NEEDS_REVISION"
+    assert any("9999.99999" in iss for iss in audit["issues"])
+    assert not any("2202.13415" in iss for iss in audit["issues"])
+    assert not any("10.1234/abc.567" in iss for iss in audit["issues"])
+
+

@@ -67,15 +67,13 @@ def test_startup_sweep_marks_over_requeued_failed(tmp_path):
     at_cap = d.store.add_task("AtCap", "desc", None, 0, "queued", "agent")
     d.store.incr_requeue_count(at_cap.id)
     d.store.incr_requeue_count(at_cap.id)  # count 2 == cap 2 (final attempt, untouched)
-    stale = d.store.add_task("Stale", "desc", None, 0, "incomplete", "orchestrator")  # stale marker resolves back to queued
 
     d.cfg.max_requeues = 2
     n = d._sweep_over_requeued()
-    assert n == 3
+    assert n == 2
     assert d.store.get_task(over.id).state == "failed"
     assert d.store.get_task(orphaned.id).state == "failed"
     assert d.store.get_task(at_cap.id).state == "queued"
-    assert d.store.get_task(stale.id).state == "queued"  # stale incomplete -> requeued (work is unfinished)
     # swept tasks are terminal and never claimable
     assert over.id not in {t.id for t in d.store.ready_queued()}
     assert orphaned.id not in {t.id for t in d.store.ready_queued()}

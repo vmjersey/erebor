@@ -52,7 +52,6 @@ def test_load_erebor_config(tmp_path):
     assert cfg.embeddings.model_name == "embed-test"
     assert cfg.budget.max_tokens == 100000
     assert cfg.budget.max_money == 0.5
-    assert cfg.orchestrator_agent_max == 5
     assert cfg.max_requeues == 2
     assert cfg.orchestrator_stale_seconds == 30
     assert cfg.pricing["gpt-test"] == (2.0, 8.0)
@@ -246,6 +245,13 @@ def test_relative_paths_resolve_against_cwd_not_config_subdir(tmp_path, monkeypa
     assert cfg.vector_db_path == str(run_dir / "vector_store")
     assert cfg.logging.file == str(run_dir / "daemon.log")
     assert cfg.logging.audit_path == str(run_dir / "audit.jsonl")
+
+
+def test_embeddings_api_key_falls_back_to_llm_api_key(tmp_path):
+    p = tmp_path / "erebor.toml"
+    p.write_text('[llm]\napi_key = "sk-shared"\n\n[embeddings]\nmodel_name = "text-embedding-3-small"\n')
+    cfg = load_erebor_config(p)
+    assert cfg.embeddings.api_key == "sk-shared"
 
 
 

@@ -229,7 +229,7 @@ def test_sidebar_stats_have_hover_tooltip_definitions(client):
 
 def test_queue_marks_blocked_forever_with_dead_parent(client):
     tc, store = client
-    parent = store.add_task("DeadParent", "desc", None, 0, "incomplete", "orchestrator")
+    parent = store.add_task("DeadParent", "desc", None, 0, "failed", "orchestrator")
     child = store.add_task("Child", "depends", None, 0, "queued", "agent")
     store.add_dependencies(child.id, [parent.id])
 
@@ -616,6 +616,99 @@ def test_memory_explorer_search_and_api(tmp_path):
     assert "Artin Ring" in node_names
     assert len(gdata["edges"]) == 1
     assert gdata["edges"][0]["relation"] == "USES_SYMBOL"
+
+
+def test_dag_requeue_steering_and_paper_html(client):
+    tc, store = client
+    p = store.add_task("Root Task", "d", "research", 10, "verified", "o")
+    store.set_result(p.id, "Root verified result.")
+    ch = store.add_task("Child Task", "d", "code", 5, "queued", "o")
+    store.add_dependencies(ch.id, [p.id])
+
+    # /dag page and /dag/api
+    r_dag = tc.get("/dag")
+    assert r_dag.status_code == 200
+    assert "Task Dependency DAG" in r_dag.text
+    assert "id='dag-canvas'" in r_dag.text
+    dag_data = tc.get("/dag/api").json()
+    assert len(dag_data["nodes"]) == 2
+    assert dag_data["edges"] == [{"src": p.id, "dst": ch.id}]
+    depths = {n["id"]: n["depth"] for n in dag_data["nodes"]}
+    assert depths == {p.id: 0, ch.id: 1}
+
+    # Requeue button on /task/{id} and POST /requeue
+    r_td = tc.get(f"/task/{p.id}")
+    assert "Requeue Task" in r_td.text
+    r_req = tc.post("/requeue", data={"id": str(p.id), "next": f"/task/{p.id}"}, follow_redirects=False)
+    assert r_req.status_code == 303
+    assert store.get_task(p.id).state == "queued"
+    assert store.get_task(p.id).result == ""
+
+    # Human steering: awaiting_steering banner + POST /expand-tasks
+    store.start_run("Test Q")
+    store.set_steering(awaiting=True)
+    r_idx = tc.get("/")
+    assert "Awaiting Steering" in r_idx.text
+    r_exp = tc.post("/expand-tasks", data={"count": "7", "next": "/run"}, follow_redirects=False)
+    assert r_exp.status_code == 303
+    rs = store.get_run()
+    assert rs.expand_request == 7
+    assert rs.awaiting_steering is False
+
+    # /paper/api returns rendered paper_html
+    store.save_paper("# Title\n\n**Bold** finding.")
+    papi = tc.get("/paper/api").json()
+    assert "<h1>Title</h1>" in papi["paper_html"]
+    assert "<strong>Bold</strong>" in papi["paper_html"]
+
+
+def test_queue_controls_start_pause_stop(client):
+    tc, store = client
+
+    t1 = store.add_task("Task 1", "Desc 1", "research", 1, "queued", "orch")
+
+    # Idle with question set -> Start enabled, Pause & Stop disabled
+    rs = store.get_run()
+    rs.question = "What is the optimal bound?"
+    rs.status = "idle"
+    store.set_run(rs)
+
+    r_idle = tc.get("/")
+    assert "Controls" in r_idle.text
+    assert "action='/run/start'" in r_idle.text
+    assert "action='/run/pause'" in r_idle.text
+    assert "action='/run/stop'" in r_idle.text
+    assert "return confirm(" in r_idle.text
+
+    # POST /run/start starts the idle run
+    r_start = tc.post("/run/start", data={"next": "/"}, follow_redirects=False)
+    assert r_start.status_code == 303
+    assert store.get_run().status == "running"
+
+    # POST /run/pause soft-pauses the run and blocks claim_next
+    r_pause = tc.post("/run/pause", data={"next": "/"}, follow_redirects=False)
+    assert r_pause.status_code == 303
+    assert store.get_run().status == "paused"
+    assert store.claim_next("worker-1") is None
+
+    # POST /run/start resumes the paused run so claim_next succeeds again
+    r_resume = tc.post("/run/start", data={"next": "/"}, follow_redirects=False)
+    assert r_resume.status_code == 303
+    assert store.get_run().status == "running"
+    claimed = store.claim_next("worker-1")
+    assert claimed is not None and claimed[0].id == t1.id
+
+    # POST /run/stop ends the run and prevents new claims
+    store.add_task("Task 2", "Desc 2", "research", 1, "queued", "orch")
+    r_stop = tc.post("/run/stop", data={"next": "/"}, follow_redirects=False)
+    assert r_stop.status_code == 303
+    assert store.get_run().status == "ended"
+    assert store.claim_next("worker-2") is None
+
+    # Start does not reopen an ended run
+    tc.post("/run/start", data={"next": "/"}, follow_redirects=False)
+    assert store.get_run().status == "ended"
+
 
 
 

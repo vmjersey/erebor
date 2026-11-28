@@ -16,7 +16,7 @@ flowchart TD
     Loop["Native tool-calling loop<br/>(query_graph · search_context · fetch_arxiv ·<br/>arxiv_search · web_search · read · write · execute · HTTP)"]
     Guard{"Guardrails:<br/>• dup/cap guard<br/>• 2-turn tool warning<br/>• execute-after-write nudge<br/>• FAIL/False stdout nudge<br/>• finish=length adaptive retry"}
     Gate[Completion gate: 'Is the task complete? YES/NO']
-    Final[Final self-contained synthesis + save result.md]
+    Final[Save result.md & upload staged artefacts]
     Submit[submit_result -> state='completed' · stop lease]
 
     Boot --> Claim
@@ -65,7 +65,7 @@ Erebor is designed for **zero shared disk** between the daemon, orchestrator, an
 2. On each remote worker machine (`agent.toml`), set `daemon_endpoint = "http://<daemon-host>:8000/mcp"` and give each machine a distinct `--name` (e.g., `--name gpu-box` or `--name laptop`) so worker names don't collide in `/agents`.
 3. **Specialize by machine capability:** Use `--types` / `allowed_types` and `--difficulties` / `allowed_difficulties` so machines without Podman claim only `research,reviewer` tasks, or a local GPU/vLLM box claims only `easy` tasks while cloud-API workers handle `medium,hard`.
 4. **Scientific sandbox image:** Make sure `podman` is installed on each remote worker host running `code`/`planner` tasks and build `Containerfile.sandbox` (`podman build -t erebor-sandbox:latest -f Containerfile.sandbox .`) if `[podman.images]` uses `erebor-sandbox:latest`.
-5. **Automatic MCP artefact staging (retained locally):** On `claim_task`, each worker stages prior task artefacts and parent dependency artefacts locally under `<workdir>/staged/task-<id>/` over MCP (`get_artefact`), mounts them into Podman at `/work` and `/work/parents/task-<pid>`, and uploads newly created/modified text or binary artefacts back to the daemon via `save_artefact` — no NFS/SSHFS or shared disk is ever required. Staged task folders are kept on disk after `submit_result` for local debugging.
+5. **Automatic MCP artefact staging (retained locally):** On `claim_task`, each worker stages prior task artefacts and parent dependency artefacts locally under `<workdir>/staged/task-<id>/` over MCP (`get_artefact`), mounts them into Podman at `/work` and `/work/parents/task-<pid>`, and recursively uploads newly created/modified text or binary artefacts (including files in subdirectories) back to the daemon via `save_artefact` — no NFS/SSHFS or shared disk is ever required. Staged task folders are kept on disk after `submit_result` for local debugging.
 
 ### CLI Options & Environment Variables
 
@@ -82,7 +82,7 @@ Erebor is designed for **zero shared disk** between the daemon, orchestrator, an
 ### Multi-Worker Supervision & Persistent Identities
 
 - Each worker persists its UUID in `<workdir>/.erebor_agent_id` and its OS PID in `<workdir>/.erebor_agent.pid`.
-- When launching `-n N`, Erebor checks both `.erebor_agent.pid` on disk and live PIDs reported by `erebor://agents` on the daemon, skipping occupied slots so you can scale horizontally without colliding identities.
+- When launching `-n N`, Erebor checks both `.erebor_agent.pid` on disk and live PIDs reported by `erebor://agents` on the daemon for the local `hostname`, skipping occupied slots so you can scale horizontally without colliding identities.
 - Pressing `Ctrl-C` (`SIGINT`) or sending `SIGTERM` forwards the signal cleanly to all supervised workers: each worker saves partial work to `partial_result.md`, calls `release_task` to return its `running` task back to `queued`, and exits cleanly.
 
 ---
@@ -199,7 +199,7 @@ Attached to agent types via `skills = [...]` (accepts built-in names or relative
 | `proof_sanity_check` | Batch 1–3 Python sanity scripts with loud `assert`s, Falsify-First rule for false conjectures, causality checks, and no contradicting stdout |
 | `exact_theorem_verification` | Verify verbatim theorem statements, constants, and polarity ($\alpha$ vs $1-\alpha$, $\le$ vs $\ge$) via `fetch_arxiv` + `query_graph` |
 | `code_rigor_check` | `read` parent modules before importing, zero stubbing/hardcoded `0.0`s, compact stdout (`< 2,500` chars), verbatim pass/fail reporting |
-| `adversarial_boundary_audit` | 5-point pre-submission checklist: constant extremes (`err_t ≡ 0/1`), `n=1` measurability, sign & $H_0$ drift direction, simplex/atomic support constraints, and term-by-term scaling |
+| `adversarial_boundary_audit` | 5-point pre-submission checklist: degenerate/extreme inputs, base case & causality, sign/direction/monotonicity, domain/normalization invariants, and term-by-term scaling |
 
 ---
 

@@ -227,13 +227,30 @@ def test_counters_persist_across_opens(tmp_path):
     assert store2.get_counters()["tokens_out"] == 20
 
 
-def test_completed_to_incomplete_transition(tmp_path):
+def test_reset_expired_running_leaves_live_workers_alone(tmp_path):
     store = TaskStore(tmp_path / "t.db")
-    t = store.add_task("T", "desc", None, 0, "completed", "agent")
-    store.set_result(t.id, "some result")
-    t2 = store.transition(t.id, "incomplete", "orchestrator")
-    assert t2.state == "incomplete"
-    assert store.get_task(t.id).state == "incomplete"
+    t_live = store.add_task("Live", "desc", None, 10, "queued", "o")
+    t_dead = store.add_task("Dead", "desc", None, 5, "queued", "o")
+    store.claim_next("alive-agent", ttl_seconds=300)
+    store.claim_next("dead-agent", ttl_seconds=-5)
+
+    ids = store.reset_expired_running()
+    assert ids == [t_dead.id]
+    assert store.get_task(t_dead.id).state == "queued"
+    assert store.get_task(t_live.id).state == "running"
+    assert store.get_task(t_live.id).lease_owner == "alive-agent"
+
+
+def test_task_dag_depth(tmp_path):
+    store = TaskStore(tmp_path / "dag.db")
+    r = store.add_task("Root", "d", None, 0, "queued", "o")
+    c1 = store.add_task("C1", "d", None, 0, "queued", "o")
+    c2 = store.add_task("C2", "d", None, 0, "queued", "o")
+    store.add_dependencies(c1.id, [r.id])
+    store.add_dependencies(c2.id, [c1.id])
+    assert store.task_dag_depth(r.id) == 0
+    assert store.task_dag_depth(c1.id) == 1
+    assert store.task_dag_depth(c2.id) == 2
 
 
 def test_agent_status_and_type_derived_from_leases(tmp_path):
@@ -297,17 +314,11 @@ def test_followup_depth_and_resume_seeding(tmp_path):
     assert fu2.followup_depth == 2
 
 
-def test_final_retry_requeues_and_flags(tmp_path):
+def test_verified_can_be_requeued_for_dashboard(tmp_path):
     store = TaskStore(tmp_path / "t.db")
-    t = store.add_task("T", "desc", None, 0, "completed", "agent")
-    store.set_result(t.id, "partial result to resume")
-    retried = store.final_retry_task(t.id, new_description="clarified rework")
-    assert retried.state == "queued"
-    assert retried.final_retry == 1
-    assert retried.requeue_count == 1  # the final retry counts as a requeue
-    assert "partial result to resume" in retried.resume_context
-    # result is cleared for the retry
-    assert store.get_task(t.id).result == ""
+    t = store.add_task("T", "desc", None, 0, "verified", "agent")
+    store.transition(t.id, "queued", "dashboard")
+    assert store.get_task(t.id).state == "queued"
 
 
 def test_incr_requeue_count(tmp_path):
@@ -332,11 +343,14 @@ def test_requeue_count_backfilled_from_verdicts(tmp_path):
     assert store2.get_task(t.id).requeue_count == 2
 
 
-def test_failed_to_incomplete_transition(tmp_path):
+def test_legacy_incomplete_migrated_to_queued(tmp_path):
     store = TaskStore(tmp_path / "t.db")
-    t = store.add_task("T", "desc", None, 0, "failed", "agent")
-    store.transition(t.id, "incomplete", "orchestrator")
-    assert store.get_task(t.id).state == "incomplete"
+    t = store.add_task("T", "desc", None, 0, "queued", "agent")
+    store._conn.execute("UPDATE tasks SET state='incomplete' WHERE id=?", (t.id,))
+    store._conn.commit()
+    del store
+    store2 = TaskStore(tmp_path / "t.db")
+    assert store2.get_task(t.id).state == "queued"
 
 
 def test_give_up_requeued_over_cap(tmp_path):
@@ -385,7 +399,7 @@ def test_give_up_requeued_over_cap_unlimited_noop(tmp_path):
 
 def test_migrate_backfills_followup_depth_from_title(tmp_path):
     store = TaskStore(tmp_path / "t.db")
-    t = store.add_task("[incomplete] [incomplete] [incomplete] Foo", "desc", None, 0, "incomplete", "orchestrator")
+    t = store.add_task("[incomplete] [incomplete] [incomplete] Foo", "desc", None, 0, "queued", "orchestrator")
     assert t.followup_depth == 0  # created without a structured link
     del store
     store2 = TaskStore(tmp_path / "t.db")  # reopen triggers migration backfill
@@ -439,7 +453,7 @@ def test_dependencies_require_verified_parents(tmp_path):
 
 def test_incomplete_or_removed_parent_never_unblocks(tmp_path):
     store = TaskStore(tmp_path / "t.db")
-    for dead in ("incomplete", "removed", "failed"):
+    for dead in ("removed", "failed"):
         parent = store.add_task(f"P-{dead}", "desc", None, 0, dead, "o")
         child = store.add_task(f"C-{dead}", "desc", None, 0, "queued", "o")
         store.add_dependencies(child.id, [parent.id])

@@ -128,8 +128,6 @@ def _extract_references(text: str) -> list[str]:
         "textbook treatment:",
         "modern reference:",
         "foundational reference:",
-        "moduli theory reference:",
-        "hodge theory reference:",
         "tool limit:",
         "supporting sentence:",
         "note:",
@@ -210,7 +208,7 @@ def _parse_report_sections(report_text: str) -> tuple[str, list[dict[str, Any]]]
                 "content": cleaned_content,
                 "is_audit": any(
                     w in header.lower()
-                    for w in ["audit", "search queries", "exact-phrase sweep", "locate", "copy 131"]
+                    for w in ["audit", "search queries", "exact-phrase sweep", "locate"]
                 ),
             }
         )
@@ -350,12 +348,15 @@ class PaperManuscript:
         return bool(self.title.strip() and self.sections)
 
     def render(self) -> str:
+        from datetime import datetime, timezone
+
         title = self.title.strip() or "Research Paper"
+        date_str = datetime.now(timezone.utc).strftime("%B %Y")
         parts: list[str] = [
             f"# {title}",
             "",
             "**Author:** Erebor Automated Research Platform  ",
-            "**Date:** November 2026  ",
+            f"**Date:** {date_str}  ",
             "",
             "---",
             "",
@@ -713,16 +714,32 @@ class PaperAgentLoop:
 
         corpus_lower = self._source_corpus_text().lower()
         unverified_refs: list[str] = []
+        _stop = {
+            "journal", "mathematics", "mathematical", "society", "american", "press",
+            "university", "cambridge", "springer", "notes", "lecture", "volume", "arxiv",
+            "preprint", "theory", "proceedings", "international", "conference", "annual",
+            "transactions", "review", "research", "analysis", "methods", "introduction",
+        }
         for ref in self.manuscript.references:
             arxiv_m = re.search(r"(\d{4}\.\d{4,5}|[a-z\-]+/\d{7})", ref, re.I)
-            if arxiv_m and arxiv_m.group(1).lower() in corpus_lower:
+            doi_m = re.search(r"(10\.\d{4,9}/[^\s,;\]\)]+)", ref, re.I)
+            if arxiv_m or doi_m:
+                id_ok = (arxiv_m and arxiv_m.group(1).lower() in corpus_lower) or (
+                    doi_m and doi_m.group(1).rstrip(".").lower() in corpus_lower
+                )
+                if not id_ok:
+                    unverified_refs.append(ref)
                 continue
-            words = [w for w in re.findall(r"[A-Za-z]{4,}", ref) if w.lower() not in {
-                "journal", "mathematics", "mathematical", "society", "american", "press",
-                "university", "cambridge", "springer", "notes", "lecture", "volume", "arxiv",
-                "preprint", "theory", "algebraic", "geometry", "complex", "hodge", "conjecture",
-            }]
-            if words and not any(w.lower() in corpus_lower for w in words[:3]):
+            # No arXiv ID or DOI (e.g. textbook/classic paper): require author/substantive token + year
+            # (or at least 2 distinct substantive tokens when no year is present).
+            words = [w for w in re.findall(r"[A-Za-z]{4,}", ref) if w.lower() not in _stop]
+            years = re.findall(r"\b(?:19|20)\d{2}\b", ref)
+            matched_words = {w.lower() for w in words[:6] if w.lower() in corpus_lower}
+            matched_year = any(y in corpus_lower for y in years)
+            if years:
+                if not (matched_words and matched_year):
+                    unverified_refs.append(ref)
+            elif len(matched_words) < min(2, len(words)):
                 unverified_refs.append(ref)
 
         if unverified_refs:
