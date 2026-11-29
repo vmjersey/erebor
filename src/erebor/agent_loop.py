@@ -30,7 +30,21 @@ from .config import RESUME_CONTEXT_CHARS, AgentConfig, AgentType, PodmanConfig, 
 from .llm import Budget, LLMClient, LLMConnectionError
 from .logging import console, get_logger
 from .podman_runner import PodmanRunner
-from .prompts import AGENT_SYSTEM
+from .prompts import (
+    AGENT_COMPLETION_GATE_NO_EXEC_NOTE,
+    AGENT_COMPLETION_GATE_PROMPT,
+    AGENT_CONTINUE_PROMPT,
+    AGENT_EXEC_AFTER_WRITE_NUDGE,
+    AGENT_EXEC_RECONCILE_NUDGE,
+    AGENT_EXEC_REQUIRED_NUDGE,
+    AGENT_FINALIZE_PROMPT,
+    AGENT_FINALIZE_RECOVERY_PROMPT,
+    AGENT_INLINE_CODE_FOLLOWUP_TEMPLATE,
+    AGENT_LENGTH_RETRY_PROMPT,
+    AGENT_SYSTEM,
+    AGENT_TASK_USER_TEMPLATE,
+    AGENT_TOOL_BUDGET_WARNING_TEMPLATE,
+)
 
 log = get_logger()
 
@@ -57,6 +71,48 @@ _EXEC_FAIL_RE = re.compile(
     r"(?:AssertionError|Traceback \(most recent call last\)|:\s*False\b|=\s*False\b|\bALL\s+PASS\b.*False|\bFAIL(?:ED)?\b|✗)",
     re.IGNORECASE,
 )
+
+
+def _format_kg_response(res: Any, max_chars: int = 4000, max_edges_per_node: int = 6) -> str:
+    """Format a `query_graph` payload compactly so hub nodes don't trigger mid-JSON truncation."""
+    if not isinstance(res, dict):
+        return json.dumps(res, default=str)[:max_chars]
+    nodes = res.get("nodes") or []
+    stats = res.get("stats") or {}
+    if not nodes:
+        return f"KG ({stats.get('nodes', 0)} nodes, {stats.get('edges', 0)} edges): no matching entities."
+    lines = [
+        f"KG ({stats.get('nodes', len(nodes))} nodes, {stats.get('edges', 0)} edges; {len(nodes)} matched):"
+    ]
+    used = len(lines[0]) + 1
+    shown = 0
+    for n in nodes:
+        if not isinstance(n, dict):
+            continue
+        tid = n.get("source_task_id")
+        src_tag = f" [task #{tid}]" if tid else ""
+        summ = (n.get("summary") or "").strip()
+        head = f"- [{n.get('kind', '?')}] {n.get('name', '?')}{src_tag}" + (f": {summ}" if summ else "")
+        block = [head]
+        out_edges = n.get("outgoing") or []
+        in_edges = n.get("incoming") or []
+        for e in out_edges[:max_edges_per_node]:
+            det = f" ({e['detail'][:60]})" if e.get("detail") else ""
+            block.append(f"    -> {e.get('relation')} [{e.get('target_kind', '')}] {e.get('target')}{det}")
+        if len(out_edges) > max_edges_per_node:
+            block.append(f"    -> (+{len(out_edges) - max_edges_per_node} more outgoing)")
+        for e in in_edges[:max_edges_per_node]:
+            block.append(f"    <- {e.get('relation')} [{e.get('source_kind', '')}] {e.get('source')}")
+        if len(in_edges) > max_edges_per_node:
+            block.append(f"    <- (+{len(in_edges) - max_edges_per_node} more incoming)")
+        chunk = "\n".join(block)
+        if shown > 0 and used + len(chunk) + 40 > max_chars:
+            lines.append(f"... (+{len(nodes) - shown} more matched nodes)")
+            break
+        lines.append(chunk)
+        used += len(chunk) + 1
+        shown += 1
+    return "\n".join(lines)[:max_chars]
 
 
 def _exec_log_has_failure(log_text: str) -> bool:
@@ -475,7 +531,15 @@ class AgentHarness:
                 system = f"{system}\n\n{skills_text}"
         messages: list[dict] = [
             {"role": "system", "content": system},
-            {"role": "user", "content": f"TASK: {task['title']}\n\n{task['description']}\n\nPrior context:\n{json.dumps(context, indent=2)[:RESUME_CONTEXT_CHARS]}\n\n{resume}\n\nWrite the finished result for this task."},
+            {
+                "role": "user",
+                "content": AGENT_TASK_USER_TEMPLATE.format(
+                    title=task["title"],
+                    description=task["description"],
+                    context=json.dumps(context, indent=2)[:RESUME_CONTEXT_CHARS],
+                    resume=resume,
+                ),
+            },
         ]
         tools = spec_for(atype_cfg, self.cfg.tools) if atype_cfg else []
         return messages, tools
@@ -519,7 +583,14 @@ class AgentHarness:
         await self._act(c, tid, "exec", f"code exit={run.exit_code}", "")
         messages.append({"role": "assistant", "content": result})
         messages.append(
-            {"role": "user", "content": f"Code exit={run.exit_code}\nstdout:\n{run.stdout[:3000]}\nstderr:\n{run.stderr[:2000]}\nIntegrate results and give the final written result."}
+            {
+                "role": "user",
+                "content": AGENT_INLINE_CODE_FOLLOWUP_TEMPLATE.format(
+                    exit_code=run.exit_code,
+                    stdout=run.stdout[:3000],
+                    stderr=run.stderr[:2000],
+                ),
+            }
         )
         return True
 
@@ -602,12 +673,7 @@ class AgentHarness:
                     adapt_note = ""
                     if finish == "length":
                         adapt_note = f" ({_adapt_for_length()})"
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": "Your previous response hit the token limit during reasoning. Be concise and output your answer or next tool call directly.",
-                            }
-                        )
+                        messages.append({"role": "user", "content": AGENT_LENGTH_RETRY_PROMPT})
                     await self._act(c, tid, "retry", f"empty model output (finish={finish}, streak={consecutive_empty}/3); retrying{adapt_note}")
                     if consecutive_empty >= 3 or attempts >= self.cfg.max_loop_iterations * 3:
                         break
@@ -664,12 +730,7 @@ class AgentHarness:
                     messages.append(
                         {
                             "role": "user",
-                            "content": (
-                                f"TOOL BUDGET WARNING: you have used {tool_turns}/{max_tool_turns} tool turns (2 remaining). "
-                                "Stop exploratory debugging now — run at most one final verification check if needed, "
-                                "then output your complete, self-contained written deliverable (proofs, formulas, tables, "
-                                "or final code + verbatim stdout; never submit a raw debug transcript)."
-                            ),
+                            "content": AGENT_TOOL_BUDGET_WARNING_TEMPLATE.format(used=tool_turns, limit=max_tool_turns),
                         }
                     )
                 continue  # another model turn with tool results folded in
@@ -677,15 +738,7 @@ class AgentHarness:
             is_code_task = (task.get("required_agent_type") or "") == "code"
             if has_exec_tool and (wrote_since_exec or (is_code_task and not ran_exec)) and not exec_nudged:
                 exec_nudged = True
-                nudge = (
-                    "You modified files with `write` after your last `execute` call. "
-                    "Run `execute` now on your exact final script so the ground-truth stdout is captured, "
-                    "then report the final code and verbatim quantitative stdout."
-                    if wrote_since_exec
-                    else "You have not called `execute` yet for this code task. "
-                    "Run your script with `execute` now to produce real quantitative stdout, "
-                    "then report the final code and verbatim stdout."
-                )
+                nudge = AGENT_EXEC_AFTER_WRITE_NUDGE if wrote_since_exec else AGENT_EXEC_REQUIRED_NUDGE
                 await self._act(c, tid, "nudge", "nudging code agent to run execute before finishing")
                 messages.append({"role": "assistant", "content": result})
                 messages.append({"role": "user", "content": nudge})
@@ -695,17 +748,7 @@ class AgentHarness:
                 fail_nudged = True
                 await self._act(c, tid, "nudge", "nudging agent to reconcile failing assertion/False in last execute log")
                 messages.append({"role": "assistant", "content": result})
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Your last `execute` stdout contains a failing check (`False` / `FAIL` / `AssertionError`). "
-                            "Do NOT submit a result that contradicts your own execution log: either fix the bug/proof "
-                            "and re-run `execute` so all assertions pass, or if the conjectured statement is false, "
-                            "report the exact counterexample and prove + verify the corrected/restricted statement."
-                        ),
-                    }
-                )
+                messages.append({"role": "user", "content": AGENT_EXEC_RECONCILE_NUDGE})
                 continue
 
             iters += 1
@@ -719,34 +762,24 @@ class AgentHarness:
                 break
             await self._act(c, tid, "llm_start", f"checking task completion via {llm_cfg.model}")
             t_gate = time.time()
-            gate_prompt = "Is the task complete? Reply YES or NO (EXACTLY one word)."
+            gate_prompt = AGENT_COMPLETION_GATE_PROMPT
             if use_tools and not has_exec_tool:
-                gate_prompt += (
-                    " Note: you do NOT have an `execute` tool in this session — "
-                    "do NOT reply NO solely because code or tests were not executed."
-                )
+                gate_prompt += AGENT_COMPLETION_GATE_NO_EXEC_NOTE
             done_resp = await asyncio.to_thread(
                 _call_with_llm_overrides,
                 llm.chat,
                 messages + [{"role": "user", "content": gate_prompt}],
-                max_tokens=16,
+                max_tokens=256,
                 reasoning_effort="low",
             )
             done = done_resp.strip().upper().lstrip("*_ ")
+            from_reasoning = bool(getattr(llm, "last_from_reasoning", False))
             await self._act(c, tid, "llm_done", f"completion check: '{done[:40]}' in {time.time()-t_gate:.1f}s")
-            if done.startswith("YES"):
+            if done.startswith("YES") or (from_reasoning and not done.startswith("NO")):
                 break
             gate_rejects += 1
             if not ran_inline:
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Continue working on the task and complete all remaining requirements "
-                            "achievable with your available tools, then present the final deliverable."
-                        ),
-                    }
-                )
+                messages.append({"role": "user", "content": AGENT_CONTINUE_PROMPT})
         result = result or ""
         if tool_turns >= max_tool_turns:
             await self._act(c, tid, "tool", f"hit tool-call cap ({max_tool_turns}); finalizing with what we have", "")
@@ -758,11 +791,10 @@ class AgentHarness:
             return result
         await self._act(c, tid, "llm_start", f"writing final result via {llm_cfg.model} (this call can take minutes)")
         t_fin = time.time()
-        final_prompt = "Final written result now (no preamble). Output the complete, self-contained deliverable."
         final = await asyncio.to_thread(
             _call_with_llm_overrides,
             llm.chat,
-            messages + [{"role": "user", "content": final_prompt}],
+            messages + [{"role": "user", "content": AGENT_FINALIZE_PROMPT}],
             max_tokens=eff_max_tokens,
             reasoning_effort=eff_reasoning,
         )
@@ -781,14 +813,10 @@ class AgentHarness:
                 )
                 for m in messages
             ]
-            recovery_prompt = (
-                "Your previous reply exhausted its token budget in reasoning without producing final text. "
-                "Do NOT deliberate further — output the concise, self-contained final deliverable directly now."
-            )
             final = await asyncio.to_thread(
                 _call_with_llm_overrides,
                 llm.chat,
-                trimmed_msgs + [{"role": "user", "content": recovery_prompt}],
+                trimmed_msgs + [{"role": "user", "content": AGENT_FINALIZE_RECOVERY_PROMPT}],
                 max_tokens=eff_max_tokens,
                 reasoning_effort=eff_reasoning,
             )
@@ -888,7 +916,7 @@ class AgentHarness:
                         limit=int(args.get("limit") or 15),
                     )
                 )
-                return json.dumps(res, default=str)[:4000]
+                return _format_kg_response(res)
             except Exception as exc:  # noqa: BLE001
                 return f"ERROR (query_graph): {type(exc).__name__}: {exc}"
         if name == "search_context":

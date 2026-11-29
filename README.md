@@ -246,14 +246,14 @@ Served by the daemon at `http://127.0.0.1:8080` (dark/light theme, configurable 
 
 | Route | Capabilities |
 | --- | --- |
-| **`/` Queue** | Run progress bar, right-hand **Controls** panel (**Start** / **Pause** / **Stop**), **Awaiting Steering** controls, clickable state/difficulty sidebar, search (`#id`/title/desc), filters, `+ Propose Task` drawer, and `Blocked by` links |
+| **`/` Queue** | Run progress bar, right-hand **Controls** panel (**Start** / **Pause** / **Stop** / **Publish Report**), **Awaiting Steering** controls, clickable state/difficulty sidebar, search (`#id`/title/desc), filters, `+ Propose Task` drawer, and `Blocked by` links |
 | **`/dag` DAG** | Interactive layered `<canvas>` dependency graph (depth from roots, state-colored nodes, directed `depends_on` edges, pan/zoom/fit, click-to-inspect sidebar) |
 | **`/task/{id}`** | Full deliverable with copy button, **Manage Task** drawer (priority, description, **Requeue Task**, End), per-task cost, live SSE **Activity** & **Transcript** streams, review history, and artefact viewer/downloader |
 | **`/agents`** | Live worker KPI strip, active task leases, elapsed/countdown timers, per-task token/cost burn, and mini activity feeds |
 | **`/orchestrator`** | Liveness badge (`active` / `stuck`), heartbeat age, current action, and live polling activity log |
 | **`/memory`** | **Semantic Search** over verified ChromaDB chunks + interactive force-directed **Research Knowledge Graph** with neighborhood isolation and Node Inspector |
-| **`/run`, `/report`, `/paper`** | Run lifecycle controls, **Generate more tasks** steering form, rendered Markdown report & paper views, downloads, and live background paper generation |
-| **`/usage`, `/analytics`** | `[budget]` cap gauges, cost share by model/agent/difficulty, verification pass & 1st-pass rates, throughput, slow-task detector, and recent retries/issues |
+| **`/report` (Report & Paper)** | Unified tab with **Final Report** (`/report`) and **Research Paper** (`/paper`) sub-tabs, Markdown downloads, and live background paper generation |
+| **`/analytics`** | Unified usage & run analytics: token/USD `[budget]` cap gauges, cost share by model/agent/difficulty, verification pass & 1st-pass rates, throughput, slow-task detector, per-model/per-task spend, and recent retries/issues (`/usage` redirects here) |
 
 ---
 

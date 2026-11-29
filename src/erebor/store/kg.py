@@ -11,6 +11,7 @@ import re
 from typing import Any
 
 from ..logging import get_logger
+from ..prompts.kg import KG_EXTRACT_SYSTEM
 
 log = get_logger()
 
@@ -37,24 +38,6 @@ KG_RELATIONS: tuple[str, ...] = (
 _KIND_MAP = {k.lower(): k for k in KG_NODE_KINDS}
 _REL_MAP = {r.lower(): r for r in KG_RELATIONS}
 
-KG_EXTRACT_SYSTEM = (
-    "You extract a compact, high-precision research knowledge graph from a verified task deliverable.\n"
-    "Return ONLY valid JSON with keys `nodes` and `edges` (no markdown fences, no commentary).\n\n"
-    "Allowed node `kind` values: Symbol, Theorem, Algorithm, Assumption, Experiment, Citation.\n"
-    "Allowed edge `relation` values: DEFINES, USES_SYMBOL, ASSUMES, PROVES, IMPLEMENTS, BENCHMARKS, CITES, CONTRADICTS.\n\n"
-    "Schema:\n"
-    "{\n"
-    '  "nodes": [{"name": "canonical short name", "kind": "Theorem", "summary": "concise exact formula/statement/metrics (<=220 chars)"}],\n'
-    '  "edges": [{"src": "node name", "src_kind": "Algorithm", "relation": "ASSUMES", "dst": "node name", "dst_kind": "Assumption", "detail": "optional short note"}]\n'
-    "}\n\n"
-    "Rules:\n"
-    "- Extract ONLY canonical, verified items explicitly present in the text (max 12 nodes, max 15 edges).\n"
-    "- For `Symbol`, put the exact mathematical symbol/name in `name` and its canonical definition/domain in `summary`.\n"
-    "- For `Theorem`, include the exact theorem/bound expression in `summary`.\n"
-    "- For `Citation`, use `Author (Year) arXiv:XXXX.XXXXX` when available.\n"
-    "- Never invent facts or symbols not stated in the deliverable."
-)
-
 
 def normalize_node_kind(kind: str | None) -> str:
     return _KIND_MAP.get(str(kind or "").strip().lower(), "Symbol")
@@ -65,8 +48,80 @@ def normalize_relation(rel: str | None) -> str:
     return _REL_MAP.get(tok, "DEFINES")
 
 
-def normalize_entity_name(name: str | None) -> str:
-    return " ".join(str(name or "").strip().lower().split())
+_GREEK_TO_ASCII: dict[str, str] = {
+    "α": "alpha",
+    "β": "beta",
+    "γ": "gamma",
+    "δ": "delta",
+    "ε": "epsilon",
+    "ϵ": "epsilon",
+    "ζ": "zeta",
+    "η": "eta",
+    "θ": "theta",
+    "ϑ": "theta",
+    "ι": "iota",
+    "κ": "kappa",
+    "λ": "lambda",
+    "μ": "mu",
+    "ν": "nu",
+    "ξ": "xi",
+    "π": "pi",
+    "ρ": "rho",
+    "ϱ": "rho",
+    "σ": "sigma",
+    "ς": "sigma",
+    "τ": "tau",
+    "υ": "upsilon",
+    "φ": "phi",
+    "ϕ": "phi",
+    "χ": "chi",
+    "ψ": "psi",
+    "ω": "omega",
+}
+_ARXIV_ID_RE = re.compile(r"(?:arxiv\s*:\s*)(\d{4}\.\d{4,5})(?:v\d+)?", re.IGNORECASE)
+_DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s,;)\]]+)", re.IGNORECASE)
+
+
+def normalize_entity_name(name: str | None, kind: str | None = None) -> str:
+    """Canonicalize an entity name for KG deduplication.
+
+    - Citations containing an arXiv ID or DOI normalize to `arxiv:<id>` / `doi:<id>`.
+    - Symbols unify Greek Unicode, LaTeX (`\\alpha`, `$α$`), and ASCII aliases (`alpha`).
+    - Multi-word concepts unify CamelCase, snake_case, kebab-case, and minor punctuation.
+    """
+    raw = " ".join(str(name or "").strip().split())
+    if not raw:
+        return ""
+    k = normalize_node_kind(kind) if kind else ""
+
+    if k == "Citation":
+        m = _ARXIV_ID_RE.search(raw)
+        if m:
+            return f"arxiv:{m.group(1).lower()}"
+        dm = _DOI_RE.search(raw)
+        if dm:
+            return f"doi:{dm.group(1).rstrip('.').lower()}"
+
+    # Strip surrounding LaTeX math delimiters ($...$) and leading backslash (\alpha -> alpha)
+    cleaned = raw.strip("$").strip()
+    if cleaned.startswith("\\") and len(cleaned) > 1 and cleaned[1:].isalpha():
+        cleaned = cleaned[1:]
+
+    # Map standalone Greek letters (or Greek prefix before _/^ like α_t -> alpha_t)
+    if k in ("Symbol", ""):
+        if len(cleaned) == 1 and cleaned.lower() in _GREEK_TO_ASCII:
+            return _GREEK_TO_ASCII[cleaned.lower()]
+        if len(cleaned) >= 2 and cleaned[0].lower() in _GREEK_TO_ASCII and cleaned[1] in ("_", "^"):
+            return _GREEK_TO_ASCII[cleaned[0].lower()] + cleaned[1:].lower()
+
+    if k == "Symbol":
+        return " ".join(cleaned.lower().split())
+
+    # Multi-word / concept normalization: split CamelCase, replace _ / - with spaces, strip outer punct
+    split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", cleaned)
+    de_sep = re.sub(r"[_\-]+", " ", split_camel)
+    de_punct = re.sub(r"[().,;:]+", " ", de_sep)
+    return " ".join(de_punct.lower().split())
 
 
 def _parse_json_object(raw: str) -> dict[str, Any]:
@@ -101,7 +156,7 @@ def _sanitize_payload(data: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
         if not name:
             continue
         kind = normalize_node_kind(raw.get("kind"))
-        key = (normalize_entity_name(name), kind)
+        key = (normalize_entity_name(name, kind=kind), kind)
         if key in seen_nodes:
             continue
         seen_nodes.add(key)
@@ -114,10 +169,13 @@ def _sanitize_payload(data: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
             continue
         src = " ".join(str(raw.get("src") or "").split())[:120]
         dst = " ".join(str(raw.get("dst") or "").split())[:120]
-        if not src or not dst or normalize_entity_name(src) == normalize_entity_name(dst):
-            continue
         src_kind = normalize_node_kind(raw.get("src_kind"))
         dst_kind = normalize_node_kind(raw.get("dst_kind"))
+        if not src or not dst or (
+            normalize_entity_name(src, kind=src_kind) == normalize_entity_name(dst, kind=dst_kind)
+            and src_kind == dst_kind
+        ):
+            continue
         rel = normalize_relation(raw.get("relation"))
         detail = " ".join(str(raw.get("detail") or "").split())[:180]
         edges_out.append(

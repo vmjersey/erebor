@@ -24,10 +24,7 @@ NAV = [
     ("/agents", "Agents", "agents"),
     ("/orchestrator", "Orchestrator", "orchestrator"),
     ("/memory", "Memory", "memory"),
-    ("/run", "Run", "run"),
     ("/report", "Report", "report"),
-    ("/paper", "Paper", "paper"),
-    ("/usage", "Usage", "usage"),
     ("/analytics", "Analytics", "analytics"),
 ]
 
@@ -911,7 +908,14 @@ def build_app(
             f"<input type='hidden' name='next' value='/'>"
             f"<button class='sw-btn sw-btn-danger sw-ctrl-btn' title='{_escape(stop_title)}'{'' if can_stop else ' disabled'}>&#9209; Stop</button>"
             f"</form>"
-            f"</div>"
+            + (
+                "<form method='post' action='/publish-report' style='margin-top:.25rem; padding-top:.55rem; border-top:1px solid var(--border)'>"
+                "<button class='sw-btn sw-btn-primary sw-ctrl-btn' title='Compile and publish the final report from verified tasks now'>Publish Report</button>"
+                "</form>"
+                if rs_top.status != "answered"
+                else ""
+            )
+            + f"</div>"
             f"<div class='sw-ctrl-hint'>{_escape(ctrl_hint)}</div>"
             f"</div>"
             f"</aside>"
@@ -2157,69 +2161,31 @@ def build_app(
             f"{results_html}"
         ) + _end_html(auto_refresh=False)
 
-    @app.get("/run", response_class=HTMLResponse)
-    def run(request: Request) -> str:
-        rs = store.get_run()
-        publish = "" if rs.status == "answered" else (
-            "<form class='sw-form' method='post' action='/publish-report'><button class='sw-btn sw-btn-primary'>Publish report</button></form>"
-        )
-        end_run = "" if rs.status in ("answered", "ended", "budget_exhausted") else (
-            " <form class='sw-form' method='post' action='/end' onsubmit=\"return confirm('End the current research run?')\">"
-            "<button class='sw-btn sw-btn-danger'>End run</button></form>"
-        )
-        status = _pill(rs.status)
-        report_ctl = (
-            f" <a href='/report' class='sw-btn'>View report</a> <a href='/report/download' class='sw-btn'>Download report</a>"
-            if rs.final_report
-            else " <span class='dim'>no report yet</span>"
-        )
-        paper_ctl = (
-            f" <a href='/paper' class='sw-btn'>View paper</a> <a href='/paper/download' class='sw-btn sw-btn-primary'>Download paper</a>"
-            if rs.final_paper
-            else (
-                " <form class='sw-form' method='post' action='/create-paper'><button class='sw-btn sw-btn-primary'>Create research paper</button></form>"
-                if _has_report_source(rs)
-                else ""
-            )
-        )
-        steering_ctl = ""
-        if rs.status in ("running", "answered"):
-            pending_note = f" <span class='pill state-running'>+{rs.expand_request} queued for generation</span>" if rs.expand_request else ""
-            await_note = " <span class='pill state-completed'>Awaiting Steering</span>" if rs.awaiting_steering else ""
-            steering_ctl = (
-                f"<div style='margin-top:.85rem; padding-top:.85rem; border-top:1px solid var(--border)'>"
-                f"<form class='sw-fields' method='post' action='/expand-tasks'>"
-                f"<input type='hidden' name='next' value='/run'>"
-                f"<label><b>Orchestrator steering:</b> Generate</label>"
-                f"<input type='number' name='count' value='5' min='1' max='50' style='width:72px'>"
-                f"<button class='sw-btn sw-btn-primary'>Generate more tasks</button>"
-                f"{await_note}{pending_note}</form></div>"
-            )
-        return _base_html("run") + (
-            f"<div class='sw-card'><h1>Run {status}</h1>"
-            f"<p><b>Question:</b> {_escape(rs.question or '-')}</p>"
-            f"<p><b>Started:</b> {_rel_time(rs.started_at)}</p>"
-            f"<p>{publish}{end_run}{report_ctl}{paper_ctl}</p>"
-            f"{steering_ctl}</div>"
-        ) + _end_html()
+    @app.get("/run")
+    def run_redirect() -> RedirectResponse:
+        return RedirectResponse("/", status_code=307)
 
     @app.post("/expand-tasks")
-    def expand_tasks(count: int = Form(5), next: str = Form("/run")) -> RedirectResponse:
+    def expand_tasks(count: int = Form(5), next: str = Form("/")) -> RedirectResponse:
         store.request_expansion(count)
         return RedirectResponse(_safe_next(next), status_code=303)
 
     @app.post("/publish-report")
     def publish_report() -> RedirectResponse:
         store.finalize_report()
-        return RedirectResponse("/run", status_code=303)
+        return RedirectResponse("/report", status_code=303)
 
-    @app.get("/usage", response_class=HTMLResponse)
-    def usage(request: Request) -> str:
+    @app.get("/usage")
+    def usage_redirect() -> RedirectResponse:
+        return RedirectResponse("/analytics", status_code=307)
+
+    @app.get("/analytics", response_class=HTMLResponse)
+    def analytics(request: Request) -> str:
         c = store.get_counters()
         tin = int(c.get("tokens_in", 0))
         tout = int(c.get("tokens_out", 0))
         tot_tokens = tin + tout
-        cost = float(c.get("cost", 0.0)) or 0.0
+        total_cost = float(c.get("cost", 0.0)) or 0.0
 
         max_tok = int(getattr(getattr(budget, "caps", None), "max_tokens", 0) or 0)
         max_money = float(getattr(getattr(budget, "caps", None), "max_money", 0.0) or 0.0)
@@ -2234,28 +2200,28 @@ def build_app(
                 f"<div class='sw-gauge'><div class='sw-gauge-fill {gcls}' style='width:{pct:.1f}%'></div></div>"
             )
 
-        kpi_cards = (
+        usage_kpi_cards = (
             f"<div class='sw-kpi-grid'>"
             f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Total tokens in</div><div class='sw-stat-value'>{tin:,}</div><small>prompt / input</small></div>"
             f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Total tokens out</div><div class='sw-stat-value'>{tout:,}</div><small>completion / output</small></div>"
             f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>Total tokens</div><div class='sw-stat-value'>{tot_tokens:,}</div>"
             f"{_gauge(tot_tokens, max_tok, f'cap {max_tok:,}')}</div>"
-            f"<div class='sw-card sw-kpi kpi-gold' style='margin:0'><div class='sw-stat-label'>Total cost</div><div class='sw-stat-value'>${cost:.4f}</div>"
-            f"{_gauge(cost, max_money, f'cap ${max_money:.2f}')}</div>"
+            f"<div class='sw-card sw-kpi kpi-gold' style='margin:0'><div class='sw-stat-label'>Total cost</div><div class='sw-stat-value'>${total_cost:.4f}</div>"
+            f"{_gauge(total_cost, max_money, f'cap ${max_money:.2f}')}</div>"
             f"</div>"
         )
 
         per = store.get_model_usage()
         sorted_models = sorted(per.items(), key=lambda kv: -kv[1].get("cost", 0))
         max_m_cost = max((float(d.get("cost", 0.0)) for d in per.values()), default=0.0) or 1.0
-        palette = ["#38bdf8", "#e6b74c", "#4ade80", "#c084fc", "#f97316", "#f472b6", "#22d3ee"]
+        model_palette = ["#38bdf8", "#e6b74c", "#4ade80", "#c084fc", "#f97316", "#f472b6", "#22d3ee"]
         model_slices = [
-            (m, float(d.get("cost", 0.0)), palette[i % len(palette)], f"${float(d.get('cost', 0.0)):.4f}")
+            (m, float(d.get("cost", 0.0)), model_palette[i % len(model_palette)], f"${float(d.get('cost', 0.0)):.4f}")
             for i, (m, d) in enumerate(sorted_models)
         ]
         model_chart = (
             f"<div class='sw-card'><h3>Cost Share by Model</h3>"
-            f"{_svg_donut(model_slices, f'${cost:.4f}', f'{len(sorted_models)} models')}</div>"
+            f"{_svg_donut(model_slices, f'${total_cost:.4f}', f'{len(sorted_models)} models')}</div>"
             if any(v > 0 for _, v, _, _ in model_slices)
             else ""
         )
@@ -2265,47 +2231,33 @@ def build_app(
             f"<div class='sw-hbar'><div class='sw-hbar-fill gold' style='width:{min(100.0, 100.0 * float(d.get('cost', 0)) / max_m_cost):.1f}%'></div></div></div></td></tr>"
             for m, d in sorted_models
         ) or _empty_row(4)
-        breakdown = (
+        model_breakdown = (
             f"<div class='sw-card'><h3>By model</h3>"
             f"<div class='sw-table-wrap'><table><thead><tr><th>Model</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr></thead>"
             f"<tbody>{model_rows}</tbody></table></div></div>"
             if per
             else ""
         )
-        task_by_id = {t.id: t for t in store.get_tasks()}
 
-        def _task_title(tid: int) -> str:
-            t = task_by_id.get(tid)
-            return getattr(t, "title", "") or ""
-
+        all_tasks = store.get_tasks()
+        task_by_id = {t.id: t for t in all_tasks}
         by_task_rows = store.get_usage_by_task()
+        by_task_usage = {int(u["task_id"]): u for u in by_task_rows}
         max_t_cost = max((float(u.get("cost", 0.0)) for u in by_task_rows), default=0.0) or 1.0
-        task_rows = "".join(
-            f"<tr><td><a href='/task/{u['task_id']}'>#{u['task_id']} {_escape(_task_title(u['task_id']))}</a></td>"
+        task_usage_rows = "".join(
+            f"<tr><td><a href='/task/{u['task_id']}'>#{u['task_id']} {_escape(getattr(task_by_id.get(u['task_id']), 'title', '') or '')}</a></td>"
             f"<td>{int(u['tokens_in']):,}</td><td>{int(u['tokens_out']):,}</td>"
             f"<td><div class='sw-hbar-wrap'><span>${float(u['cost']):.4f}</span>"
             f"<div class='sw-hbar'><div class='sw-hbar-fill' style='width:{min(100.0, 100.0 * float(u['cost']) / max_t_cost):.1f}%'></div></div></div></td></tr>"
             for u in by_task_rows
         ) or _empty_row(4)
-        by_task = (
+        by_task_card = (
             f"<div class='sw-card'><h3>By task</h3>"
             f"<div class='sw-table-wrap'><table><thead><tr><th>Task</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr></thead>"
-            f"<tbody>{task_rows}</tbody></table></div></div>"
+            f"<tbody>{task_usage_rows}</tbody></table></div></div>"
             if by_task_rows
             else ""
         )
-        return _base_html("usage") + (
-            f"<div class='sw-card'><h1>Usage</h1><p class='dim'>Token consumption, budget caps, and spend breakdown by model and task.</p></div>"
-            f"{kpi_cards}"
-            f"{model_chart}"
-            f"{breakdown}"
-            f"{by_task}"
-        ) + _end_html()
-
-    @app.get("/analytics", response_class=HTMLResponse)
-    def analytics(request: Request) -> str:
-        all_tasks = store.get_tasks()
-        by_task_usage = {int(u["task_id"]): u for u in store.get_usage_by_task()}
         total_tasks = len(all_tasks)
         verified_tasks = [t for t in all_tasks if t.state == "verified"]
         failed_tasks = [t for t in all_tasks if t.state == "failed"]
@@ -2514,9 +2466,11 @@ def build_app(
             f"</div>"
         )
         return _base_html("analytics") + (
-            f"<div class='sw-card'><h1>Run Analytics</h1><p class='dim'>Verification efficiency, throughput, retry rates, and cost attribution across agent types and difficulties.</p></div>"
+            f"<div class='sw-card'><h1>Run Analytics &amp; Usage</h1><p class='dim'>Token consumption, budget caps, verification efficiency, throughput, retry rates, and cost attribution across models, agent types, difficulties, and tasks.</p></div>"
+            f"{usage_kpi_cards}"
             f"{summary_cards}"
             f"{charts_row}"
+            f"{model_chart}"
             f"{diff_bar_card}"
             f"{slow_card}"
             f"<div class='sw-card'><h3>Performance &amp; Cost by Difficulty</h3>"
@@ -2527,11 +2481,26 @@ def build_app(
             f"<div class='sw-table-wrap'><table><thead><tr>"
             f"<th>Agent Type</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Attributed Cost</th>"
             f"</tr></thead><tbody>{type_rows}</tbody></table></div></div>"
+            f"{model_breakdown}"
+            f"{by_task_card}"
             f"<div class='sw-card'><h3>Recent Retries &amp; Issues</h3>"
             f"<div class='sw-table-wrap'><table><thead><tr>"
             f"<th>Time</th><th>Task</th><th>Event</th><th>Detail</th>"
             f"</tr></thead><tbody>{issue_rows}</tbody></table></div></div>"
         ) + _end_html()
+
+    def _report_subtabs(active: str) -> str:
+        rep_on = " data-active='on'" if active == "report" else ""
+        pap_on = " data-active='on'" if active == "paper" else ""
+        return (
+            f"<div class='sw-card' style='display:flex; align-items:center; justify-content:space-between; gap:.75rem; flex-wrap:wrap; padding:.75rem 1.15rem'>"
+            f"<div style='display:flex; gap:.35rem; align-items:center'>"
+            f"<a class='sw-nav' href='/report'{rep_on}>Final Report</a>"
+            f"<a class='sw-nav' href='/paper'{pap_on}>Research Paper</a>"
+            f"</div>"
+            f"<small class='dim'>Compiled deliverable report &amp; citation-audited research paper</small>"
+            f"</div>"
+        )
 
     @app.get("/report", response_class=HTMLResponse)
     def report(request: Request) -> str:
@@ -2553,6 +2522,7 @@ def build_app(
         )
         report_html = f"<article class='sw-prose'>{_render_md(rs.final_report)}</article>" if rs.final_report else body
         return _base_html("report") + (
+            f"{_report_subtabs('report')}"
             f"<div class='sw-card'><div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:.75rem; flex-wrap:wrap; gap:.5rem'>"
             f"<h1>Final Report</h1><div style='display:flex; gap:.5rem; align-items:center'>{paper_btn}{download_btn}</div></div>"
             f"{report_html}</div>"
@@ -2762,7 +2732,8 @@ def build_app(
         setInterval(pollPaper, 2000);
         </script>
         """
-        return _base_html("paper") + (
+        return _base_html("report") + (
+            f"{_report_subtabs('paper')}"
             f"{activity_card}"
             f"<div class='sw-card'><div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:.75rem; flex-wrap:wrap; gap:.5rem'>"
             f"<h1>Research Paper {pill}</h1>{actions}</div>{body}</div>"
@@ -2849,7 +2820,7 @@ def build_app(
         rs = store.get_run()
         rs.status = "ended"
         store.set_run(rs)
-        return RedirectResponse("/run", status_code=303)
+        return RedirectResponse("/", status_code=303)
 
     @app.get("/task/{task_id}", response_class=HTMLResponse)
     def task_detail(request: Request, task_id: int) -> str:

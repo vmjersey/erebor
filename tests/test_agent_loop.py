@@ -612,10 +612,77 @@ def test_completion_gate_caps_retries_and_is_tool_aware(tmp_path):
         # Gate was called only ONCE (capped at 1 retry instead of looping 5 times)
         assert len(gate_prompts) == 1
         assert "do NOT have an `execute` tool" in gate_prompts[0]
-        assert gate_kwargs[0].get("max_tokens") == 16
+        assert gate_kwargs[0].get("max_tokens") == 256
         assert gate_kwargs[0].get("reasoning_effort") == "low"
     finally:
         h.shutdown()
+
+
+def test_completion_gate_truncated_reasoning_does_not_reject(tmp_path):
+    from erebor.config import AgentType, LLMConfig
+    from erebor.llm import ChatResult
+
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="test-key", model="test-model"),
+        max_loop_iterations=3,
+        agent_types=[AgentType(id="research", name="R", description="d", system_prompt="p", tools=["read"])],
+    )
+    h = AgentHarness(cfg, name="t", workdir=str(tmp_path / "gate-trunc"))
+    turns = 0
+
+    class FakeLLM:
+        last_finish_reason = "stop"
+        last_from_reasoning = False
+
+        def chat_tools(self, messages, tools, **_kw):
+            nonlocal turns
+            turns += 1
+            return ChatResult(content="Finished answer.", tool_calls=[])
+
+        def chat(self, messages, **_kw):
+            self.last_from_reasoning = True
+            return "The user wants to know if the task is complete..."
+
+    class FakeCL:
+        async def tool(self, *a, **k):
+            return "{}"
+
+    h.llm = FakeLLM()  # type: ignore[assignment]
+    task = {"id": 10, "title": "T10", "description": "Check", "required_agent_type": "research", "difficulty": "easy"}
+    try:
+        out = asyncio.run(h._work(FakeCL(), task, 10, [], ""))
+        assert out == "Finished answer."
+        assert turns == 1  # did NOT trigger an unnecessary retry
+    finally:
+        h.shutdown()
+
+
+def test_format_kg_response_caps_hub_edges_without_mid_json_truncation():
+    from erebor.agent_loop import _format_kg_response
+
+    hub = {
+        "name": "α",
+        "kind": "Symbol",
+        "source_task_id": 7,
+        "summary": "target miscoverage level in (0, 1)",
+        "outgoing": [{"relation": "DEFINES", "target_kind": "Theorem", "target": f"Thm {i}", "detail": ""} for i in range(20)],
+        "incoming": [{"relation": "USES_SYMBOL", "source_kind": "Algorithm", "source": f"Algo {i}"} for i in range(45)],
+    }
+    other = {
+        "name": "NexCP",
+        "kind": "Algorithm",
+        "source_task_id": 13,
+        "summary": "Weighted split conformal prediction",
+        "outgoing": [],
+        "incoming": [],
+    }
+    text = _format_kg_response({"stats": {"nodes": 2400, "edges": 4100}, "count": 2, "nodes": [hub, other]})
+    assert len(text) < 4000
+    assert "KG (2400 nodes, 4100 edges; 2 matched):" in text
+    assert "(+14 more outgoing)" in text
+    assert "(+39 more incoming)" in text
+    assert "- [Algorithm] NexCP [task #13]: Weighted split conformal prediction" in text
+
 
 
 

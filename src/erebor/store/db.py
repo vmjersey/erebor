@@ -1516,8 +1516,8 @@ class TaskStore:
         clean_name = " ".join(str(name or "").split())[:120]
         if not clean_name:
             raise ValueError("kg node name cannot be empty")
-        norm = normalize_entity_name(clean_name)
         k = normalize_node_kind(kind)
+        norm = normalize_entity_name(clean_name, kind=k)
         summ = " ".join(str(summary or "").split())[:300]
         now = _now()
         meta_json = json.dumps(metadata or {}, default=str)

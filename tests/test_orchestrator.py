@@ -1429,6 +1429,30 @@ def test_parse_decomposition_promotes_execution_tasks_to_code():
     assert parsed[2][2] == "planner"   # planner already has execute, stays planner
 
 
+def test_tick_reclaims_expired_leases_even_when_paused(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+
+    _arm_running(store, question="Test expired lease reclaim?")
+    t = store.add_task("Stuck task", "Desc", "research", 5, "queued", "o")
+    # Claim with an already-expired lease (-10s)
+    store.claim_next("dead-worker", ttl_seconds=-10.0)
+    assert store.get_task(t.id).state == "running"
+    store.pause_run()
+
+    async def _driver():
+        orch = Orchestrator(EreborConfig(), poll_interval=0.05)
+        orch.url = url
+        async with EreborClient(url).connect() as c:
+            await orch._tick(c)
+
+    asyncio.run(_driver())
+    assert store.get_task(t.id).state == "queued"
+    assert store.get_run().status == "paused"
+
+
+
 
 
 

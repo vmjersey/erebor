@@ -12,6 +12,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .logging import console, get_logger
+from .prompts.paper import (
+    PAPER_AGENT_SYSTEM_PROMPT,
+    PAPER_AUDIT_REVIEW_TEMPLATE,
+    PAPER_EXPAND_OUTLINE_SYSTEM,
+    PAPER_EXPAND_OUTLINE_USER_TEMPLATE,
+    PAPER_INITIAL_USER_TEMPLATE,
+    PAPER_OUTLINE_SYSTEM,
+    PAPER_OUTLINE_USER_TEMPLATE,
+    PAPER_PENDING_NUDGE_TEMPLATE,
+    PAPER_PENDING_SECTION_TEMPLATE,
+    PAPER_SECTION_DRAFT_TEMPLATE,
+    PAPER_SELF_CRITIQUE_TEMPLATE,
+)
 from .tools import ToolContext
 from .tools.arxiv import run_arxiv_search
 from .tools.web_search import run_web_search
@@ -24,32 +37,6 @@ if TYPE_CHECKING:
 log = get_logger()
 
 ProgressCallback = Callable[[str, str, str | None], None]
-
-PAPER_AGENT_SYSTEM_PROMPT = """You are an autonomous Academic Paper Author and Peer-Review Auditor.
-Your goal is to transform a multi-agent research and algorithmic-innovation run (report and verified tasks) into a rigorous, publication-grade academic paper in Markdown through a structured agentic workflow.
-
-Follow this 4-stage workflow using your tools:
-1. EXPLORE & OUTLINE:
-   - Inspect available verified tasks, canonical Knowledge Graph entities (`Symbol`, `Theorem`, `Assumption`, `Algorithm`, `Citation`), and report sections using `list_verified_tasks`, `query_graph`, `search_context`, or `read_report_section`.
-   - Call `set_outline` with a scholarly title, a 150-250 word abstract, and a focused list of 5 to 7 ordered section headings ending with "Conclusion" (e.g., Introduction & Contribution Statement, Prior Art & Baseline Bottlenecks, Proposed Algorithm / Novel Construction, Theoretical & Complexity Analysis, Experimental Evaluation & Baseline Comparison, Conclusion). Do NOT include a computational section unless the run produced substantive algorithmic benchmarks or counterexample searches.
-2. DRAFT SECTION-BY-SECTION:
-   - Read full task results, canonical KG definitions, and artefacts as needed using `read_task_result`, `query_graph`, `read_artefact`, and `read_report_section` so notation, theorem statements, and citations stay strictly consistent across every section.
-   - If any citation is incomplete or needs bibliographic verification, query `arxiv_search` or `web_search`.
-   - Draft every planned section in the outline using `write_section(heading, content)` (500-1000 words per section, without repeating the section's `## Heading` at the top of `content`). Clearly present any novel algorithms, pseudocode, formal constructions, complexity analyses, LaTeX formulas ($...$ and $$...$$), and head-to-head baseline comparison tables produced by the swarm, while OMITTING trivial arithmetic scripts, closed-form formula evaluations (e.g. binomial identities), or toy enumerations that add bulk without substance.
-   - Compile the deduplicated bibliography using `set_references`.
-3. SELF-CRITIQUE & CITATION AUDIT:
-   - Call `audit_manuscript` to run automated checks for missing sections, leaked prompt scaffolding, and unverified citations.
-   - Critically review the manuscript via `read_manuscript` against the source tasks for novelty clarity, claim calibration, and mathematical/algorithmic substance.
-4. REVISE & FINALIZE:
-   - Fix any issues flagged by `audit_manuscript` or your self-critique by calling `write_section` and `set_references`.
-   - Call `finalize_paper` ONLY after every section in your outline (including Conclusion) has been drafted.
-
-Strict Rules:
-- SEPARATE PRIOR ART FROM NOVEL CONTRIBUTIONS: Include an explicit Contribution Statement in the Introduction that clearly separates (a) established classical/textbook theorems and prior-art baselines (attributing them to their original authors and era), (b) terminological or literature disambiguations, and (c) the novel ideas, algorithms, heuristics, or theoretical constructions proposed and evaluated in this run. NEVER frame a literature survey or classical theorem as an original proof or "resolution" of an open problem, and NEVER present a known textbook algorithm as a new invention.
-- HIGHLIGHT SUBSTANTIVE ALGORITHMS & BENCHMARKS, OMIT TOY BULK: Present novel algorithmic designs (with explicit step-by-step pseudocode, formal mechanisms, and complexity/invariant properties) and head-to-head experimental benchmarks against baselines (including honest negative findings or trade-offs). Do NOT include Python scripts or tables that merely verify elementary arithmetic, evaluate standard dimension formulas on small integers, or enumerate small boxes of coprime integers.
-- NEVER leak multi-agent scaffolding into sections (no task IDs like '#129' or 'Task 130', no 'Success criterion:', no '[orchestrator note: ...]', no 'REPLACES failed task', no 'Verdict: PASS/FAIL', no 'ERROR: file not found').
-- NEVER fabricate or hallucinate citations. Every cited work must come from the verified tasks/report or a real `arxiv_search` / `web_search` result.
-"""
 
 SCAFFOLDING_PATTERNS = [
     r"\[orchestrator note:.*?\]",
@@ -958,18 +945,15 @@ class PaperAgentLoop:
 
         # Stage 1: Outline & Abstract
         self._emit("outline", "Stage 1/4: Planning paper outline and abstract from verified findings...")
-        outline_prompt = (
-            f"Research Question: {self.question or 'See report summary'}\n\n"
-            f"Executive Summary:\n{self.intro or self.report_text[:2000]}\n\n"
-            f"Verified Findings ({len(tasks)} items):\n{toc}\n\n"
-            "Return ONLY a JSON object with keys:\n"
-            '  "title": scholarly title string,\n'
-            '  "abstract": 150-250 word formal abstract string,\n'
-            '  "sections": array of 5 to 7 objects, each with {"heading": "Section Title", "query": "search keywords for this section"}'
+        outline_prompt = PAPER_OUTLINE_USER_TEMPLATE.format(
+            question=self.question or "See report summary",
+            summary=self.intro or self.report_text[:2000],
+            count=len(tasks),
+            toc=toc,
         )
         raw_outline = self.llm.chat(
             [
-                {"role": "system", "content": "You are an academic paper planner. Respond with valid JSON only."},
+                {"role": "system", "content": PAPER_OUTLINE_SYSTEM},
                 {"role": "user", "content": outline_prompt},
             ]
         )
@@ -1025,16 +1009,13 @@ class PaperAgentLoop:
             ctx_json = self._dispatch_tool("search_context", {"query": query, "k": 5})
             sec_json = self._dispatch_tool("read_report_section", {"query": heading.split()[0] if heading.split() else query})
 
-            sec_prompt = (
-                f"Paper Title: {self.manuscript.title}\n"
-                f"Section to Draft ({idx}/{len(planned_sections)}): {heading}\n\n"
-                f"Retrieved Verified Task Context:\n{ctx_json[:6000]}\n\n"
-                f"Matching Report Sections:\n{sec_json[:4000]}\n\n"
-                "Write the complete Markdown body for this section ONLY (do not repeat the section heading at the top). "
-                "Include rigorous mathematical definitions, LaTeX equations ($...$ and $$...$$), tables or non-trivial code where relevant "
-                "(omit trivial arithmetic or toy enumeration scripts), and inline citations. Calibrate claims honestly without overstating "
-                "literature surveys or disambiguations as resolving open problems. Do NOT include any internal task numbers (#123), "
-                "'Success criterion:', or orchestrator notes."
+            sec_prompt = PAPER_SECTION_DRAFT_TEMPLATE.format(
+                title=self.manuscript.title,
+                idx=idx,
+                total=len(planned_sections),
+                heading=heading,
+                ctx_json=ctx_json[:6000],
+                sec_json=sec_json[:4000],
             )
             sec_body = self.llm.chat(
                 [
@@ -1078,16 +1059,14 @@ class PaperAgentLoop:
             added_from_llm = False
             if self.llm is not None and hasattr(self.llm, "chat"):
                 try:
-                    expand_prompt = (
-                        f"Paper Title: {self.manuscript.title or self.question}\n"
-                        f"Sections drafted so far: {list(self.manuscript.outline)}\n"
-                        f"Drafted Introduction / Text excerpt:\n{intro_body[:3500]}\n\n"
-                        "Return ONLY a JSON array of strings listing the remaining section headings needed to complete "
-                        "the paper (matching any organization promised in the Introduction, and ending with 'Conclusion')."
+                    expand_prompt = PAPER_EXPAND_OUTLINE_USER_TEMPLATE.format(
+                        title=self.manuscript.title or self.question,
+                        outline=list(self.manuscript.outline),
+                        intro_body=intro_body[:3500],
                     )
                     raw_arr = self.llm.chat(
                         [
-                            {"role": "system", "content": "Respond with a valid JSON array of section heading strings only."},
+                            {"role": "system", "content": PAPER_EXPAND_OUTLINE_SYSTEM},
                             {"role": "user", "content": expand_prompt},
                         ]
                     ) or ""
@@ -1130,16 +1109,13 @@ class PaperAgentLoop:
             if self.llm is not None and hasattr(self.llm, "chat"):
                 try:
                     drafted_so_far = ", ".join(s for s in self.manuscript.outline if self.manuscript.sections.get(s, "").strip())
-                    sec_prompt = (
-                        f"Paper Title: {self.manuscript.title or self.question}\n"
-                        f"Abstract: {self.manuscript.abstract[:600]}\n"
-                        f"Sections already drafted: {drafted_so_far}\n"
-                        f"Current Section to Draft: {heading}\n\n"
-                        f"Retrieved Verified Task Context:\n{ctx_json[:6000]}\n\n"
-                        f"Matching Report Sections:\n{sec_json[:4000]}\n\n"
-                        "Write the complete, rigorous Markdown body for this section ONLY (do NOT repeat the section heading at the top). "
-                        "Preserve LaTeX equations ($...$ and $$...$$), code blocks, tables, and inline citations. "
-                        "Do NOT include internal task numbers (#123), 'Success criterion:', or orchestrator notes."
+                    sec_prompt = PAPER_PENDING_SECTION_TEMPLATE.format(
+                        title=self.manuscript.title or self.question,
+                        abstract=self.manuscript.abstract[:600],
+                        drafted_so_far=drafted_so_far,
+                        heading=heading,
+                        ctx_json=ctx_json[:6000],
+                        sec_json=sec_json[:4000],
                     )
                     sec_body = self.llm.chat(
                         [
@@ -1194,14 +1170,12 @@ class PaperAgentLoop:
         toc = "\n".join(f"- [#{t['id']}] {t['title']}: {t['preview'][:140]}..." for t in tasks[:25])
         refs_preview = "\n".join(f"- {r}" for r in self.source_refs[:15])
 
-        initial_user_prompt = (
-            f"Research Question: {self.question or 'See report summary'}\n\n"
-            f"Executive Summary from Report:\n{self.intro or self.report_text[:1500]}\n\n"
-            f"Verified Tasks / Report Sections ({len(tasks)} total):\n{toc}\n\n"
-            f"Extracted Candidate References:\n{refs_preview or '(inspect tasks for citations)'}\n\n"
-            "Begin Stage 1: Inspect the tasks/report as needed, call `set_outline` with 6-8 sections ending with 'Conclusion', "
-            "draft every section in the outline with `write_section`, set the bibliography with `set_references`, "
-            "run `audit_manuscript`, revise any defects, and call `finalize_paper`."
+        initial_user_prompt = PAPER_INITIAL_USER_TEMPLATE.format(
+            question=self.question or "See report summary",
+            summary=self.intro or self.report_text[:1500],
+            count=len(tasks),
+            toc=toc,
+            refs_preview=refs_preview or "(inspect tasks for citations)",
         )
 
         messages: list[dict[str, Any]] = [
@@ -1267,14 +1241,7 @@ class PaperAgentLoop:
                             messages.append(
                                 {
                                     "role": "user",
-                                    "content": (
-                                        f"Automated Audit Result:\n{json.dumps(audit, indent=2)}\n\n"
-                                        "Perform a final Self-Critique & Citation Verification check on your manuscript: "
-                                        "1. Verify every citation and theorem matches the verified tasks or search results. "
-                                        "2. Confirm zero prompt scaffolding or internal task IDs remain. "
-                                        "3. Ensure claims are calibrated honestly (distinguishing classical textbook results and literature disambiguation from original open-problem resolutions) and trivial arithmetic/toy scripts are omitted. "
-                                        "Call `write_section` / `set_references` if any revision is needed, then call `finalize_paper`."
-                                    ),
+                                    "content": PAPER_SELF_CRITIQUE_TEMPLATE.format(audit_json=json.dumps(audit, indent=2)),
                                 }
                             )
                             continue
@@ -1298,9 +1265,10 @@ class PaperAgentLoop:
                     messages.append(
                         {
                             "role": "user",
-                            "content": (
-                                f"You still have {len(pending)} undrafted outline section(s): {pending}. "
-                                f"Call `write_section` for {pending[0]!r} now."
+                            "content": PAPER_PENDING_NUDGE_TEMPLATE.format(
+                                count=len(pending),
+                                pending=pending,
+                                next_heading=pending[0],
                             ),
                         }
                     )
@@ -1312,11 +1280,7 @@ class PaperAgentLoop:
                     messages.append(
                         {
                             "role": "user",
-                            "content": (
-                                f"Automated Audit Result:\n{json.dumps(audit, indent=2)}\n\n"
-                                "Review the audit result above. If any sections are pending or issues are listed, "
-                                "fix them using `write_section` and `set_references`, then call `finalize_paper`."
-                            ),
+                            "content": PAPER_AUDIT_REVIEW_TEMPLATE.format(audit_json=json.dumps(audit, indent=2)),
                         }
                     )
                     continue

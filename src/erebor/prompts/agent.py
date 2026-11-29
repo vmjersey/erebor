@@ -42,10 +42,73 @@ AGENT_SYSTEM = (
     "   - Each `execute` call runs in a fresh, stateless Podman container with `cwd=/work` (state like "
     "`os.chdir` does NOT persist across calls). You can read exact parent task files via `read('/work/parents/task-<pid>/<file>')` "
     "or directly inside Podman.\n"
-    "   - Never call `write` multiple times in a row without running `execute` in between. Target < 30s "
-    "runtime (start with a small sanity sweep before scaling up so you never hit the 120s timeout).\n"
+    "   - Never call `write` multiple times in a row without running `execute` in between. Keep scripts "
+    "fast (start with a small sanity sweep before scaling up so you stay well within the container timeout).\n"
     "   - Print compact summary tables (not verbose per-trial dumps) so key metrics and sweeps fit cleanly in stdout.\n"
     "   - Always run `execute` on the EXACT final script you submit — never edit parameters or grid sizes "
     "after your last `execute` call — and include BOTH the final Python code AND the verbatim execution "
     "output (stdout) in your finished deliverable."
+)
+
+AGENT_TASK_USER_TEMPLATE = (
+    "TASK: {title}\n\n{description}\n\n"
+    "Prior context:\n{context}\n\n{resume}\n\n"
+    "Write the finished result for this task."
+)
+
+AGENT_INLINE_CODE_FOLLOWUP_TEMPLATE = (
+    "Code exit={exit_code}\nstdout:\n{stdout}\nstderr:\n{stderr}\n"
+    "Integrate results and give the final written result."
+)
+
+AGENT_LENGTH_RETRY_PROMPT = (
+    "Your previous response hit the token limit during reasoning. "
+    "Be concise and output your answer or next tool call directly."
+)
+
+AGENT_TOOL_BUDGET_WARNING_TEMPLATE = (
+    "TOOL BUDGET WARNING: you have used {used}/{limit} tool turns (2 remaining). "
+    "Stop exploratory debugging now — run at most one final verification check if needed, "
+    "then output your complete, self-contained written deliverable (proofs, formulas, tables, "
+    "or final code + verbatim stdout; never submit a raw debug transcript)."
+)
+
+AGENT_EXEC_AFTER_WRITE_NUDGE = (
+    "You modified files with `write` after your last `execute` call. "
+    "Run `execute` now on your exact final script so the ground-truth stdout is captured, "
+    "then report the final code and verbatim quantitative stdout."
+)
+
+AGENT_EXEC_REQUIRED_NUDGE = (
+    "You have not called `execute` yet for this code task. "
+    "Run your script with `execute` now to produce real quantitative stdout, "
+    "then report the final code and verbatim stdout."
+)
+
+AGENT_EXEC_RECONCILE_NUDGE = (
+    "Your last `execute` stdout contains a failing check (`False` / `FAIL` / `AssertionError`). "
+    "Do NOT submit a result that contradicts your own execution log: either fix the bug/proof "
+    "and re-run `execute` so all assertions pass, or if the conjectured statement is false, "
+    "report the exact counterexample and prove + verify the corrected/restricted statement."
+)
+
+AGENT_COMPLETION_GATE_PROMPT = "Is the task complete? Reply YES or NO (EXACTLY one word)."
+
+AGENT_COMPLETION_GATE_NO_EXEC_NOTE = (
+    " Note: you do NOT have an `execute` tool in this session — "
+    "do NOT reply NO solely because code or tests were not executed."
+)
+
+AGENT_CONTINUE_PROMPT = (
+    "Continue working on the task and complete all remaining requirements "
+    "achievable with your available tools, then present the final deliverable."
+)
+
+AGENT_FINALIZE_PROMPT = (
+    "Final written result now (no preamble). Output the complete, self-contained deliverable."
+)
+
+AGENT_FINALIZE_RECOVERY_PROMPT = (
+    "Your previous reply exhausted its token budget in reasoning without producing final text. "
+    "Do NOT deliberate further — output the concise, self-contained final deliverable directly now."
 )

@@ -593,6 +593,23 @@ class Orchestrator:
         elif agents:
             self._warned_no_agents = False
 
+    async def _reclaim_expired_leases(self, c: EreborClient, tasks: list) -> None:
+        """Periodically reclaim `running` tasks whose worker leases have lapsed (both running & paused)."""
+        if not any(t.get("state") == "running" for t in tasks):
+            return
+        now = time.time()
+        if now - getattr(self, "_last_reclaim_ts", 0.0) < 15.0:
+            return
+        self._last_reclaim_ts = now
+        try:
+            res = _loads(await c.tool("requeue_running_tasks", force=False)) or {}
+            count = int(res.get("count") or 0)
+            if count:
+                console(f"reclaimed {count} expired-lease running task(s) back to queued")
+                log.info("reclaimed %s expired-lease running task(s) back to queued", count)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("expired-lease reclaim skipped: %s", exc)
+
     async def _tick(self, c: EreborClient) -> None:
         tasks = _loads(await c.resource("erebor://tasks")) or []
         run = _loads(await c.resource("erebor://run")) or {}
@@ -607,6 +624,8 @@ class Orchestrator:
         self._log_tick_summary(run, tasks)
         if await self._check_stop_or_budget(c, run):
             return
+
+        await self._reclaim_expired_leases(c, tasks)
 
         if run.get("status") == "paused":
             self._paused = True
@@ -641,6 +660,21 @@ class Orchestrator:
         types_list = getattr(self.cfg, "agent_types", None) or self.agent_types or []
         custom = {str(t.id).strip().lower() for t in types_list if getattr(t, "id", "").strip()}
         return custom if custom else set(self._ALLOWED_AGENT_TYPES)
+
+    def _configured_roles_block(self) -> str:
+        """Render the actual configured [[agent_types]] (excluding synthesis) for decompose/expand prompts."""
+        types_list = getattr(self.cfg, "agent_types", None) or self.agent_types or []
+        if not types_list:
+            return ""
+        lines = ["Configured agent types and their actual tools (use ONLY these TYPE values):"]
+        for t in types_list:
+            tid = str(getattr(t, "id", "") or "").strip().lower()
+            if not tid or tid == "synthesis":
+                continue
+            tools = list(getattr(t, "tools", None) or [])
+            desc = " ".join(str(getattr(t, "description", "") or "").split())[:140]
+            lines.append(f"  - {tid}: tools={tools + ['search_context', 'query_graph']} — {desc}")
+        return "\n".join(lines) if len(lines) > 1 else ""
 
     @staticmethod
     def _map_agent_type(tok: str, allowed: set[str] | None = None) -> str:
@@ -819,6 +853,9 @@ class Orchestrator:
                         f"~{tgt.get('easy', 55)}% easy, ~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard. "
                         "Label each task honestly by its true difficulty — never downgrade a hard proof or benchmark to `easy`."
                     )
+        roles_block = self._configured_roles_block()
+        if roles_block:
+            lines.append(roles_block)
         lines.append(f"Produce up to {per_call} dependent sub-tasks in the required format.")
         answer = await self._judge(
             lambda: llm.chat(
@@ -934,6 +971,8 @@ class Orchestrator:
             if ceiling > 0:
                 per_call = min(per_call, ceiling)
             plan_scope = f"all {ceiling} planned tasks" if ceiling > 0 else "the full plan"
+            roles_block = self._configured_roles_block()
+            roles_part = f"\n{roles_block}\n" if roles_block else "\n"
             answer = await self._judge(
                 lambda: llm.chat(
                     [
@@ -943,12 +982,12 @@ class Orchestrator:
                             "content": (
                                 f"Research question: {question}\n"
                                 f"Batch size: emit up to {per_call} atomic sub-tasks (aim for ~{per_call} distinct "
-                                "tasks across the three stages proportionally).\n"
+                                "tasks across the stages proportionally)."
+                                f"{roles_part}"
                                 "Initial wave guidance: make root (`depends_on: #0`) tasks `easy` foundational "
-                                "building blocks (~70-80% easy, ~20-30% medium, at most ~5-10% dependent hard capstones; "
-                                "never label a `depends_on: #0` root task as `hard`). Do NOT force the final "
-                                f"ratio into this first batch — deeper expansion waves will ramp up so {plan_scope} "
-                                f"converges to ~{tgt.get('easy', 55)}% easy, "
+                                "building blocks (avoid labeling `depends_on: #0` root tasks as `hard`). "
+                                f"Deeper expansion waves will ramp up so {plan_scope} converges to the configured "
+                                f"target mix: ~{tgt.get('easy', 55)}% easy, "
                                 f"~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard overall."
                             ),
                         },

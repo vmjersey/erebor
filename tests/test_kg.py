@@ -181,3 +181,36 @@ def test_query_kg_or_matching_ranks_relevant_nodes(tmp_path):
     res = store.query_kg(query="Implement streaming triangle estimator benchmark")
     assert res["count"] >= 1
     assert res["nodes"][0]["name"] == "Triangle Estimator"
+
+
+def test_kg_canonical_normalization_unifies_symbols_citations_and_concepts(tmp_path):
+    from erebor.store.kg import normalize_entity_name
+
+    # Greek / LaTeX / ASCII symbols unify
+    assert normalize_entity_name("α", "Symbol") == "alpha"
+    assert normalize_entity_name("\\alpha", "Symbol") == "alpha"
+    assert normalize_entity_name("$α$", "Symbol") == "alpha"
+    assert normalize_entity_name("alpha", "Symbol") == "alpha"
+    assert normalize_entity_name("ρ_t", "Symbol") == "rho_t"
+
+    # Citations with same arXiv ID unify regardless of punctuation/version
+    assert normalize_entity_name("Barber et al. (2023) arXiv:2202.13415", "Citation") == "arxiv:2202.13415"
+    assert normalize_entity_name("Barber et al 2023 arXiv:2202.13415v2", "Citation") == "arxiv:2202.13415"
+
+    # Multi-word concepts unify CamelCase, snake_case, and spaces
+    assert normalize_entity_name("CoverageGap", "Theorem") == "coverage gap"
+    assert normalize_entity_name("coverage_gap", "Theorem") == "coverage gap"
+    assert normalize_entity_name("Coverage gap", "Theorem") == "coverage gap"
+
+    # Store upserts merge these into single canonical nodes
+    store = TaskStore(tmp_path / "norm_kg.db")
+    t1 = store.add_task("T1", "d", "research", 10, "verified", "o")
+    t2 = store.add_task("T2", "d", "research", 10, "verified", "o")
+    store.upsert_kg_node("α", "Symbol", "miscoverage level", source_task_id=t1.id)
+    store.upsert_kg_node("alpha", "Symbol", "target miscoverage level", source_task_id=t2.id)
+    store.upsert_kg_node("Barber et al. (2023) arXiv:2202.13415", "Citation", "NexCP paper", source_task_id=t1.id)
+    store.upsert_kg_node("Barber et al 2023 arXiv:2202.13415v2", "Citation", "NexCP paper", source_task_id=t2.id)
+    st = store.kg_stats()
+    assert st["nodes"] == 2
+    assert st["by_kind"] == {"Symbol": 1, "Citation": 1}
+

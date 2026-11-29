@@ -69,14 +69,13 @@ Two tabs for inspecting verified-only memory:
   </tr>
 </table>
 
-### 7. Run, Report & Paper (`/run`, `/report`, `/paper`)
-- **`/run`:** Start/status summary, **Publish report**, **End run**, **Create research paper**, and the **Orchestrator steering** form (`POST /expand-tasks`) to request `N` new tasks at any point.
-- **`/report`:** Rendered Markdown view of the compiled final report plus `.md` download (`/report/download`).
-- **`/paper`:** Triggers background agentic paper generation (`/create-paper`), streams live stage progress, renders formatted HTML updates (`/paper/api`), and provides `.md` download (`/paper/download`).
+### 7. Report & Paper (`/report`, `/paper`)
+Switch between **Final Report** (`/report`) and **Research Paper** (`/paper`) via sub-tabs under the **Report** nav item — includes rendered Markdown views, `.md` downloads (`/report/download`, `/paper/download`), and live background paper generation (`/create-paper`, `/paper/api`). (`/run` redirects to `/`.)
 
-### 8. Usage & Analytics (`/usage`, `/analytics`)
-- **`/usage`:** Total token/USD KPI cards with `[budget]` cap progress gauges, SVG **Cost Share by Model** donut chart, and `By model` / `By task` spend tables.
-- **`/analytics`:** Verification pass rate, 1st-pass verified rate, throughput (`verified/hr`), average task duration, cost per verified task, productive vs. failed spend, SVG **Task State Distribution** and **Cost by Agent Type** donuts, actual vs. target difficulty mix bar, slow/stuck task detector, and recent retries/issues table.
+### 8. Analytics & Usage (`/analytics`)
+Unified observability and spend page (`/usage` redirects to `/analytics`):
+- **Budget & Usage KPIs:** Total tokens in/out, total tokens and USD spend with `[budget]` cap progress gauges, SVG **Cost Share by Model** donut chart, and **By model** / **By task** spend tables.
+- **Run Efficiency & Diagnostics:** Verification pass rate, 1st-pass verified rate, throughput (`verified/hr`), average task duration, cost per verified task, productive vs. failed spend, SVG **Task State Distribution** and **Cost by Agent Type** donuts, actual vs. target difficulty mix bar, slow/stuck task detector, and recent retries/issues table.
 
 ![Analytics Dashboard](../assets/analytics_dashboard.png)
 
