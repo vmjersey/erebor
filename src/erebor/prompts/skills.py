@@ -32,12 +32,17 @@ BUILTIN_SKILLS: dict[str, str] = {
     ),
     "code_rigor_check": (
         "SKILL: Code Interface & Execution Rigor\n"
+        "- Each `execute` call runs in a fresh, stateless Podman container (`cwd=/work`). Run a quick `pip list` on "
+        "your first execute call to discover installed packages (e.g. numpy, scipy, sympy, pandas, scikit-learn) and "
+        "use vectorized libraries when available.\n"
         "- Inspect parent artefacts FIRST: before importing or calling functions from `/work/parents/task-<pid>/`, "
         "call `read` on the parent file to verify exact function names, arguments, and return dict keys (never guess keys).\n"
+        "- Never call `write` consecutively without running `execute` in between; start with a small sanity sweep "
+        "so scripts stay fast and well within the container timeout.\n"
         "- Zero stubbing: never hardcode placeholder 0.0 values for requested metrics or terms; assert non-degenerate outputs.\n"
-        "- Keep total stdout compact (< 2,500 chars) by suppressing per-trial spam and printing only the clean summary "
-        "table and pass/fail assertions so nothing is truncated from the verification log.\n"
-        "- Never claim PASS if exit code != 0 or any assertion failed; report verbatim numbers from your final `execute` run."
+        "- Keep total stdout compact (< 2,500 chars) by printing clean summary tables and pass/fail assertions.\n"
+        "- Always execute the EXACT final script you submit, never claim PASS if exit code != 0 or any assertion failed, "
+        "and include BOTH the final Python code and verbatim stdout in your deliverable."
     ),
     "adversarial_boundary_audit": (
         "SKILL: Adversarial Boundary Audit\n"

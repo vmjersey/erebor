@@ -984,11 +984,9 @@ class Orchestrator:
                                 f"Batch size: emit up to {per_call} atomic sub-tasks (aim for ~{per_call} distinct "
                                 "tasks across the stages proportionally)."
                                 f"{roles_part}"
-                                "Initial wave guidance: make root (`depends_on: #0`) tasks `easy` foundational "
-                                "building blocks (avoid labeling `depends_on: #0` root tasks as `hard`). "
-                                f"Deeper expansion waves will ramp up so {plan_scope} converges to the configured "
-                                f"target mix: ~{tgt.get('easy', 55)}% easy, "
-                                f"~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard overall."
+                                f"Overall difficulty target across {plan_scope}: "
+                                f"~{tgt.get('easy', 55)}% easy, "
+                                f"~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard."
                             ),
                         },
                     ]

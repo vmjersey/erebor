@@ -21,7 +21,6 @@ from .prompts.paper import (
     PAPER_OUTLINE_SYSTEM,
     PAPER_OUTLINE_USER_TEMPLATE,
     PAPER_PENDING_NUDGE_TEMPLATE,
-    PAPER_PENDING_SECTION_TEMPLATE,
     PAPER_SECTION_DRAFT_TEMPLATE,
     PAPER_SELF_CRITIQUE_TEMPLATE,
 )
@@ -1011,8 +1010,7 @@ class PaperAgentLoop:
 
             sec_prompt = PAPER_SECTION_DRAFT_TEMPLATE.format(
                 title=self.manuscript.title,
-                idx=idx,
-                total=len(planned_sections),
+                meta=f"Progress: section {idx}/{len(planned_sections)}\n",
                 heading=heading,
                 ctx_json=ctx_json[:6000],
                 sec_json=sec_json[:4000],
@@ -1109,10 +1107,9 @@ class PaperAgentLoop:
             if self.llm is not None and hasattr(self.llm, "chat"):
                 try:
                     drafted_so_far = ", ".join(s for s in self.manuscript.outline if self.manuscript.sections.get(s, "").strip())
-                    sec_prompt = PAPER_PENDING_SECTION_TEMPLATE.format(
+                    sec_prompt = PAPER_SECTION_DRAFT_TEMPLATE.format(
                         title=self.manuscript.title or self.question,
-                        abstract=self.manuscript.abstract[:600],
-                        drafted_so_far=drafted_so_far,
+                        meta=f"Abstract: {self.manuscript.abstract[:600]}\nSections already drafted: {drafted_so_far}\n",
                         heading=heading,
                         ctx_json=ctx_json[:6000],
                         sec_json=sec_json[:4000],

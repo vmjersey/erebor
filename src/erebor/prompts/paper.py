@@ -40,14 +40,11 @@ PAPER_OUTLINE_USER_TEMPLATE = (
 
 PAPER_SECTION_DRAFT_TEMPLATE = (
     "Paper Title: {title}\n"
-    "Section to Draft ({idx}/{total}): {heading}\n\n"
+    "{meta}"
+    "Section to Draft: {heading}\n\n"
     "Retrieved Verified Task Context:\n{ctx_json}\n\n"
     "Matching Report Sections:\n{sec_json}\n\n"
-    "Write the complete Markdown body for this section ONLY (do not repeat the section heading at the top). "
-    "Include rigorous mathematical definitions, LaTeX equations ($...$ and $$...$$), tables or non-trivial code where relevant "
-    "(omit trivial arithmetic or toy enumeration scripts), and inline citations. Calibrate claims honestly without overstating "
-    "literature surveys or disambiguations as resolving open problems. Do NOT include any internal task numbers (#123), "
-    "'Success criterion:', or orchestrator notes."
+    "Write the complete Markdown body for this section ONLY (following all system rules; do not repeat the heading)."
 )
 
 PAPER_EXPAND_OUTLINE_SYSTEM = "Respond with a valid JSON array of section heading strings only."
@@ -58,18 +55,6 @@ PAPER_EXPAND_OUTLINE_USER_TEMPLATE = (
     "Drafted Introduction / Text excerpt:\n{intro_body}\n\n"
     "Return ONLY a JSON array of strings listing the remaining section headings needed to complete "
     "the paper (matching any organization promised in the Introduction, and ending with 'Conclusion')."
-)
-
-PAPER_PENDING_SECTION_TEMPLATE = (
-    "Paper Title: {title}\n"
-    "Abstract: {abstract}\n"
-    "Sections already drafted: {drafted_so_far}\n"
-    "Current Section to Draft: {heading}\n\n"
-    "Retrieved Verified Task Context:\n{ctx_json}\n\n"
-    "Matching Report Sections:\n{sec_json}\n\n"
-    "Write the complete, rigorous Markdown body for this section ONLY (do NOT repeat the section heading at the top). "
-    "Preserve LaTeX equations ($...$ and $$...$$), code blocks, tables, and inline citations. "
-    "Do NOT include internal task numbers (#123), 'Success criterion:', or orchestrator notes."
 )
 
 PAPER_INITIAL_USER_TEMPLATE = (
@@ -84,10 +69,7 @@ PAPER_INITIAL_USER_TEMPLATE = (
 
 PAPER_SELF_CRITIQUE_TEMPLATE = (
     "Automated Audit Result:\n{audit_json}\n\n"
-    "Perform a final Self-Critique & Citation Verification check on your manuscript: "
-    "1. Verify every citation and theorem matches the verified tasks or search results. "
-    "2. Confirm zero prompt scaffolding or internal task IDs remain. "
-    "3. Ensure claims are calibrated honestly (distinguishing classical textbook results and literature disambiguation from original open-problem resolutions) and trivial arithmetic/toy scripts are omitted. "
+    "Perform Stage 3/4 Self-Critique & Citation Verification against the system rules. "
     "Call `write_section` / `set_references` if any revision is needed, then call `finalize_paper`."
 )
 
