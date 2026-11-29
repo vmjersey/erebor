@@ -107,7 +107,7 @@ def test_read_parent_artefact_exact_file_and_rejects_escape(tmp_path):
 
 
 def test_fetch_arxiv_html_and_pdf_fallback(monkeypatch):
-    from erebor.tools import fetch_arxiv
+    from erebor.tools import arxiv
 
     # 1. ar5iv HTML path with query excerpting
     html_body = (
@@ -115,16 +115,16 @@ def test_fetch_arxiv_html_and_pdf_fallback(monkeypatch):
         + ("<p>Background intro text. " * 40)
         + "</p><p>Theorem 1: The coverage gap is bounded by the sum of total variation distances.</p></body></html>"
     )
-    monkeypatch.setattr(fetch_arxiv, "http_get", lambda url, timeout=30, user_agent=None: (200, html_body, "text/html"))
+    monkeypatch.setattr(arxiv, "http_get", lambda url, timeout=30, user_agent=None: (200, html_body, "text/html"))
     out = run_tool(ToolConfig(name="fetch_arxiv"), ToolContext(), {"arxiv_id": "2202.13415", "query": "Theorem 1"})
     assert "source=ar5iv-html" in out
     assert "total variation distances" in out
 
     # 2. PDF fallback when ar5iv returns 404
-    monkeypatch.setattr(fetch_arxiv, "http_get", lambda url, timeout=30, user_agent=None: (404, "", "text/html"))
-    monkeypatch.setattr(fetch_arxiv, "_download_bytes", lambda url, timeout=45, max_bytes=12_000_000: (200, b"%PDF-1.4 fake"))
+    monkeypatch.setattr(arxiv, "http_get", lambda url, timeout=30, user_agent=None: (404, "", "text/html"))
+    monkeypatch.setattr(arxiv, "_download_bytes", lambda url, timeout=45, max_bytes=12_000_000: (200, b"%PDF-1.4 fake"))
     monkeypatch.setattr(
-        fetch_arxiv,
+        arxiv,
         "_parse_pdf_bytes",
         lambda data: "Algorithm 1: Adaptive Conformal Inference\nalpha_{t+1} = alpha_t + gamma * (alpha - err_t).",
     )
