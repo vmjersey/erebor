@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>An autonomous, multi-agent research factory </strong><br/>
+  <strong>An autonomous, multi-agent research factory</strong><br/>
   Decompose research problems into verified task DAGs, run sandboxed experiments, and compile citation-audited research papers.
 </p>
 
@@ -30,9 +30,6 @@ To seek our pale enchanted gold.
 - [Architecture](#architecture)
 - [Applications & Use Cases](#applications--use-cases)
 - [Quick Start](#quick-start)
-- [Scaling, Per-Difficulty Routing & Multi-Machine Pools](#scaling-per-difficulty-routing--multi-machine-pools)
-- [Web Dashboard](#web-dashboard)
-- [Agent Roles, Tools & Skills](#agent-roles-tools--skills)
 - [Documentation](#documentation)
 
 ---
@@ -41,21 +38,22 @@ To seek our pale enchanted gold.
 
 Most AI research tools run a single prompt or a shallow linear loop that produces unverified summaries. **Erebor operates like a factory for original research**:
 
-- **Grounded DAG-Driven Orchestration:** An independent **orchestrator**:
-   - decomposes a research goal into a dependency DAG, using the provided queue.
-   - Manages tasks in the queue.
-   - Vets proposed agentic tasks 
-   - Verifies every agent-completed task.
+- **Grounded DAG-Driven Orchestration** ([Orchestrator Guide](docs/orchestrator.md)): An independent **orchestrator**:
+  - Decomposes a research goal into a dependency DAG in the shared queue.
+  - Manages queue progression, vets proposed tasks, and verifies every agent-completed task.
+  - Expands only verified findings, bounded by true DAG depth.
+
   <p align="center">
     <img src="assets/DAG_dashboards.png" alt="Erebor Task Dependency DAG" width="900"/>
     <br/>
     <em>Interactive Task Dependency DAG (<code>/dag</code>): layered by depth from roots with state coloring and click-to-inspect sidebar.</em>
   </p>
 
-- **Verified-Only Memory & Knowledge Graph:** Completed tasks are
-   - Added to a shared database
-   - Embedded into ChromaDB and 
-   - Extracted entities and relations are entered into a Knowledge Graph.
+- **Verified-Only Memory & Knowledge Graph** ([Memory & KG Guide](docs/memory.md)): Verified tasks are:
+  - Stored in a shared SQLite database.
+  - Embedded into ChromaDB (`search_context`).
+  - Extracted into canonical entities and typed relations in the Research Knowledge Graph (`query_graph`).
+
   <table>
     <tr>
       <td align="center" width="50%">
@@ -70,45 +68,46 @@ Most AI research tools run a single prompt or a shallow linear loop that produce
       </td>
     </tr>
   </table>
-- **Human-in-the-Loop Steering:** Run completely hands-off, or steer live from the web dashboard — inspect the interactive `/dag`, **Requeue**, edit, or propose new tasks.
-- **Scaling:** 
-   - Scale horizontally on one machine (`erebor agent -n 8`)
-   - Scale across remote machines over http. Workers automatically stage parent artefacts, recursively upload outputs, inherit custom `.md` skills inline, and route different LLMs by task difficulty (`easy` / `medium` / `hard`).
-- **Stateless Podman Sandboxing:** All agent-generated code runs in a fresh, network-isolated **Podman** container with parent task artefacts mounted — never on the host.
-- **End-to-End Publication Pipeline:** Compiles a structured Markdown **Final Report** (`/report`) and runs a multi-turn, arXiv/DOI citation-audited **Agentic Paper** (`/paper`).
-- **Live Cost, Budget & Run Analytics:** Track real-time token and USD spend against `[budget]` caps, verification pass & 1st-pass rates, throughput (`verified/hr`), productive vs. failed spend, cost breakdowns by model, agent role, and difficulty tier, and slow/stuck task detection on `/usage` and `/analytics`.
+
+- **Human-in-the-Loop Steering** ([Dashboard & Steering](docs/dashboard.md)): Run completely hands-off under `[budget]` caps, or steer live from the web dashboard — inspect `/dag`, **Requeue**, edit, or propose new tasks, and pause/resume on demand.
+- **Horizontal & Multi-Machine Scaling** ([Worker Guide](docs/workers.md), [Multi-Machine Deployment](docs/deployment.md)):
+  - Scale horizontally on one machine (`erebor agent -n 8`) or across remote machines over Streamable HTTP MCP with zero shared disk.
+  - Route different LLMs by task difficulty (`easy` / `medium` / `hard`), specialize worker pools by role, and extend agents with custom HTTP tools and `.md` skills.
+- **Stateless Podman Sandboxing** ([Worker Guide](docs/workers.md)): All agent-generated code runs in a fresh, network-isolated **Podman** container (`--network=none`) with parent task artefacts mounted read-only — never on the host.
+- **End-to-End Publication Pipeline** ([Reports & Paper Author](docs/paper.md)): Compiles a structured Markdown **Final Report** (`/report`) and runs a multi-turn, arXiv/DOI citation-audited **Agentic Paper** (`/paper`).
+- **Live Cost, Budget & Run Analytics** ([Dashboard & Steering](docs/dashboard.md)): Track real-time token and USD spend against `[budget]` caps, verification pass & 1st-pass rates, throughput (`verified/hr`), cost breakdowns by model/role/difficulty, and slow/stuck task detection on `/analytics`.
 
   <p align="center">
     <img src="assets/analytics_dashboard.png" alt="Erebor Analytics Dashboard" width="900"/>
     <br/>
-    <em>Run Analytics (<code>/analytics</code>): verification pass rates, throughput, cost breakdowns, and difficulty mix.</em>
+    <em>Run Analytics &amp; Usage (<code>/analytics</code>): budget gauges, verification pass rates, throughput, cost breakdowns, and difficulty mix.</em>
   </p>
 
-- **Priority Task Queue:**
-   - Dependency-aware scheduling with priority ordering and automatic lease recovery if a worker disconnects.
-   - Right-hand **Controls** panel to **Start**, soft-**Pause** (active tasks finish & verify while new claims hold), **Stop**, or **Publish Report** at any time.
-   - Instant filtering by state, difficulty, agent role, and search, plus live progress tracking and `+ Propose Task` mid-run injection.
+- **Priority Task Queue & Live Control Room** ([Task Queue & Scheduling](docs/queue.md)):
+  - Dependency-aware scheduling with priority ordering.
+  - Automatic lease recovery if a worker disconnects, plus **Start / Pause / Stop / Publish Report** controls.
 
   <p align="center">
     <img src="assets/queue_dashboard.png" alt="Erebor Queue Dashboard" width="900"/>
     <br/>
-    <em>Queue control room (<code>/</code>): run progress, Controls panel, state/difficulty filters, and dependency tracking.</em>
+    <em>Queue control room (<code>/</code>).</em>
   </p>
+
 ---
 
 ## Architecture
 
-Erebor separates **state**, **orchestration**, and **execution** into three independent processes communicating strictly over **MCP (Streamable HTTP)** — with **zero shared disk** required:
+Erebor separates **state**, **orchestration**, and **execution** into three independent processes communicating strictly over **MCP (Streamable HTTP)** — with **zero shared disk** required (see [MCP Protocol Reference](docs/mcp-api.md)):
 
 <p align="center">
   <img src="assets/architecture.svg" alt="Erebor Architecture: Daemon, Orchestrator, Workers, and Podman Sandbox" width="900"/>
 </p>
 
-| Process | Role | Owns |
-| --- | --- | --- |
-| **`daemon`** | Central control plane | Serves MCP server |
-| **`orchestrator`** | Research lead  | Decomposes research questions, Creates tasks, Manages queue, verifies of completed tasks, rewrites failed tasks |
-| **`agent`** | Research workers | Claims tasks, Routes to LLM, Runs tools, Runs Podman sandbox, Uploads completed artefacts.  |
+| Process | Role | Owns | Guide |
+| --- | --- | --- | --- |
+| **`erebor daemon`** | Central control plane | SQLite queue & KG, ChromaDB, artefacts, budget, MCP server (`:8000/mcp`), FastAPI dashboard (`:8080`) | [Daemon Guide](docs/daemon.md) |
+| **`erebor orchestrator`** | Research lead | Decomposes research questions, manages the queue, verifies completed tasks, rewrites failed tasks | [Orchestrator Guide](docs/orchestrator.md) |
+| **`erebor agent`** | Research workers | Claims tasks, routes to per-difficulty LLMs, runs tools & Podman sandbox, uploads artefacts | [Worker Guide](docs/workers.md) |
 
 ---
 
@@ -128,9 +127,9 @@ Erebor is designed for deep, multi-step discovery where **ideas must be formulat
 
 ## Quick Start
 
-### 1. Install
-
 Requires **Python 3.11+** and (for `code`/`planner` sandboxed execution) **Podman**.
+
+### 1. Install
 
 ```bash
 git clone https://github.com/<your-org>/erebor.git
@@ -139,15 +138,9 @@ python -m venv .venv && . .venv/bin/activate
 pip install -e '.[dev]'
 ```
 
-> **Optional Scientific Python Sandbox Image:** Give `code` and `planner` agents `numpy`, `scipy`, `sympy`, `pandas`, `networkx`, `scikit-learn`, and `matplotlib` inside Podman:
-> ```bash
-> podman build -t erebor-sandbox:latest -f Containerfile.sandbox .
-> ```
-> Then set `code = "erebor-sandbox:latest"` under `[podman.images]` in `erebor.toml`.
+*(Optional: build the scientific Python sandbox image with `podman build -t erebor-sandbox:latest -f Containerfile.sandbox .` — see [Worker Guide](docs/workers.md) and [Configuration & Recipes](docs/configuration.md).)*
 
 ### 2. Initialize a Run Directory
-
-Erebor resolves runtime state (`erebor.db`, `vector_store/`, `artefacts/`, logs) relative to each process's working directory (`cwd`), keeping each research run cleanly isolated:
 
 ```bash
 mkdir -p my_run/configs my_run/queue my_run/agents/orchestrator my_run/agents/workers
@@ -155,11 +148,9 @@ cp configs/erebor.toml configs/orchestrator.toml configs/agent.toml my_run/confi
 printf 'question = "Your open research question here"\n' > my_run/configs/problem.toml
 ```
 
-Edit `my_run/configs/erebor.toml`, `orchestrator.toml`, and `agent.toml` to configure your OpenAI-compatible `base_url`, `model`, and `api_key` (in `erebor.toml`, `[embeddings].api_key` automatically falls back to `[llm].api_key` if left blank).
+Edit `my_run/configs/*.toml` with your OpenAI-compatible `base_url`, `model`, and `api_key` (see [Configuration & Recipes](docs/configuration.md) for OpenAI, OpenRouter, vLLM, Ollama, and per-difficulty routing).
 
 ### 3. Launch the Three Processes
-
-Open three terminals inside `my_run/`:
 
 ```bash
 # Terminal 1 — Daemon (state, MCP server, FastAPI dashboard)
@@ -170,89 +161,23 @@ erebor daemon --config ../configs/erebor.toml --problem ../configs/problem.toml
 cd my_run/agents/orchestrator
 erebor orchestrator --config ../../configs/orchestrator.toml
 
-# Terminal 3 — Worker pool (4 parallel workers; scale up or add remote machines anytime)
+# Terminal 3 — Worker pool (scale -n N or add remote machines anytime)
 cd my_run/agents/workers
 erebor agent -n 4 --config ../../configs/agent.toml
 ```
 
 ### 4. Monitor, Steer & Publish
 
-Open the live dashboard at **`http://127.0.0.1:8080`**, or control the run from the CLI:
+Open the live dashboard at **`http://127.0.0.1:8080`** ([Dashboard & Steering](docs/dashboard.md)), or use the CLI:
 
 ```bash
-erebor status          # Run status, token/USD spend, state & difficulty counts, task list
+erebor status          # Run status, spend, state & difficulty counts, task list
 erebor budget          # Global and per-model token usage and cost breakdown
-erebor agents          # Registered orchestrator and worker harnesses with live status
-erebor publish         # Build the final Markdown report from verified tasks
+erebor agents          # Registered orchestrator and worker harnesses
+erebor publish         # Compile the final Markdown report from verified tasks
 erebor paper           # Run the agentic paper author to compile a citation-audited paper
 erebor end             # Gracefully stop the active run
 ```
-
----
-
-## Scaling, Per-Difficulty Routing & Multi-Machine Pools
-
-### Route Models by Task Difficulty (`agent.toml`)
-
-Use fast, inexpensive models for `easy` foundational tasks and stronger reasoning models for `hard` proofs and benchmarks — omitted fields inherit from `[llm]`:
-
-```toml
-[llm]
-api_key = "sk-..."
-base_url = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
-timeout = 180
-max_output_tokens = 16384
-
-[llm.easy]
-model = "gpt-4o-mini"
-reasoning_effort = "low"
-
-[llm.hard]
-model = "gpt-4o"
-max_output_tokens = 32768
-reasoning_effort = "medium"
-```
-
-### Specialize Local & Remote Worker Pools
-
-Bind `[mcp].host = "0.0.0.0"` in `erebor.toml`, point remote workers at `daemon_endpoint = "http://<daemon-host>:8000/mcp"`, and pin pools by role or difficulty:
-
-```bash
-# Heavy compute / Podman box handles medium & hard code/planner tasks
-erebor agent -n 4 --config agent.toml --name gpu-box --types code,planner --difficulties medium,hard
-
-# Lightweight machine (no Podman needed) handles research & review tasks
-erebor agent -n 4 --config agent.toml --name laptop --types research,reviewer --difficulties easy
-```
-
-Workers automatically inherit `[podman]`, `[pricing.*]`, and `[[agent_types]]` (including inline custom `.md` skill contents) from the daemon, stage parent artefacts over MCP, and recursively upload new outputs back to the daemon.
-
----
-
-## Web Dashboard
-
-Served by the daemon at `http://127.0.0.1:8080` (dark/light theme, configurable auto-refresh):
-
-| Route | Capabilities |
-| --- | --- |
-| **`/` Queue** | Run progress bar, right-hand **Controls** panel (**Start** / **Pause** / **Stop** / **Publish Report**), **Awaiting Steering** controls, clickable state/difficulty sidebar, search (`#id`/title/desc), filters, `+ Propose Task` drawer, and `Blocked by` links |
-| **`/dag` DAG** | Interactive layered `<canvas>` dependency graph (depth from roots, state-colored nodes, directed `depends_on` edges, pan/zoom/fit, click-to-inspect sidebar) |
-| **`/task/{id}`** | Full deliverable with copy button, **Manage Task** drawer (priority, description, **Requeue Task**, End), per-task cost, live SSE **Activity** & **Transcript** streams, review history, and artefact viewer/downloader |
-| **`/agents`** | Live worker KPI strip, active task leases, elapsed/countdown timers, per-task token/cost burn, and mini activity feeds |
-| **`/orchestrator`** | Liveness badge (`active` / `stuck`), heartbeat age, current action, and live polling activity log |
-| **`/memory`** | **Semantic Search** over verified ChromaDB chunks + interactive force-directed **Research Knowledge Graph** with neighborhood isolation and Node Inspector |
-| **`/report` (Report & Paper)** | Unified tab with **Final Report** (`/report`) and **Research Paper** (`/paper`) sub-tabs, Markdown downloads, and live background paper generation |
-| **`/analytics`** | Unified usage & run analytics: token/USD `[budget]` cap gauges, cost share by model/agent/difficulty, verification pass & 1st-pass rates, throughput, slow-task detector, per-model/per-task spend, and recent retries/issues (`/usage` redirects here) |
-
----
-
-## Agent Roles, Tools & Skills
-
-- **Built-in roles (`orchestrator.toml`):** `research`, `planner`, `code`, `reviewer`, `extraction`, `editor`, `synthesis` (fully customizable via `[[agent_types]]`).
-- **Universal memory tools (always available):** `query_graph` (verified SQLite KG) and `search_context` (verified ChromaDB chunks).
-- **Gated built-in tools:** `arxiv_search`, `fetch_arxiv` (ar5iv HTML with `pypdf`/`pdftotext` PDF fallback), `web_search` (DuckDuckGo + Bing fallback), `execute` (Podman), `read`, `write`, plus zero-code custom REST tools under `[tools.<name>]` in `agent.toml`.
-- **Reusable prompt skills (`skills = [...]`):** `prior_context_check`, `proof_sanity_check`, `exact_theorem_verification`, `code_rigor_check`, `adversarial_boundary_audit`, or any custom `.md` file path (synced inline to remote workers).
 
 ---
 
@@ -265,9 +190,9 @@ Served by the daemon at `http://127.0.0.1:8080` (dark/light theme, configurable 
 | **[Orchestrator Guide](docs/orchestrator.md)** | Research-lead philosophy, `orchestrator.toml` & `[[agent_types]]`, grounded DAG expansion & depth caps, KG-grounded verification, failure rewrites, `--reset-running`, and human-in-the-loop steering. |
 | **[Worker Guide](docs/workers.md)** | Scaling local (`-n N`) and remote workers, `agent.toml`, per-difficulty LLM routing, role/difficulty-pinned pools, built-in & custom HTTP tools, reusable skills, runtime guardrails, and Podman sandboxing. |
 | **[Configuration & Recipes](docs/configuration.md)** | Unified reference for `erebor.toml`, `orchestrator.toml`, `agent.toml`, and `problem.toml`, config syncing rules, and provider recipes (OpenAI, OpenRouter, local vLLM/Ollama). |
-| **[Dashboard & Steering](docs/dashboard.md)** | Walkthrough of every dashboard view (`/`, `/dag`, `/task/{id}`, `/agents`, `/memory`, `/analytics`, `/paper`) and live human-in-the-loop steering workflows. |
+| **[Dashboard & Steering](docs/dashboard.md)** | Walkthrough of every dashboard view (`/`, `/dag`, `/task/{id}`, `/agents`, `/memory`, `/report`, `/paper`, `/analytics`) and live human-in-the-loop steering workflows. |
 | **[Reports & Paper Author](docs/paper.md)** | `erebor publish` vs. `erebor paper`, the 4-stage agentic paper loop, KG/ChromaDB grounding, and arXiv/DOI citation auditing. |
-| **[Memory & Knowledge Graph](docs/memory.md)** | Verified-only semantic memory (ChromaDB), typed KG ontology, ranked OR-matching, and node provenance preservation. |
+| **[Memory & Knowledge Graph](docs/memory.md)** | Verified-only semantic memory (ChromaDB), typed KG ontology, canonical normalization, ranked OR-matching, and node provenance preservation. |
 | **[Multi-Machine Deployment](docs/deployment.md)** | Zero-shared-disk remote worker pools over LAN/VPN/Tailscale, recursive MCP artefact staging, inline skill syncing, and safe restarts. |
 | **[MCP Protocol Reference](docs/mcp-api.md)** | Complete reference for all Streamable HTTP MCP tools, `erebor://*` resources, and Python client usage. |
 | **[Developer Guide](docs/developer.md)** | Development setup, running `pytest`, codebase layout, state-machine & TOML conventions, and extending Erebor with custom tools and skills. |
