@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>An autonomous, multi-agent research factory </strong><br/>
-  Decompose open research questions into verified task DAGs, run sandboxed experiments, and compile citation-audited research papers.
+  Decompose research problems into verified task DAGs, run sandboxed experiments, and compile citation-audited research papers.
 </p>
 
 <p align="center">
@@ -41,35 +41,41 @@ To seek our pale enchanted gold.
 
 Most AI research tools run a single prompt or a shallow linear loop that produces unverified summaries. **Erebor operates like a factory for original research**:
 
-- **Grounded DAG-Driven Orchestration:** An independent **orchestrator** decomposes an open question into a dependency DAG (`depends_on`), vets proposed tasks, verifies every deliverable against ground-truth container logs and the Knowledge Graph, and **only expands `verified` findings** (bounded by true DAG depth and `max_decomposition_tasks`).
-
+- **Grounded DAG-Driven Orchestration:** An independent **orchestrator**:
+   - decomposes a research goal into a dependency DAG, using the provided queue.
+   - Manages tasks in the queue.
+   - Vets proposed agentic tasks 
+   - Verifies every agent-completed task.
   <p align="center">
     <img src="assets/DAG_dashboards.png" alt="Erebor Task Dependency DAG" width="900"/>
     <br/>
     <em>Interactive Task Dependency DAG (<code>/dag</code>): layered by depth from roots with state coloring and click-to-inspect sidebar.</em>
   </p>
 
-- **Verified-Only Memory & Knowledge Graph:** Drafts are **never** blindly indexed. Only tasks that pass the orchestrator's verification gate are embedded into ChromaDB (`search_context`) and extracted into the typed SQLite Research Knowledge Graph (`query_graph` — canonical `Symbol`, `Theorem`, `Algorithm`, `Assumption`, `Experiment`, and `Citation` entities with 1-hop typed relations).
-
+- **Verified-Only Memory & Knowledge Graph:** Completed tasks are
+   - Added to a shared database
+   - Embedded into ChromaDB and 
+   - Extracted entities and relations are entered into a Knowledge Graph.
   <table>
     <tr>
       <td align="center" width="50%">
         <img src="assets/semantic_search.png" alt="Erebor Semantic Search"/>
         <br/>
-        <em>Semantic Search (<code>/memory</code>): query verified ChromaDB chunks with similarity scores and highlighted matches.</em>
+        <em>Semantic Search (<code>/memory</code>)</em>
       </td>
       <td align="center" width="50%">
         <img src="assets/kg_search.png" alt="Erebor Research Knowledge Graph"/>
         <br/>
-        <em>Research Knowledge Graph (<code>/memory?tab=graph</code>): force-directed entity graph with neighborhood isolation and Node Inspector.</em>
+        <em>Research Knowledge Graph (<code>/memory?tab=graph</code>)</em>
       </td>
     </tr>
   </table>
-
-- **Human-in-the-Loop Steering:** Run completely hands-off under `[budget]` caps, or steer live from the web dashboard — inspect the interactive `/dag`, **Requeue**, edit, or reprioritize any task, propose new tasks, or respond to **Awaiting Steering** prompts by asking the orchestrator to generate `N` more tasks or publish immediately.
-- **Zero-Shared-Disk, Multi-Machine Scaling:** Scale horizontally on one machine (`erebor agent -n 8`) or across remote machines over Streamable HTTP MCP. Workers automatically stage parent artefacts, recursively upload outputs, inherit custom `.md` skills inline, and route different LLMs by task difficulty (`easy` / `medium` / `hard`).
-- **Stateless Podman Sandboxing:** Every agent-generated Python script runs in a fresh, network-isolated **Podman** container (`--network=none`, `--memory=512m`, `--cpus=1`) with parent task artefacts mounted read-only at `/work/parents/task-<pid>` — never on the host.
-- **End-to-End Publication Pipeline:** Compiles a structured Markdown **Final Report** (`/report`) and runs a multi-turn, arXiv/DOI citation-audited **Agentic Paper Author** (`/paper` or `erebor paper`).
+- **Human-in-the-Loop Steering:** Run completely hands-off, or steer live from the web dashboard — inspect the interactive `/dag`, **Requeue**, edit, or propose new tasks.
+- **Scaling:** 
+   - Scale horizontally on one machine (`erebor agent -n 8`)
+   - Scale across remote machines over http. Workers automatically stage parent artefacts, recursively upload outputs, inherit custom `.md` skills inline, and route different LLMs by task difficulty (`easy` / `medium` / `hard`).
+- **Stateless Podman Sandboxing:** All agent-generated code runs in a fresh, network-isolated **Podman** container with parent task artefacts mounted — never on the host.
+- **End-to-End Publication Pipeline:** Compiles a structured Markdown **Final Report** (`/report`) and runs a multi-turn, arXiv/DOI citation-audited **Agentic Paper** (`/paper`).
 - **Live Cost, Budget & Run Analytics:** Track real-time token and USD spend against `[budget]` caps, verification pass & 1st-pass rates, throughput (`verified/hr`), productive vs. failed spend, cost breakdowns by model, agent role, and difficulty tier, and slow/stuck task detection on `/usage` and `/analytics`.
 
   <p align="center">
@@ -78,47 +84,31 @@ Most AI research tools run a single prompt or a shallow linear loop that produce
     <em>Run Analytics (<code>/analytics</code>): verification pass rates, throughput, cost breakdowns, and difficulty mix.</em>
   </p>
 
-<p align="center">
-  <img src="assets/queue_dashboard.png" alt="Erebor Queue Dashboard" width="900"/>
-  <br/>
-  <em>Queue control room (<code>/</code>): run progress, steering banner, state/difficulty filters, and dependency tracking.</em>
-</p>
+- **Priority Task Queue:**
+   - Dependency-aware scheduling with priority ordering and automatic lease recovery if a worker disconnects.
+   - Right-hand **Controls** panel to **Start**, soft-**Pause** (active tasks finish & verify while new claims hold), **Stop**, or **Publish Report** at any time.
+   - Instant filtering by state, difficulty, agent role, and search, plus live progress tracking and `+ Propose Task` mid-run injection.
 
+  <p align="center">
+    <img src="assets/queue_dashboard.png" alt="Erebor Queue Dashboard" width="900"/>
+    <br/>
+    <em>Queue control room (<code>/</code>): run progress, Controls panel, state/difficulty filters, and dependency tracking.</em>
+  </p>
 ---
 
 ## Architecture
 
 Erebor separates **state**, **orchestration**, and **execution** into three independent processes communicating strictly over **MCP (Streamable HTTP)** — with **zero shared disk** required:
 
-```mermaid
-flowchart LR
-    subgraph Daemon["erebor daemon (Single Source of Truth, Restartable)"]
-        DB[(SQLite WAL<br/>Tasks · DAG · KG · Usage)]
-        VS[(ChromaDB<br/>Verified Memory)]
-        MCP["MCP Server<br/>:8000/mcp"]
-        UI["FastAPI Dashboard<br/>:8080"]
-        MCP --- DB
-        MCP --- VS
-        UI --- DB
-        UI --- VS
-    end
-
-    Orch["erebor orchestrator<br/>Decompose · Verify · Grounded Expand · Steer"]
-    W1["erebor agent -n N<br/>Local & Remote Worker Pools"]
-    Pod["Stateless Podman Sandbox<br/>Network-Isolated Python 3.12"]
-    CLI["erebor CLI / Browser<br/>status · budget · paper"]
-
-    Orch <-->|MCP HTTP| MCP
-    W1 <-->|MCP HTTP| MCP
-    W1 -->|execute tool| Pod
-    CLI <-->|MCP / HTTP| Daemon
-```
+<p align="center">
+  <img src="assets/architecture.svg" alt="Erebor Architecture: Daemon, Orchestrator, Workers, and Podman Sandbox" width="900"/>
+</p>
 
 | Process | Role | Owns |
 | --- | --- | --- |
-| **`erebor daemon`** | Central control plane & persistent state | `erebor.db`, `vector_store/`, `artefacts/`, `[budget]`, `[pricing.*]`, `[podman]`, MCP server (`:8000/mcp`), FastAPI dashboard (`:8080`) |
-| **`erebor orchestrator`** | Research lead (never spawns workers) | DAG decomposition & grounded expansion, concurrent verification, failure rewrites & DAG rewiring, `[[agent_types]]` definitions |
-| **`erebor agent [-n N]`** | Horizontally scalable execution workers | Claiming dependency-ready tasks, per-difficulty LLM routing, native tool loops, Podman execution, MCP artefact staging/upload |
+| **`daemon`** | Central control plane | Serves MCP server |
+| **`orchestrator`** | Research lead  | Decomposes research questions, Creates tasks, Manages queue, verifies of completed tasks, rewrites failed tasks |
+| **`agent`** | Research workers | Claims tasks, Routes to LLM, Runs tools, Runs Podman sandbox, Uploads completed artefacts.  |
 
 ---
 
@@ -271,6 +261,7 @@ Served by the daemon at `http://127.0.0.1:8080` (dark/light theme, configurable 
 | Guide | What It Covers |
 | --- | --- |
 | **[Daemon Guide](docs/daemon.md)** | `erebor.toml` architecture, run directory layout, SQLite state machine, crash recovery, and CLI control commands. |
+| **[Task Queue & Scheduling](docs/queue.md)** | Priority DAG queue, task state machine, dependency gating, lease TTL & crash recovery, soft-pause lifecycle, and requeue/escalation semantics. |
 | **[Orchestrator Guide](docs/orchestrator.md)** | Research-lead philosophy, `orchestrator.toml` & `[[agent_types]]`, grounded DAG expansion & depth caps, KG-grounded verification, failure rewrites, `--reset-running`, and human-in-the-loop steering. |
 | **[Worker Guide](docs/workers.md)** | Scaling local (`-n N`) and remote workers, `agent.toml`, per-difficulty LLM routing, role/difficulty-pinned pools, built-in & custom HTTP tools, reusable skills, runtime guardrails, and Podman sandboxing. |
 | **[Configuration & Recipes](docs/configuration.md)** | Unified reference for `erebor.toml`, `orchestrator.toml`, `agent.toml`, and `problem.toml`, config syncing rules, and provider recipes (OpenAI, OpenRouter, local vLLM/Ollama). |

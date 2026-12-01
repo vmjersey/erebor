@@ -54,23 +54,28 @@ src/erebor/
 ├── orchestrator.py     # DAG decomposition, grounded expansion, concurrent verification & steering
 ├── agent_loop.py       # Worker harness, native tool loop, lease renewal & MCP artefact staging
 ├── agents.py           # LLM-facing OpenAI tool schema builder (`spec_for`)
-├── skills.py           # Built-in, inline, and file-backed prompt skills (`load_skills`)
+├── skills/
+│   ├── __init__.py     # Auto-discovers `*.md` built-ins & resolves inline/file-backed skills (`load_skills`)
+│   └── *.md            # Built-in Markdown skill files (proof_sanity_check, prior_context_check, etc.)
 ├── llm.py              # OpenAI-compatible LLM/embedding clients & persistent Budget tracker
 ├── podman_runner.py    # Stateless Podman container runner (`--network=none`)
 ├── paper.py            # 4-stage agentic paper author & arXiv/DOI citation auditor
 ├── logging.py          # App logger, stderr console tee & JSONL state-transition AuditLog
 ├── prompts/
-│   ├── agent.py        # Universal worker system prompt (`AGENT_SYSTEM`)
-│   └── orchestrator.py # Director/verifier/rewriter/completion/report system prompts
+│   ├── __init__.py     # Re-exports all centralized prompt constants
+│   ├── agent.py        # Universal worker system prompt & turn/nudge/gate/finalization prompts
+│   ├── orchestrator.py # Director/verifier/rewriter/completion/report system prompts
+│   ├── kg.py           # Knowledge Graph extraction system prompt
+│   ├── paper.py        # Paper Author system & stage prompts
+│   └── skills.py       # Backwards-compatible re-export of `BUILTIN_SKILLS`
 ├── store/
 │   ├── db.py           # SQLite WAL state machine, DAG queries, KG CRUD & ranked OR-search
-│   ├── kg.py           # Typed Research Knowledge Graph LLM/heuristic extractor
+│   ├── kg.py           # Typed Research Knowledge Graph LLM/heuristic extractor & normalizer
 │   └── vectors.py      # Embedded ChromaDB vector store with paragraph-aligned chunking
 ├── tools/
 │   ├── __init__.py     # Built-in tool registry (`BUILTIN_TOOLS`) & HTTP schema builder
 │   ├── _http.py        # Shared HTTP GET helper, UA & output truncation
-│   ├── arxiv.py        # arXiv Atom API search (`arxiv_search`)
-│   ├── fetch_arxiv.py  # Full-text ar5iv HTML + PDF fallback (`fetch_arxiv`)
+│   ├── arxiv.py        # arXiv Atom API search (`arxiv_search`) & ar5iv HTML/PDF fetch (`fetch_arxiv`)
 │   ├── web_search.py   # DuckDuckGo HTML + Bing fallback (`web_search`)
 │   ├── execute.py      # Podman Python execution wrapper (`execute`)
 │   ├── readwrite.py    # Workdir-scoped `read` / `write` with read-only parent mounts
@@ -113,7 +118,7 @@ Add a `[tools.<name>]` block to `agent.toml` with `type = "http"`, `url`, `metho
 
 ### Adding a Reusable Skill
 - **File-backed (no code changes):** Create a `.md` file and reference its path in `skills = [...]` on an `[[agent_types]]` entry in `orchestrator.toml`. The orchestrator reads and embeds its contents inline when publishing `agent_types` to the daemon, so remote workers receive it automatically.
-- **Built-in:** Add an entry to `BUILTIN_SKILLS` in [`src/erebor/skills.py`](../src/erebor/skills.py).
+- **Built-in:** Drop a new `<name>.md` file into [`src/erebor/skills/`](../src/erebor/skills/) — it is automatically discovered by filename stem into `BUILTIN_SKILLS` with no Python edits required.
 
 ---
 

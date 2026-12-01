@@ -160,7 +160,7 @@ Opened with `PRAGMA journal_mode=WAL` and `PRAGMA foreign_keys=ON` behind a re-e
 - `artefacts` — Registered files stored under `artefacts/task-<id>/` (`result.md`, `partial_result.md`, `main.py`, `last_execute.log`, plots, etc.).
 - `agents` — Registered worker harnesses and orchestrator (`uid` unique key, `name`, `agent_type`, `status`, `pid`, `workdir`, `hostname`, `last_seen`, `status_message`).
 - `orchestrator_activity` — Rolling 500-line orchestrator liveness & action log.
-- `run_state` — Key-value store for `question`, `status` (`idle|running|answered|ended|budget_exhausted`), `final_report`, `final_paper`, `started_at`, and published `agent_types`.
+- `run_state` — Key-value store for `question`, `status` (`idle|running|paused|answered|ended|budget_exhausted`), `final_report`, `final_paper`, `started_at`, and published `agent_types`.
 - `counters` & `task_usage` — Persistent global, per-model, and per-task token/cost accounting (survives daemon restarts).
 - `embeddings` — Tracks ChromaDB IDs per verified task.
 - `kg_nodes` & `kg_edges` — Typed Research Knowledge Graph (`Symbol`, `Theorem`, `Algorithm`, `Assumption`, `Experiment`, `Citation` and relations `DEFINES`, `USES_SYMBOL`, `ASSUMES`, `PROVES`, `IMPLEMENTS`, `BENCHMARKS`, `CITES`, `CONTRADICTS`).
@@ -178,6 +178,7 @@ removed ◀──────┴──┴────────┴────
 
 - **Terminal states for dependency satisfaction:** `verified`, `removed`, `failed`. A queued task is **ready** only when all `depends_on` parents are `verified` (tasks blocked behind a `failed`/`removed` parent are flagged `unsatisfiable` / `never runs`).
 - **Audit log (`audit.jsonl`):** Every task state transition is appended as a JSONL record `{ts, actor, task_id, from, to, detail}`.
+- See the **[Task Queue & Scheduling Guide](queue.md)** for full details on priority claiming, worker specialization filters, lease TTL/renewal, soft-pause lifecycle, and requeue/escalation semantics.
 
 ### 2. Verified-Only Semantic Memory (`src/erebor/store/vectors.py`)
 
@@ -230,15 +231,14 @@ Before opening the MCP server and dashboard, the daemon runs a deterministic rec
 
 | Route | Purpose |
 | --- | --- |
-| `/` | **Queue:** Run progress banner (with **Awaiting Steering** controls when paused), clickable state/difficulty sidebar with hover definitions, search (`#id`/title/desc), state/agent/difficulty/sort filters, `+ Propose Task` drawer, and task table with `Blocked by` links |
+| `/` | **Queue:** Run progress banner (with **Awaiting Steering** controls), right-hand **Controls** panel (**Start**, soft-**Pause**, **Stop**, **Publish Report**), clickable state/difficulty sidebar with hover definitions, search (`#id`/title/desc), state/agent/difficulty/sort filters, `+ Propose Task` drawer, and task table with `Blocked by` links (`/run` redirects here) |
 | `/dag` | **DAG Visualizer:** Interactive layered `<canvas>` view of the task dependency graph (depth from roots, state-colored nodes, directed `depends_on` edges, pan/zoom/fit, and click-to-inspect sidebar backed by `/dag/api`) |
 | `/task/{id}` | **Task Drill-Down:** Full metadata, collapsible **Manage Task** drawer (priority, description, **Requeue Task**, End), Result with copy button, per-task Usage, live SSE **Activity** & **Raw transcript** streams (`/task/{id}/stream`), Review history, and Artefacts viewer/downloader |
 | `/agents` | **Agents:** KPI summary strip (`Total`, `Working`, `Idle`, `Active Leases`), `All`/`Working`/`Idle` filter, and live worker cards showing current task, elapsed time, lease countdown, model/token/cost, latest activity step + mini-feed, or last completed task |
 | `/orchestrator` | **Orchestrator:** Liveness status (`active`/`stuck`), heartbeat age, current action, and live polling activity log (`/orchestrator/api`) |
 | `/memory` | **Verified Memory Explorer:** Two tabs — **Semantic Search** (live ChromaDB queries with similarity % bars, cosine distance, agent/cutoff filters, keyword highlights, and `/memory/api`) and **Knowledge Graph** (interactive force-directed `<canvas>` plot with drag/pan/zoom, hover neighborhood isolation, kind toggles, live Node Inspector, entity cards, `/memory/kg/api`, and `/memory/kg/graph`) |
-| `/run`, `/report`, `/paper` | Run controls (`Publish report`, `End run`, and **Generate more tasks** steering control via `/expand-tasks`), rendered Markdown report/paper views, downloads (`/report/download`, `/paper/download`), and live background agentic paper generation (`/create-paper`, `/paper/api`) |
-| `/usage` | KPI cards with `[budget]` cap gauges, SVG **Cost Share by Model** donut chart, and `By model` / `By task` tables |
-| `/analytics` | Verification pass rate, 1st-pass rate, throughput/duration, cost per verified task, productive vs failed spend, SVG **Task State Distribution** and **Cost by Agent Type** charts, difficulty mix bar, slow/stuck task detector, and recent retries/issues |
+| `/report`, `/paper` | **Report & Paper:** Unified **Report** nav tab with **Final Report** (`/report`) and **Research Paper** (`/paper`) sub-tabs, rendered Markdown views, downloads (`/report/download`, `/paper/download`), and live background agentic paper generation (`/create-paper`, `/paper/api`) |
+| `/analytics` | **Analytics & Usage:** Unified spend and diagnostics page (`/usage` redirects here) — token/USD KPI cards with `[budget]` cap gauges, SVG **Cost Share by Model**, **Task State Distribution**, and **Cost by Agent Type** donuts, `By model` / `By task` tables, verification pass & 1st-pass rates, throughput/duration, difficulty mix bar, slow/stuck task detector, and recent retries/issues |
 | `/health` | JSON health check (`{"ok": true}`) |
 
 ---
@@ -248,4 +248,4 @@ Before opening the MCP server and dashboard, the daemon runs a deterministic rec
 - **DB created in the wrong folder:** Remember `sqlite_path`, `artefacts_path`, and `vector_db.path` resolve relative to `cwd`. Always `cd` into your run's queue directory before running `erebor daemon --config ../configs/erebor.toml`.
 - **ChromaDB search returns 0 hits:** Check `[embeddings].api_key` in `erebor.toml` and verify tasks have reached `verified` (unverified tasks are never embedded). Use `/memory` with `Max dist = All (<= 2.00)` to inspect raw cosine distances.
 - **Knowledge Graph empty:** Ensure `[llm].api_key` is set in `erebor.toml` (otherwise only deterministic `arXiv:` citations are extracted) and check `daemon.log` for `verify_task: kg indexed`.
-- **Run halted with `budget_exhausted`:** Inspect `erebor budget` or `/usage`; raise `[budget].max_tokens` / `max_money` in `erebor.toml` and restart if you want to continue.
+- **Run halted with `budget_exhausted`:** Inspect `erebor budget` or `/analytics`; raise `[budget].max_tokens` / `max_money` in `erebor.toml` and restart if you want to continue.

@@ -74,6 +74,7 @@ All tool responses are JSON-encoded strings.
 | `set_priority` | `task_id`, `priority` | Updates a task's numeric priority. |
 | `edit_task_description` | `task_id`, `description` | Updates a task's description. |
 | `start_run` | `question` | Sets the research question and marks run `running`. |
+| `pause_run` | `reason=""` | Soft-pauses a `running` run (`paused`), blocking new task claims while active tasks finish and recording `reason` in the audit log. |
 | `publish_report` | `markdown` | Saves `final_report` and marks run `answered`. |
 | `finalize_report` | *(none)* | Deterministically compiles `final_report` from all `verified` tasks and marks run `answered`. |
 | `create_paper` | *(none)* | Runs `generate_research_paper()` (falling back to verified tasks if no report is published yet) and saves `final_paper`. |

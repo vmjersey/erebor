@@ -21,7 +21,7 @@ erebor paper
 > If `erebor paper` (or `/create-paper` on the dashboard) is called before a final report is published, Erebor automatically synthesizes a working report from all currently `verified` tasks.
 
 ### Via Dashboard
-- **`/run` or `/report`:** Click **Publish report** or **Create research paper**.
+- **Dashboard (`/` or `/report`):** Click **Publish Report** in the Queue **Controls** panel, or open the **Report** tab (`/report` & `/paper` sub-tabs) and click **Create research paper**.
 - **`/paper`:** Displays live stage-by-stage progress (`set_outline`, `write_section`, `query_graph`, `audit_manuscript`, etc.), renders live HTML previews as sections are completed, and provides **Download Paper (.md)** and **Re-generate paper**.
 
 ---

@@ -108,14 +108,14 @@ When `Orchestrator.run_forever()` connects to the daemon:
 
 ## Tick Loop Phases
 
-Every `poll_interval` seconds, `_tick()` reads `erebor://run` and `erebor://tasks` (lean view) and executes five phases:
+Every `poll_interval` seconds, `_tick()` reads `erebor://run` and `erebor://tasks` (lean view), periodically reclaims any expired `running` worker leases (`requeue_running_tasks(force=False)` every 15s, both while `running` and while `paused`), and executes five phases (when `paused`, it continues verifying `completed` tasks while holding decomposition, vetting, and completion transitions):
 
 ### 1. Decomposition & Iterative DAG Expansion (`_create_work`, `_expand_work`)
-- **Initial decomposition:** Once per research question (if no active tasks exist), calls `DECOMPOSE_SYSTEM` to produce up to `max_decomposition_per_call` sub-tasks in strict pipe-delimited format:
+- **Initial decomposition:** Once per research question (if no active tasks exist), injects the actual configured `[[agent_types]]` and tool lists (`_configured_roles_block()`) and calls `DECOMPOSE_SYSTEM` to produce up to `max_decomposition_per_call` sub-tasks in strict pipe-delimited format:
   ```text
   TYPE | DIFFICULTY | TITLE | description | depends_on: #k
   ```
-  Intra-batch `#k` references are rewritten to real database task IDs and wired via `add_dependencies`.
+  Intra-batch `#k` references are rewritten to real database task IDs and wired via `add_dependencies`. Computational/validation tasks (scripts, simulations, unit tests, benchmarks) emitted with a non-executing role are automatically promoted to `code` when `code` is in the allowed role pool.
 - **Grounded iterative expansion:** While `len(tasks) < max_decomposition_tasks` (and early-stop has not triggered), picks one unexpanded **`verified`** task (`children_generated == 0` and `dag_depth < max_decomposition_depth`, where `dag_depth` is measured from root tasks in `task_dependencies`), fetches its full payload via `get_task_detail`, queries the **Knowledge Graph** (`query_graph`) for canonical entities and `CONTRADICTS` gaps, and calls `EXPAND_SYSTEM` with existing task titles (to prevent duplicates) and current vs. target `[difficulty]` counts. When a human clicks **Generate more tasks** in the dashboard, the orchestrator fulfills that `expand_request` quota even if `max_decomposition_tasks` or early-stop was reached.
 - **No forced difficulty downgrading:** Every task keeps the `easy`/`medium`/`hard` difficulty chosen by the LLM.
 - **Routing discipline:** `AGENT_CAPABILITIES` enforces tool boundaries (e.g., never assigning Monte Carlo simulations or measured-runtime tasks to `research`, which lacks `execute`, and framing `planner` proofs as *"derive and prove, or falsify with a counterexample and prove the sharpest corrected version"*).

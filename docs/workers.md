@@ -29,7 +29,7 @@ flowchart TD
     Gate -- YES --> Final --> Submit --> Claim
 ```
 
-**Source modules:** `src/erebor/agent_loop.py`, `src/erebor/agents.py`, `src/erebor/skills.py`, `src/erebor/podman_runner.py`, `src/erebor/tools/`, `src/erebor/prompts/agent.py`, `src/erebor/cli.py`.
+**Source modules:** `src/erebor/agent_loop.py`, `src/erebor/agents.py`, `src/erebor/skills/`, `src/erebor/podman_runner.py`, `src/erebor/tools/`, `src/erebor/prompts/agent.py`, `src/erebor/cli.py`.
 
 ---
 
@@ -164,7 +164,7 @@ On `register_agent` (and refreshed on `claim_task`), workers automatically inher
 | Tool | Implementation | Purpose |
 | --- | --- | --- |
 | `arxiv_search` | `tools/arxiv.py` | Search arXiv API by title/abstract |
-| `fetch_arxiv` | `tools/fetch_arxiv.py` | Fetch full arXiv paper text via ar5iv HTML with automatic PDF parse fallback (`pypdf`), with optional `query` excerpting |
+| `fetch_arxiv` | `tools/arxiv.py` | Fetch full arXiv paper text via ar5iv HTML with automatic PDF parse fallback (`pypdf`), with optional `query` excerpting |
 | `web_search` | `tools/web_search.py` | DuckDuckGo web search returning titles, URLs, and snippets |
 | `execute` | `tools/execute.py` | Run Python code inside an isolated Podman container; captures stdout/stderr/exit code and saves `last_execute.log` |
 | `read` | `tools/readwrite.py` | Read files from the task's workdir (`artefacts/task-<id>`) or read-only parent artefacts via `/work/parents/task-<pid>/<filename>` |
@@ -189,16 +189,16 @@ params = [
 
 Supported parameter locations: `in = "query" | "path" | "header"`.
 
-### Built-In Prompt Skills (`src/erebor/skills.py`)
+### Built-In Prompt Skills (`src/erebor/skills/*.md`)
 
-Attached to agent types via `skills = [...]` (accepts built-in names or relative/absolute `.md` file paths):
+Attached to agent types via `skills = [...]` (accepts built-in `.md` filenames without extension, or relative/absolute custom `.md` file paths):
 
 | Skill | What it enforces |
 | --- | --- |
 | `prior_context_check` | Call `query_graph` and `search_context` first to align canonical symbols, assumptions, and notation |
-| `proof_sanity_check` | Batch 1–3 Python sanity scripts with loud `assert`s, Falsify-First rule for false conjectures, causality checks, and no contradicting stdout |
-| `exact_theorem_verification` | Verify verbatim theorem statements, constants, and polarity ($\alpha$ vs $1-\alpha$, $\le$ vs $\ge$) via `fetch_arxiv` + `query_graph` |
-| `code_rigor_check` | `read` parent modules before importing, zero stubbing/hardcoded `0.0`s, compact stdout (`< 2,500` chars), verbatim pass/fail reporting |
+| `proof_sanity_check` | Batch 1–3 Python sanity scripts with loud `assert`s, Falsify-First rule for false conjectures, causality/information-leakage checks, and no contradicting stdout |
+| `exact_theorem_verification` | Verify verbatim theorem statements, constants, and polarity/sign/normalization conventions via `fetch_arxiv` + `query_graph` |
+| `code_rigor_check` | Stateless Podman `pip list`, `read` parent modules before importing, no consecutive `write`s without `execute`, zero stubbing, compact stdout (`< 2,500` chars), verbatim final code + stdout |
 | `adversarial_boundary_audit` | 5-point pre-submission checklist: degenerate/extreme inputs, base case & causality, sign/direction/monotonicity, domain/normalization invariants, and term-by-term scaling |
 
 ---

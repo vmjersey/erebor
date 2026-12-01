@@ -10,10 +10,11 @@ The Erebor daemon serves a built-in **FastAPI Web Dashboard** (default `http://1
 The primary control room for the active run:
 - **Run Progress Banner:** Shows run status (`running`, `paused`, `answered`, `ended`, `budget_exhausted`), research question, verified completion percentage, cumulative USD spend, and a segmented progress bar (`Verified`, `Running`, `Awaiting`, `Queued`, `Failed`).
 - **Awaiting Steering Banner:** Appears automatically when all active tasks finish and the orchestrator's completion check determines more work may be needed — lets you immediately **Generate N tasks** or **Publish report**.
-- **Right-Hand Controls Panel:** Dedicated **Start**, **Pause**, and **Stop** buttons for live run lifecycle control:
+- **Right-Hand Controls Panel:** Dedicated **Start**, **Pause**, **Stop**, and **Publish Report** buttons for live run lifecycle control:
   - **Start (`POST /run/start`):** Resumes a `paused` run or starts an `idle` run using the configured question.
   - **Pause (`POST /run/pause`):** Soft-pauses a `running` run — blocks new worker `claim_task` calls and holds new task generation/vetting while letting already-running tasks finish and allowing the orchestrator to continue verifying completed tasks.
   - **Stop (`POST /run/stop`):** Ends the run (`ended`) with a confirmation prompt, stopping further claiming and orchestration.
+  - **Publish Report (`POST /publish-report`):** Compiles and publishes the final report from verified tasks and redirects to `/report`.
 - **Clickable Sidebar:** Instant filters for every state (`All`, `In queue`, `Ready`, `Blocked`, `Running`, `Awaiting verification`, `Verified`, `Failed`, `Removed`) and difficulty (`Easy`, `Medium`, `Hard`), each with hover tooltip definitions.
 - **Search & Filters:** Filter by `#id`, title, or description text, agent role, state, difficulty, and sort order.
 - **`+ Propose Task` Drawer:** Inject a new research task mid-run into `proposed` state (vetted and queued by the orchestrator).
@@ -85,7 +86,7 @@ Unified observability and spend page (`/usage` redirects to `/analytics`):
 
 | Goal | How to Steer |
 | --- | --- |
-| **Orchestrator paused (`Awaiting Steering`)** | Click **Generate tasks** (enter `N`, e.g. `5` or `10`) on `/` or `/run` to let the orchestrator expand further, or click **Publish report** to finish immediately. |
+| **Orchestrator paused (`Awaiting Steering`)** | Click **Generate tasks** (enter `N`, e.g. `5` or `10`) on `/` to let the orchestrator expand further, or click **Publish report** to finish immediately. |
 | **Fix a weak or failed task** | Open `/task/{id}` → **Manage Task** → refine the description → click **Requeue Task**. |
 | **Inject a new idea mid-run** | Open `+ Propose Task` on `/` (the orchestrator vets and queues it on the next tick). |
 | **Prune a dead branch** | Click **End** on the task row or inside `/task/{id}` → **Manage Task**. |

@@ -53,11 +53,12 @@ timeout = 60
 ### Extraction & Provenance
 - On `verify_task`, the daemon runs a single `temperature=0.0` structured JSON extraction call via `erebor.toml`'s `[llm]` (up to 12 canonical nodes and 15 edges per task).
 - If no daemon `[llm].api_key` is configured (or the LLM call fails), `extract_kg_from_task` falls back to deterministic regex extraction of `arXiv:` citations.
-- **Provenance preservation:** Entities are deduplicated by `(norm_name, kind)`. When a later verified task references an already-defined entity, `upsert_kg_node` refreshes empty summaries while **preserving the original defining `source_task_id`**, preventing a later task's requeue from accidentally deleting an earlier task's canonical symbol.
+- **Canonical normalization & provenance preservation:** Entities are deduplicated by `(norm_name, kind)` using canonical normalization: `Citation` nodes deduplicate by `arxiv:<id>` (stripping `vN`) or `doi:<id>`, `Symbol` nodes unify Greek Unicode / LaTeX / ASCII aliases (`α` / `\alpha` / `alpha`, `ρ_t` / `rho_t`), and concept names unify CamelCase / snake_case / spacing. When a later verified task references an already-defined entity, `upsert_kg_node` refreshes empty summaries while **preserving the original defining `source_task_id`**, preventing a later task's requeue from accidentally deleting an earlier task's canonical symbol.
 
-### Ranked OR-Matching (`query_graph`)
+### Ranked OR-Matching & Compact Formatting (`query_graph`)
 - `query_kg(query, kind, limit)` tokenizes `query` on whitespace and performs **ranked OR-matching** across `name`, `summary`, and `metadata_json`.
-- Exact query matches in `name` (+6) and individual token matches in `name` (+3) are weighted higher than `summary`/`metadata` matches (+1), returning the highest-scoring entities with all 1-hop incoming and outgoing typed edges attached.
+- Exact query matches in `name` (+6) and individual token matches in `name` (+3) are weighted higher than `summary`/`metadata` matches (+1), returning the highest-scoring entities with 1-hop incoming and outgoing typed edges attached.
+- Worker harnesses format `query_graph` responses compactly (capping edges per node to 6 with `(+N more)` summaries and breaking cleanly on node boundaries within 4,000 chars) so hub nodes never truncate mid-JSON.
 
 ---
 

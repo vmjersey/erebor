@@ -1,13 +1,26 @@
-"""Reusable agent skills loaded into system prompts via `skills = [...]` in agent.toml."""
+"""Reusable agent skills loaded from Markdown files in `src/erebor/skills/` (or custom `.md` paths)."""
 from __future__ import annotations
 
 from pathlib import Path
 
-from .prompts.skills import BUILTIN_SKILLS
+_SKILLS_DIR = Path(__file__).resolve().parent
+
+
+def _load_builtin_skills() -> dict[str, str]:
+    skills: dict[str, str] = {}
+    for md in sorted(_SKILLS_DIR.glob("*.md")):
+        text = md.read_text(encoding="utf-8", errors="replace").strip()
+        if text:
+            skills[md.stem] = text
+    return skills
+
+
+BUILTIN_SKILLS: dict[str, str] = _load_builtin_skills()
 
 
 def load_skills(skill_refs: list, base_dir: str | Path | None = None) -> str:
-    """Resolve built-in skill names, inline skill dicts (`{name, content}`), or markdown file paths into a prompt block."""
+    """Resolve built-in skill names (`.md` files in `src/erebor/skills/`), inline skill dicts
+    (`{name, content}`), or custom markdown file paths into a prompt block."""
     if not skill_refs:
         return ""
     blocks: list[str] = []
@@ -30,7 +43,9 @@ def load_skills(skill_refs: list, base_dir: str | Path | None = None) -> str:
             continue
         p = Path(ref)
         if not p.is_absolute() and base is not None:
-            p = base / p
+            cand = base / p
+            if cand.is_file():
+                p = cand
         if p.is_file():
             text = p.read_text(encoding="utf-8", errors="replace").strip()
             if text:
