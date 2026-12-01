@@ -733,6 +733,26 @@ def test_dashboard_phase1_security_and_http_fixes(client):
     assert r_bad_stream.status_code == 400
 
 
+def test_create_paper_autowrites_paper_md_to_artefacts(tmp_path):
+    store = TaskStore(tmp_path / "p.db")
+    vectors = VectorStore(tmp_path / "vs")
+    art_dir = tmp_path / "art"
+    app = build_app(store, vectors, Budget(), artefacts_path=str(art_dir))
+    tc = TestClient(app)
+
+    store.start_run("Test auto-write question?")
+    t = store.add_task("Verified Finding", "d", "research", 10, "verified", "o")
+    store.set_result(t.id, "Concrete verified evidence for the paper.")
+    store.finalize_report()
+
+    resp = tc.post("/create-paper", follow_redirects=False)
+    assert resp.status_code == 303
+    paper_file = art_dir / "paper.md"
+    assert paper_file.is_file()
+    assert "Verified Finding" in paper_file.read_text(encoding="utf-8")
+
+
+
 
 
 

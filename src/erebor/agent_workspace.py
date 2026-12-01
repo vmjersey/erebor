@@ -145,11 +145,13 @@ class ToolDedupGuard:
         self.seen_queries: set[tuple[str, str]] = set()
         self.seen_writes: set[tuple[str, str]] = set()
         self.seen_reads: set[tuple[str, str]] = set()
+        self.seen_execs: set[tuple[str, str]] = set()
 
     def reset(self) -> None:
         self.seen_queries.clear()
         self.seen_writes.clear()
         self.seen_reads.clear()
+        self.seen_execs.clear()
 
     def check_and_record(self, tid: int, name: str, args: dict[str, Any]) -> str | None:
         """Return a guard message if the call is a duplicate/capped, else record it and return None."""
@@ -158,8 +160,7 @@ class ToolDedupGuard:
         if name == "read":
             return self._check_read(tid, args)
         if name == "execute":
-            self.seen_reads.clear()
-            return None
+            return self._check_execute(tid, args)
         if name in ("web_search", "arxiv_search"):
             return self._check_search(tid, name, args)
         if name == "fetch_arxiv":
@@ -186,6 +187,24 @@ class ToolDedupGuard:
             )
         self.seen_writes.add(key)
         self.seen_reads = {k for k in self.seen_reads if k[0] != w_path}
+        self.seen_execs.clear()
+        return None
+
+    def _check_execute(self, tid: int, args: dict[str, Any]) -> str | None:
+        code = str(args.get("code") or "").strip()
+        lang = str(args.get("language") or "python").strip().lower()
+        if code:
+            code_hash = hashlib.sha256(code.encode("utf-8", errors="replace")).hexdigest()[:16]
+            key = (lang, code_hash)
+            if key in self.seen_execs:
+                log.info("task #%s [dup_guard] blocked duplicate execute(%s, %d chars)", tid, lang, len(code))
+                return (
+                    "ALREADY EXECUTED: you already ran this exact code in this task and no workspace files "
+                    "changed since. Use the output already in context, modify your code/files first, "
+                    "or finalize your deliverable now."
+                )
+            self.seen_execs.add(key)
+        self.seen_reads.clear()
         return None
 
     def _check_read(self, tid: int, args: dict[str, Any]) -> str | None:

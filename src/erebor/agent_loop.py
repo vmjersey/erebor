@@ -630,7 +630,9 @@ class AgentHarness:
             done = done_resp.strip().upper().lstrip("*_ ")
             from_reasoning = bool(getattr(llm, "last_from_reasoning", False))
             await self._act(c, tid, "llm_done", f"completion check: '{done[:40]}' in {time.time()-t_gate:.1f}s")
-            if done.startswith("YES") or (from_reasoning and not done.startswith("NO")):
+            # Only reject when the gate explicitly answers NO (not when the model emits
+            # reasoning chatter or meta-commentary instead of a bare YES/NO).
+            if not re.match(r"^NO\b", done) or from_reasoning:
                 break
             gate_rejects += 1
             if not ran_inline:

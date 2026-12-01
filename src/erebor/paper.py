@@ -1055,3 +1055,17 @@ def generate_research_paper(
         on_progress=on_progress,
     )
     return loop.run()
+
+
+def write_paper_markdown(artefacts_path: str, paper_text: str) -> Path | None:
+    """Persist `paper_text` to `<artefacts_path>/paper.md` (best-effort; never raises)."""
+    if not (paper_text or "").strip():
+        return None
+    try:
+        dest = Path(artefacts_path) / "paper.md"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(paper_text, encoding="utf-8")
+        return dest
+    except OSError as exc:
+        log.warning("failed to write paper.md under %s: %s", artefacts_path, exc)
+        return None

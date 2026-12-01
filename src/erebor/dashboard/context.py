@@ -8,7 +8,7 @@ import threading
 from typing import Any
 
 from ..llm import Budget, LLMClient
-from ..paper import generate_research_paper
+from ..paper import generate_research_paper, write_paper_markdown
 from ..store.db import RunState, TaskStore
 from ..store.vectors import VectorStore
 
@@ -109,7 +109,9 @@ class PaperJobRunner:
                     on_progress=self.record_progress,
                 )
                 self._store.save_paper(paper_text)
-                self.record_progress("done", f"Research paper ready ({len(paper_text)} chars)")
+                saved_path = write_paper_markdown(self._artefacts_path, paper_text)
+                suffix = f" -> {saved_path}" if saved_path else ""
+                self.record_progress("done", f"Research paper ready ({len(paper_text)} chars{suffix})")
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
                     self._state["error"] = f"{type(exc).__name__}: {exc}"

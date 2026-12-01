@@ -485,7 +485,7 @@ class EreborServer:
 
         @s.tool(name="create_paper", description="Compile the final report into a publication-grade academic research paper.")
         def create_paper() -> str:
-            from .paper import generate_research_paper
+            from .paper import generate_research_paper, write_paper_markdown
 
             rs = self.store.get_run()
             report_text = rs.final_report or ""
@@ -504,7 +504,14 @@ class EreborServer:
                 artefacts_path=self.artefacts_path,
             )
             self.store.save_paper(paper_text)
-            return json.dumps({"ok": True, "paper_length": len(paper_text)})
+            saved_path = write_paper_markdown(self.artefacts_path, paper_text)
+            return json.dumps(
+                {
+                    "ok": True,
+                    "paper_length": len(paper_text),
+                    "paper_path": str(saved_path) if saved_path else None,
+                }
+            )
 
         @s.tool(name="get_task_detail", description="Full detail for a task: state, result, activity timeline, transcript, artefacts.")
         def get_task_detail(task_id: int) -> str:

@@ -684,6 +684,61 @@ def test_format_kg_response_caps_hub_edges_without_mid_json_truncation():
     assert "- [Algorithm] NexCP [task #13]: Weighted split conformal prediction" in text
 
 
+def test_tool_dedup_guard_blocks_duplicate_execute_until_write():
+    from erebor.agent_workspace import ToolDedupGuard
+
+    guard = ToolDedupGuard()
+    code = "print('benchmark ok')"
+    # First execute is allowed
+    assert guard.check_and_record(7, "execute", {"code": code}) is None
+    # Exact repeat without intervening file write is blocked
+    blocked = guard.check_and_record(7, "execute", {"code": code})
+    assert blocked is not None and "ALREADY EXECUTED" in blocked
+    # After a workspace file is written, re-executing the same command is allowed again
+    assert guard.check_and_record(7, "write", {"path": "bench.py", "content": "x = 1"}) is None
+    assert guard.check_and_record(7, "execute", {"code": code}) is None
+
+
+def test_completion_gate_accepts_non_no_chatter(tmp_path):
+    from erebor.config import AgentType, LLMConfig
+    from erebor.llm import ChatResult
+
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="test-key", model="test-model"),
+        max_loop_iterations=3,
+        agent_types=[AgentType(id="research", name="R", description="d", system_prompt="p", tools=["read"])],
+    )
+    h = AgentHarness(cfg, name="t", workdir=str(tmp_path / "gate-chatter"))
+    turns = 0
+
+    class FakeLLM:
+        last_finish_reason = "stop"
+        last_from_reasoning = False
+
+        def chat_tools(self, messages, tools, **_kw):
+            nonlocal turns
+            turns += 1
+            return ChatResult(content="Complete verified benchmark.", tool_calls=[])
+
+        def chat(self, messages, **_kw):
+            # Model emitted meta-chatter into content (from_reasoning=False) instead of bare YES/NO
+            return "WE NEED ANSWER EXACTLY ONE WORD. NEED AS..."
+
+    class FakeCL:
+        async def tool(self, *a, **k):
+            return "{}"
+
+    h.llm = FakeLLM()  # type: ignore[assignment]
+    task = {"id": 7, "title": "T7", "description": "Bench", "required_agent_type": "research", "difficulty": "medium"}
+    try:
+        out = asyncio.run(h._work(FakeCL(), task, 7, [], ""))
+        assert out == "Complete verified benchmark."
+        assert turns == 1
+    finally:
+        h.shutdown()
+
+
+
 
 
 
