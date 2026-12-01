@@ -301,11 +301,78 @@ def test_end_task_button_removes_task_without_ending_run(client):
     assert store.get_run().status == "ended"
 
 
+class _FakeLivePaperLLM:
+    """Minimal live-LLM stub for dashboard /create-paper tests."""
+
+    def __init__(self, body_marker: str = "VerifiedTask", *, fail: bool = False) -> None:
+        self._body_marker = body_marker
+        self._fail = fail
+        self._turn = 0
+
+    def has_live_api_key(self) -> bool:
+        return True
+
+    def chat_tools(self, _messages, _tools):
+        from erebor.llm import ChatResult, ChatToolCall
+
+        if self._fail:
+            raise RuntimeError("401 Unauthorized: invalid API key")
+        self._turn += 1
+        if self._turn == 1:
+            return ChatResult(
+                content="",
+                tool_calls=[
+                    ChatToolCall(
+                        id="c1",
+                        name="set_outline",
+                        arguments={
+                            "title": f"Paper on {self._body_marker}",
+                            "abstract": f"Abstract summarizing {self._body_marker}.",
+                            "sections": ["Introduction", "Conclusion"],
+                        },
+                    ),
+                    ChatToolCall(
+                        id="c2",
+                        name="write_section",
+                        arguments={"heading": "Introduction", "content": f"Evidence from {self._body_marker}."},
+                    ),
+                    ChatToolCall(
+                        id="c3",
+                        name="write_section",
+                        arguments={"heading": "Conclusion", "content": f"Conclusion for {self._body_marker}."},
+                    ),
+                    ChatToolCall(id="c4", name="finalize_paper", arguments={"summary_note": "done"}),
+                ],
+            )
+        return ChatResult(
+            content="",
+            tool_calls=[ChatToolCall(id="c5", name="finalize_paper", arguments={"summary_note": "verified"})],
+        )
+
+    def chat(self, _messages):
+        if self._fail:
+            raise RuntimeError("401 Unauthorized: invalid API key")
+        return f"Draft content for {self._body_marker}."
+
+
+def _wait_paper_done(tc: TestClient, timeout: float = 5.0) -> dict:
+    import time
+
+    deadline = time.time() + timeout
+    last: dict = {}
+    while time.time() < deadline:
+        last = tc.get("/paper/api").json()
+        if not last.get("running"):
+            return last
+        time.sleep(0.02)
+    return last
+
+
 def test_publish_report_and_artefact_endpoints(tmp_path):
     store = TaskStore(tmp_path / "t.db")
     vectors = VectorStore(tmp_path / "vs")
     art_dir = tmp_path / "art"
-    app = build_app(store, vectors, Budget(), artefacts_path=str(art_dir))
+    app = build_app(store, vectors, Budget(), artefacts_path=str(art_dir), llm=_FakeLivePaperLLM("VerifiedTask"))
     tc = TestClient(app)
 
     store.start_run("Does publish work?")
@@ -348,6 +415,8 @@ def test_publish_report_and_artefact_endpoints(tmp_path):
     r_create = tc.post("/create-paper", follow_redirects=False)
     assert r_create.status_code == 303
     assert r_create.headers["location"] == "/paper"
+    snap = _wait_paper_done(tc)
+    assert not snap.get("error")
 
     r_paper = tc.get("/paper")
     assert r_paper.status_code == 200
@@ -737,7 +806,7 @@ def test_create_paper_autowrites_paper_md_to_artefacts(tmp_path):
     store = TaskStore(tmp_path / "p.db")
     vectors = VectorStore(tmp_path / "vs")
     art_dir = tmp_path / "art"
-    app = build_app(store, vectors, Budget(), artefacts_path=str(art_dir))
+    app = build_app(store, vectors, Budget(), artefacts_path=str(art_dir), llm=_FakeLivePaperLLM("Verified Finding"))
     tc = TestClient(app)
 
     store.start_run("Test auto-write question?")
@@ -747,9 +816,51 @@ def test_create_paper_autowrites_paper_md_to_artefacts(tmp_path):
 
     resp = tc.post("/create-paper", follow_redirects=False)
     assert resp.status_code == 303
+    snap = _wait_paper_done(tc)
+    assert not snap.get("error")
     paper_file = art_dir / "paper.md"
     assert paper_file.is_file()
     assert "Verified Finding" in paper_file.read_text(encoding="utf-8")
+
+
+def test_create_paper_fails_without_verified_llm(tmp_path):
+    from erebor.config import LLMConfig
+    from erebor.llm import LLMClient
+
+    store = TaskStore(tmp_path / "nollm.db")
+    vectors = VectorStore(tmp_path / "vs")
+    art_dir = tmp_path / "art"
+    store.start_run("Question without LLM?")
+    t = store.add_task("Finding", "d", "research", 10, "verified", "o")
+    store.set_result(t.id, "Evidence.")
+    store.finalize_report()
+
+    # 1. No LLM configured on daemon -> 503, no paper written
+    tc_none = TestClient(build_app(store, vectors, Budget(), artefacts_path=str(art_dir), llm=None))
+    r1 = tc_none.post("/create-paper", follow_redirects=False)
+    assert r1.status_code == 503
+    assert "api_key" in r1.text.lower()
+    assert not store.get_run().final_paper
+    assert not (art_dir / "paper.md").exists()
+
+    # 2. LLM client with empty api_key -> 503, no paper written
+    empty_llm = LLMClient(LLMConfig(api_key="   "), Budget())
+    tc_empty = TestClient(build_app(store, vectors, Budget(), artefacts_path=str(art_dir), llm=empty_llm))
+    r2 = tc_empty.post("/create-paper", follow_redirects=False)
+    assert r2.status_code == 503
+    assert not store.get_run().final_paper
+    assert not (art_dir / "paper.md").exists()
+
+    # 3. LLM with failing/invalid API key -> error recorded, NO deterministic fallback written
+    tc_fail = TestClient(
+        build_app(store, vectors, Budget(), artefacts_path=str(art_dir), llm=_FakeLivePaperLLM(fail=True))
+    )
+    r3 = tc_fail.post("/create-paper", follow_redirects=False)
+    assert r3.status_code == 303
+    snap = _wait_paper_done(tc_fail)
+    assert snap.get("error") and "401 Unauthorized" in snap["error"]
+    assert not store.get_run().final_paper
+    assert not (art_dir / "paper.md").exists()
 
 
 

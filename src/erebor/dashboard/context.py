@@ -81,8 +81,19 @@ class PaperJobRunner:
                 report_text = self._store.format_report(tasks, question=rs.question)
         return report_text
 
+    def has_live_llm(self) -> bool:
+        if self._llm is None:
+            return False
+        if hasattr(self._llm, "has_live_api_key"):
+            return bool(self._llm.has_live_api_key())
+        return bool((getattr(getattr(self._llm, "config", None), "api_key", "") or "").strip())
+
     def start(self, rs: RunState, report_text: str) -> bool:
         """Start generation if not already running; returns True if launched."""
+        if not self.has_live_llm():
+            raise RuntimeError(
+                "No configured LLM API key on the daemon. Configure [llm] api_key in erebor.toml and restart the daemon."
+            )
         with self._lock:
             if self._state["running"]:
                 return False
@@ -90,11 +101,6 @@ class PaperJobRunner:
             self._state["error"] = None
             self._state["activity"] = []
 
-        has_live_llm = self._llm is not None and (
-            bool(self._llm.has_live_api_key())
-            if hasattr(self._llm, "has_live_api_key")
-            else bool(getattr(getattr(self._llm, "config", None), "api_key", ""))
-        )
         self.record_progress("start", "Starting agentic paper generation loop...")
 
         def _worker() -> None:
@@ -107,6 +113,7 @@ class PaperJobRunner:
                     vectors=self._vectors,
                     artefacts_path=self._artefacts_path,
                     on_progress=self.record_progress,
+                    require_llm=True,
                 )
                 self._store.save_paper(paper_text)
                 saved_path = write_paper_markdown(self._artefacts_path, paper_text)
@@ -120,10 +127,7 @@ class PaperJobRunner:
                 with self._lock:
                     self._state["running"] = False
 
-        if has_live_llm:
-            threading.Thread(target=_worker, daemon=True).start()
-        else:
-            _worker()
+        threading.Thread(target=_worker, daemon=True).start()
         return True
 
 

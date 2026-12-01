@@ -74,6 +74,11 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
 
     @router.post("/create-paper")
     def create_paper() -> RedirectResponse:
+        if not paper_runner.has_live_llm():
+            raise HTTPException(
+                status_code=503,
+                detail="No configured LLM API key on the daemon. Configure [llm] api_key in erebor.toml and restart the daemon.",
+            )
         rs = store.get_run()
         report_text = paper_runner.resolve_report_text(rs)
         if not report_text.strip():

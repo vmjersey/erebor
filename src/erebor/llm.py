@@ -320,7 +320,7 @@ class LLMClient:
         self._local.from_reasoning = bool(value)
 
     def has_live_api_key(self) -> bool:
-        return bool(self.config.api_key)
+        return bool((self.config.api_key or "").strip())
 
     def _require_client(self) -> OpenAI:
         if not self._client:
