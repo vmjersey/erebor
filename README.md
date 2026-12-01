@@ -10,7 +10,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/python-3.11%2B-blue?style=flat-square" alt="Python 3.11+"/>
   <img src="https://img.shields.io/badge/protocol-MCP%20Streamable%20HTTP-0284c7?style=flat-square" alt="MCP Streamable HTTP"/>
-  <img src="https://img.shields.io/badge/sandbox-Podman%20(network%3Dnone)-7c3aed?style=flat-square" alt="Podman Sandbox"/>
+  <img src="https://img.shields.io/badge/sandbox-Podman%20-7c3aed?style=flat-square" alt="Podman Sandbox"/>
   <img src="https://img.shields.io/badge/memory-SQLite%20KG%20%2B%20ChromaDB-16a34a?style=flat-square" alt="SQLite KG + ChromaDB"/>
   <img src="https://img.shields.io/badge/dashboard-FastAPI-0ea5e9?style=flat-square" alt="FastAPI Dashboard"/>
 </p>
@@ -42,45 +42,43 @@ Most AI research tools run a single prompt or a shallow linear loop that produce
   - Decomposes a research goal into a dependency DAG in the shared queue.
   - Manages queue progression, vets proposed tasks, and verifies every agent-completed task.
   - Expands only verified findings, bounded by true DAG depth.
-
   <p align="center">
     <img src="assets/DAG_dashboards.png" alt="Erebor Task Dependency DAG" width="900"/>
     <br/>
-    <em>Interactive Task Dependency DAG (<code>/dag</code>): layered by depth from roots with state coloring and click-to-inspect sidebar.</em>
+    <em>Interactive Task Dependency DAG</em>
   </p>
 
 - **Verified-Only Memory & Knowledge Graph** ([Memory & KG Guide](docs/memory.md)): Verified tasks are:
   - Stored in a shared SQLite database.
   - Embedded into ChromaDB (`search_context`).
   - Extracted into canonical entities and typed relations in the Research Knowledge Graph (`query_graph`).
-
   <table>
     <tr>
       <td align="center" width="50%">
         <img src="assets/semantic_search.png" alt="Erebor Semantic Search"/>
         <br/>
-        <em>Semantic Search (<code>/memory</code>)</em>
+        <em>Semantic Search</em>
       </td>
       <td align="center" width="50%">
         <img src="assets/kg_search.png" alt="Erebor Research Knowledge Graph"/>
         <br/>
-        <em>Research Knowledge Graph (<code>/memory?tab=graph</code>)</em>
+        <em>Research Knowledge Graph</em>
       </td>
     </tr>
   </table>
 
-- **Human-in-the-Loop Steering** ([Dashboard & Steering](docs/dashboard.md)): Run completely hands-off under `[budget]` caps, or steer live from the web dashboard — inspect `/dag`, **Requeue**, edit, or propose new tasks, and pause/resume on demand.
+- **Human-in-the-Loop Steering** ([Dashboard & Steering](docs/dashboard.md)): Run completely hands-off under `[budget]` caps, or steer live from the web dashboard, **Requeue**, edit, or propose new tasks, and pause/resume on demand.
 - **Horizontal & Multi-Machine Scaling** ([Worker Guide](docs/workers.md), [Multi-Machine Deployment](docs/deployment.md)):
   - Scale horizontally on one machine (`erebor agent -n 8`) or across remote machines over Streamable HTTP MCP with zero shared disk.
   - Route different LLMs by task difficulty (`easy` / `medium` / `hard`), specialize worker pools by role, and extend agents with custom HTTP tools and `.md` skills.
 - **Stateless Podman Sandboxing** ([Worker Guide](docs/workers.md)): All agent-generated code runs in a fresh, network-isolated **Podman** container (`--network=none`) with parent task artefacts mounted read-only — never on the host.
-- **End-to-End Publication Pipeline** ([Reports & Paper Author](docs/paper.md)): Compiles a structured Markdown **Final Report** (`/report`) and runs a multi-turn, arXiv/DOI citation-audited **Agentic Paper** (`/paper`).
-- **Live Cost, Budget & Run Analytics** ([Dashboard & Steering](docs/dashboard.md)): Track real-time token and USD spend against `[budget]` caps, verification pass & 1st-pass rates, throughput (`verified/hr`), cost breakdowns by model/role/difficulty, and slow/stuck task detection on `/analytics`.
+- **End-to-End Publication Pipeline** ([Reports & Paper Author](docs/paper.md)): Compiles a structured Markdown **Final Report** and runs a multi-turn.
+- **Live Cost, Budget & Analytics** ([Dashboard & Steering](docs/dashboard.md)): Track real-time token and USD spend against budget caps, verification pass & 1st-pass rates, throughput, cost breakdowns by model/role/difficulty, and slow/stuck task detection.
 
   <p align="center">
     <img src="assets/analytics_dashboard.png" alt="Erebor Analytics Dashboard" width="900"/>
     <br/>
-    <em>Run Analytics &amp; Usage (<code>/analytics</code>): budget gauges, verification pass rates, throughput, cost breakdowns, and difficulty mix.</em>
+    <em>Analytics</em>
   </p>
 
 - **Priority Task Queue & Live Control Room** ([Task Queue & Scheduling](docs/queue.md)):
@@ -90,7 +88,7 @@ Most AI research tools run a single prompt or a shallow linear loop that produce
   <p align="center">
     <img src="assets/queue_dashboard.png" alt="Erebor Queue Dashboard" width="900"/>
     <br/>
-    <em>Queue control room (<code>/</code>).</em>
+    <em>Queue control room</em>
   </p>
 
 ---
