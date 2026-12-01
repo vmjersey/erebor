@@ -198,3 +198,42 @@ def test_chat_stream_includes_stream_options_and_tracks_reasoning():
     assert client.last_from_reasoning is True
 
 
+def test_budget_merge_pricing_to_dict_and_thread_local_meta():
+    import threading
+
+    b = Budget(pricing={"local-model": (1.0, 2.0)})
+    b.merge_pricing({"local-model": {"input": 9.0, "output": 9.0}, "remote-dict": {"input": 0.5, "output": 1.5}, "remote-tuple": (0.2, 0.4)})
+    assert b.pricing["local-model"] == (1.0, 2.0)  # local override wins
+    assert b.pricing["remote-dict"] == (0.5, 1.5)
+    assert b.pricing["remote-tuple"] == (0.2, 0.4)
+
+    b.record(100, 50, 0.05, "m-big")
+    b.record(10, 5, 0.01, "m-small")
+    d = b.to_dict()
+    assert d["tokens_in"] == 110 and d["tokens_out"] == 55
+    assert [m["model"] for m in d["by_model"]] == ["m-big", "m-small"]
+
+    c_live = LLMClient(LLMConfig(api_key="sk-live"), b)
+    c_empty = LLMClient(LLMConfig(api_key=""), b)
+    assert c_live.has_live_api_key() is True
+    assert c_empty.has_live_api_key() is False
+
+    # Thread-local last_finish_reason / last_from_reasoning isolation
+    c_live.last_finish_reason = "stop"
+    c_live.last_from_reasoning = False
+    other: dict[str, object] = {}
+
+    def _worker():
+        other["initial"] = (c_live.last_finish_reason, c_live.last_from_reasoning)
+        c_live.last_finish_reason = "length"
+        c_live.last_from_reasoning = True
+
+    t = threading.Thread(target=_worker)
+    t.start()
+    t.join()
+    assert other["initial"] == ("", False)
+    assert c_live.last_finish_reason == "stop"
+    assert c_live.last_from_reasoning is False
+
+
+

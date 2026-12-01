@@ -254,4 +254,15 @@ def test_embeddings_api_key_falls_back_to_llm_api_key(tmp_path):
     assert cfg.embeddings.api_key == "sk-shared"
 
 
+def test_agent_types_missing_id_raises_contextual_value_error(tmp_path):
+    import pytest
+    from erebor.config import load_orchestrator_config
+
+    p = tmp_path / "orchestrator.toml"
+    p.write_text('[[agent_types]]\nname = "No ID"\n')
+    with pytest.raises(ValueError, match="missing required key 'id'"):
+        load_orchestrator_config(p)
+
+
+
 

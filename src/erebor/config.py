@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -223,56 +223,51 @@ def _server(raw: dict[str, Any] | None, default: ServerEndpoint) -> ServerEndpoi
     return ServerEndpoint(host=raw.get("host", default.host), port=raw.get("port", default.port))
 
 
-def _base(path: str | Path) -> Path:
+def _config_dir(path: str | Path) -> Path:
     return Path(path).resolve().parent
 
 
-def _resolve_runtime_path(p: str) -> str:
+def _resolve_runtime_path(raw_path: str) -> str:
     """Resolve a runtime path (DB, logs, artefacts, vector store) relative to cwd, not config dir."""
-    pth = Path(p).expanduser()
-    return str(pth if pth.is_absolute() else (Path.cwd() / pth).resolve())
+    resolved = Path(raw_path).expanduser()
+    return str(resolved if resolved.is_absolute() else (Path.cwd() / resolved).resolve())
 
 
-def load_erebor_config(path: str | Path) -> EreborConfig:
-    data = tomllib.loads(Path(path).read_text())
-    cfg = EreborConfig()
+def _parse_logging(raw_logging: dict[str, Any]) -> LoggingConfig:
+    return LoggingConfig(
+        file=_resolve_runtime_path(raw_logging["file"]) if raw_logging.get("file") else None,
+        level=raw_logging.get("level", "INFO"),
+        audit_path=_resolve_runtime_path(raw_logging.get("audit_path", "audit.jsonl")),
+    )
 
-    rel = _resolve_runtime_path
 
-    vdb = data.get("vector_db", {}) or {}
-    cfg.vector_db_path = rel(vdb.get("path", cfg.vector_db_path))
-    cfg.vector_chunk_chars = int(vdb.get("chunk_chars", cfg.vector_chunk_chars))
-    cfg.vector_chunk_overlap = int(vdb.get("chunk_overlap", cfg.vector_chunk_overlap))
-    cfg.vector_max_distance = float(vdb.get("max_distance", cfg.vector_max_distance))
-    cfg.sqlite_path = rel(data.get("sqlite_path", cfg.sqlite_path))
-    cfg.artefacts_path = rel(data.get("artefacts_path", cfg.artefacts_path))
+def _parse_difficulty_target(raw_diff: dict[str, Any], defaults: dict[str, int]) -> dict[str, int]:
+    return {
+        diff: max(0, int(raw_diff.get(diff, defaults[diff])))
+        for diff in TASK_DIFFICULTIES
+    }
 
-    if "llm" in data:
-        l = parse_llm(data["llm"])
-        cfg.llm = l
-    if "embeddings" in data:
-        e = data["embeddings"]
-        cfg.embeddings = EmbeddingsConfig(
-            api_key=e.get("api_key", cfg.embeddings.api_key),
-            base_url=e.get("base_url", cfg.embeddings.base_url),
-            model_name=e.get("model_name", cfg.embeddings.model_name),
-            timeout=float(e.get("timeout", cfg.embeddings.timeout)),
+
+def _parse_agent_types(raw_entries: Any, source_path: str | Path) -> list[AgentType]:
+    agent_types: list[AgentType] = []
+    for idx, raw in enumerate(raw_entries or []):
+        if not isinstance(raw, dict) or not str(raw.get("id", "")).strip():
+            raise ValueError(f"{source_path}: [[agent_types]] entry #{idx + 1} is missing required key 'id'")
+        agent_id = str(raw["id"]).strip()
+        agent_types.append(
+            AgentType(
+                id=agent_id,
+                name=raw.get("name", agent_id),
+                description=raw.get("description", ""),
+                system_prompt=raw.get("system_prompt", ""),
+                tools=list(raw.get("tools", [])),
+                skills=list(raw.get("skills", [])),
+            )
         )
-    if not cfg.embeddings.api_key and cfg.llm.api_key:
-        cfg.embeddings.api_key = cfg.llm.api_key
+    return agent_types
 
-    if "podman" in data:
-        cfg.podman = parse_podman(data["podman"])
 
-    if "budget" in data:
-        b = data["budget"]
-        cfg.budget = BudgetConfig(max_tokens=int(b.get("max_tokens", 0)), max_money=float(b.get("max_money", 0.0)))
-
-    if "pricing" in data:
-        cfg.pricing = parse_pricing(data["pricing"])
-
-    cfg.lease_ttl_seconds = float(data.get("lease_ttl_seconds", cfg.lease_ttl_seconds))
-    cfg.orchestrator_stale_seconds = float(data.get("orchestrator_stale_seconds", cfg.orchestrator_stale_seconds))
+def _apply_orchestration_fields(cfg: EreborConfig | OrchestratorConfig, data: dict[str, Any]) -> None:
     cfg.max_followup_depth = int(data.get("max_followup_depth", cfg.max_followup_depth))
     if "max_requeues" in data:
         cfg.max_requeues = int(data["max_requeues"])
@@ -281,21 +276,54 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
     cfg.max_decomposition_per_call = int(data.get("max_decomposition_per_call", cfg.max_decomposition_per_call))
     cfg.max_decomposition_depth = int(data.get("max_decomposition_depth", cfg.max_decomposition_depth))
     cfg.allow_early_stop = bool(data.get("allow_early_stop", cfg.allow_early_stop))
-
     if isinstance(data.get("difficulty"), dict):
-        raw_diff = data["difficulty"]
-        cfg.difficulty_target = {
-            d: max(0, int(raw_diff.get(d, cfg.difficulty_target[d])))
-            for d in TASK_DIFFICULTIES
-        }
+        cfg.difficulty_target = _parse_difficulty_target(data["difficulty"], cfg.difficulty_target)
+
+
+def load_erebor_config(path: str | Path) -> EreborConfig:
+    data = tomllib.loads(Path(path).read_text())
+    cfg = EreborConfig()
+
+    vdb = data.get("vector_db", {}) or {}
+    cfg.vector_db_path = _resolve_runtime_path(vdb.get("path", cfg.vector_db_path))
+    cfg.vector_chunk_chars = int(vdb.get("chunk_chars", cfg.vector_chunk_chars))
+    cfg.vector_chunk_overlap = int(vdb.get("chunk_overlap", cfg.vector_chunk_overlap))
+    cfg.vector_max_distance = float(vdb.get("max_distance", cfg.vector_max_distance))
+    cfg.sqlite_path = _resolve_runtime_path(data.get("sqlite_path", cfg.sqlite_path))
+    cfg.artefacts_path = _resolve_runtime_path(data.get("artefacts_path", cfg.artefacts_path))
+
+    if "llm" in data:
+        cfg.llm = parse_llm(data["llm"])
+    if "embeddings" in data:
+        raw_emb = data["embeddings"]
+        cfg.embeddings = EmbeddingsConfig(
+            api_key=raw_emb.get("api_key", cfg.embeddings.api_key),
+            base_url=raw_emb.get("base_url", cfg.embeddings.base_url),
+            model_name=raw_emb.get("model_name", cfg.embeddings.model_name),
+            timeout=float(raw_emb.get("timeout", cfg.embeddings.timeout)),
+        )
+    if not cfg.embeddings.api_key and cfg.llm.api_key:
+        cfg.embeddings.api_key = cfg.llm.api_key
+
+    if "podman" in data:
+        cfg.podman = parse_podman(data["podman"])
+
+    if "budget" in data:
+        raw_budget = data["budget"]
+        cfg.budget = BudgetConfig(
+            max_tokens=int(raw_budget.get("max_tokens", 0)),
+            max_money=float(raw_budget.get("max_money", 0.0)),
+        )
+
+    if "pricing" in data:
+        cfg.pricing = parse_pricing(data["pricing"])
+
+    cfg.lease_ttl_seconds = float(data.get("lease_ttl_seconds", cfg.lease_ttl_seconds))
+    cfg.orchestrator_stale_seconds = float(data.get("orchestrator_stale_seconds", cfg.orchestrator_stale_seconds))
+    _apply_orchestration_fields(cfg, data)
 
     if "logging" in data:
-        lg = data["logging"]
-        cfg.logging = LoggingConfig(
-            file=rel(lg.get("file")) if lg.get("file") else None,
-            level=lg.get("level", "INFO"),
-            audit_path=rel(lg.get("audit_path", "audit.jsonl")),
-        )
+        cfg.logging = _parse_logging(data["logging"])
 
     if "dashboard" in data:
         cfg.dashboard = _server(data["dashboard"], cfg.dashboard)
@@ -347,12 +375,9 @@ def load_problem(path: str | Path) -> Problem:
 
 def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
     """Load `orchestrator.toml` (or legacy `erebor.toml`) into an OrchestratorConfig."""
-    base = _base(path)
     data = tomllib.loads(Path(path).read_text())
     cfg = OrchestratorConfig()
-    cfg.config_dir = str(base)
-
-    rel = _resolve_runtime_path
+    cfg.config_dir = str(_config_dir(path))
 
     if "mcp" in data:
         cfg.mcp = _server(data["mcp"], cfg.mcp)
@@ -369,41 +394,11 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
     if "pricing" in data:
         cfg.pricing = parse_pricing(data["pricing"])
 
-    cfg.max_followup_depth = int(data.get("max_followup_depth", cfg.max_followup_depth))
-    if "max_requeues" in data:
-        cfg.max_requeues = int(data["max_requeues"])
-    cfg.escalate_on_requeue = bool(data.get("escalate_on_requeue", cfg.escalate_on_requeue))
-    cfg.max_decomposition_tasks = int(data.get("max_decomposition_tasks", cfg.max_decomposition_tasks))
-    cfg.max_decomposition_per_call = int(data.get("max_decomposition_per_call", cfg.max_decomposition_per_call))
-    cfg.max_decomposition_depth = int(data.get("max_decomposition_depth", cfg.max_decomposition_depth))
-    cfg.allow_early_stop = bool(data.get("allow_early_stop", cfg.allow_early_stop))
-
-    if isinstance(data.get("difficulty"), dict):
-        raw_diff = data["difficulty"]
-        cfg.difficulty_target = {
-            d: max(0, int(raw_diff.get(d, cfg.difficulty_target[d])))
-            for d in TASK_DIFFICULTIES
-        }
-
-    for raw in data.get("agent_types", []):
-        cfg.agent_types.append(
-            AgentType(
-                id=raw["id"],
-                name=raw.get("name", raw["id"]),
-                description=raw.get("description", ""),
-                system_prompt=raw.get("system_prompt", ""),
-                tools=list(raw.get("tools", [])),
-                skills=list(raw.get("skills", [])),
-            )
-        )
+    _apply_orchestration_fields(cfg, data)
+    cfg.agent_types = _parse_agent_types(data.get("agent_types", []), path)
 
     if "logging" in data:
-        lg = data["logging"]
-        cfg.logging = LoggingConfig(
-            file=rel(lg.get("file")) if lg.get("file") else None,
-            level=lg.get("level", "INFO"),
-            audit_path=rel(lg.get("audit_path", "audit.jsonl")),
-        )
+        cfg.logging = _parse_logging(data["logging"])
 
     return cfg
 
@@ -411,42 +406,21 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
 def load_agent_config(path: str | Path) -> AgentConfig:
     data = tomllib.loads(Path(path).read_text())
     cfg = AgentConfig()
-    cfg.config_dir = str(_base(path))
+    cfg.config_dir = str(_config_dir(path))
 
     if "llm" in data:
         raw_llm = data["llm"]
         cfg.llm = parse_llm(raw_llm)
-        base_fields = {
-            "api_key": cfg.llm.api_key,
-            "base_url": cfg.llm.base_url,
-            "model": cfg.llm.model,
-            "timeout": cfg.llm.timeout,
-            "max_retries": cfg.llm.max_retries,
-            "max_output_tokens": cfg.llm.max_output_tokens,
-            "temperature": cfg.llm.temperature,
-            "reasoning_effort": cfg.llm.reasoning_effort,
-        }
+        base_fields = asdict(cfg.llm)
         for diff in TASK_DIFFICULTIES:
             sub = raw_llm.get(diff)
             if isinstance(sub, dict):
-                merged = dict(base_fields)
-                merged.update(sub)
-                cfg.llm_by_difficulty[diff] = parse_llm(merged)
+                cfg.llm_by_difficulty[diff] = parse_llm({**base_fields, **sub})
 
     if "podman" in data:
         cfg.podman = parse_podman(data["podman"])
 
-    for raw in data.get("agent_types", []):
-        cfg.agent_types.append(
-            AgentType(
-                id=raw["id"],
-                name=raw.get("name", raw["id"]),
-                description=raw.get("description", ""),
-                system_prompt=raw.get("system_prompt", ""),
-                tools=list(raw.get("tools", [])),
-                skills=list(raw.get("skills", [])),
-            )
-        )
+    cfg.agent_types = _parse_agent_types(data.get("agent_types", []), path)
 
     cfg.max_loop_iterations = int(data.get("max_loop_iterations", cfg.max_loop_iterations))
     cfg.max_tool_turns = int(data.get("max_tool_turns", cfg.max_tool_turns))

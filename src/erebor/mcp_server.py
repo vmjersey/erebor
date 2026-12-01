@@ -5,6 +5,8 @@ and Budget, then mounts its streamable-http app alongside the dashboard on one p
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 from typing import Any
@@ -19,17 +21,26 @@ from .store.vectors import VectorStore
 
 log = get_logger()
 
+MAX_ARTEFACT_BYTES = 2 * 1024 * 1024
+LEAN_TITLE_CHARS = 60
+LEAN_DESC_CHARS = 120
+EXEC_LOG_PREVIEW_CHARS = 4000
+KG_RESOURCE_LIMIT = 100
 
-def _task_dict(t: Task, store: TaskStore | None = None, lean: bool = False) -> dict[str, Any]:
+
+def _task_dict(
+    t: Task,
+    store: TaskStore | None = None,
+    lean: bool = False,
+    dag_depths: dict[int, int] | None = None,
+) -> dict[str, Any]:
     d = t.to_dict()
     if lean:
-        # Bulk/list view: keep every lightweight field plus the dependency flags the
-        # orchestrator uses to manage the queue, but drop the heavy bodies (result,
-        # resume_context) and cap the prose so a large queue stays far under the MCP
-        # SSE event size limit. Consumers that need full bodies fetch `get_task_detail`.
+        # Bulk/list view: keep lightweight fields plus dependency flags, drop heavy bodies
+        # so a large queue stays well under the MCP SSE event size limit.
         d["has_result"] = bool(t.result)
-        d["title"] = (d["title"] or "")[:60]
-        d["description"] = (d["description"] or "")[:120]
+        d["title"] = (d["title"] or "")[:LEAN_TITLE_CHARS]
+        d["description"] = (d["description"] or "")[:LEAN_DESC_CHARS]
         d["result"] = ""
         d["resume_context"] = ""
     if store is not None:
@@ -37,25 +48,12 @@ def _task_dict(t: Task, store: TaskStore | None = None, lean: bool = False) -> d
         d["ready"] = store.dependencies_satisfied(t.id)
         d["unsatisfiable"] = store.unsatisfiable(t.id)
         d["followups"] = store.get_followups(t.id)
-        d["dag_depth"] = store.task_dag_depth(t.id)
+        d["dag_depth"] = dag_depths.get(t.id, 0) if dag_depths is not None else store.task_dag_depth(t.id)
     return d
 
 
 def _agent_dict(a: Agent) -> dict[str, Any]:
-    return {
-        "id": a.id,
-        "name": a.name,
-        "agent_type": a.agent_type,
-        "status": a.status,
-        "pid": a.pid,
-        "uid": a.uid,
-        "workdir": a.workdir,
-        "hostname": a.hostname,
-        "current_type": a.current_type or a.agent_type,
-        "created_at": a.created_at,
-        "last_seen": a.last_seen,
-        "status_message": a.status_message,
-    }
+    return a.to_dict()
 
 
 class EreborServer:
@@ -71,10 +69,10 @@ class EreborServer:
         podman: PodmanConfig | None = None,
         max_requeues: int = 3,
     ) -> None:
+        del agent_types  # retained for signature compatibility; agent_types are stored in SQLite
         self.store = store
         self.vectors = vectors
         self.budget = budget
-        self.agent_types = agent_types or []
         self.artefacts_path = artefacts_path
         self.lease_ttl_seconds = lease_ttl_seconds
         self.llm = llm
@@ -89,21 +87,95 @@ class EreborServer:
         tasks = self.store.get_tasks(states)
         if limit:
             tasks = tasks[:limit]
-        return json.dumps([_task_dict(t, self.store, lean=lean) for t in tasks])
+        dag_depths = self.store.get_dag_depths()
+        return json.dumps([_task_dict(t, self.store, lean=lean, dag_depths=dag_depths) for t in tasks])
+
+    def _clear_task_indexes(self, task_id: int) -> None:
+        cid = self.store.forget_embedding(task_id)
+        if cid and self.vectors is not None:
+            self.vectors.delete(cid, task_id=task_id)
+        self.store.delete_kg_for_task(task_id)
+
+    def _collect_parent_context(
+        self, task_id: int
+    ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, list[str]]]:
+        parent_results: list[dict[str, Any]] = []
+        parent_workdirs: dict[str, str] = {}
+        parent_artefacts: dict[str, list[str]] = {}
+        for pid in self.store.get_dependencies(task_id):
+            pt = self.store.get_task(pid)
+            pdir = os.path.join(self.artefacts_path, f"task-{pid}")
+            if os.path.isdir(pdir):
+                parent_workdirs[str(pid)] = os.path.abspath(pdir)
+            p_arts = sorted({a["name"] for a in self.store.get_artefacts(pid) if a.get("name")})
+            if p_arts:
+                parent_artefacts[str(pid)] = p_arts
+            if pt and (pt.result or "").strip():
+                parent_results.append(
+                    {
+                        "id": pt.id,
+                        "title": pt.title,
+                        "result": (pt.result or "")[:RESUME_CONTEXT_CHARS],
+                    }
+                )
+        return parent_results, parent_workdirs, parent_artefacts
+
+    def _index_verified_task(self, task_id: int, task: Task) -> None:
+        if self.vectors is not None:
+            try:
+                cid = f"task-{task_id}"
+                meta = {
+                    "task_id": task_id,
+                    "title": (task.title or "")[:120],
+                    "agent_type": task.required_agent_type or "research",
+                }
+                self.vectors.upsert(cid, f"{task.title}\n{task.description}\n===RESULT===\n{task.result or ''}", meta)
+                self.store.register_embedding(task_id, cid)
+            except Exception as exc:  # noqa: BLE001 - embedding must never block verification
+                log.warning("verify_task: embedding failed for task %s (%s); task still verified", task_id, type(exc).__name__)
+        try:
+            from .store.kg import extract_kg_from_task
+
+            payload = extract_kg_from_task(task.title or "", task.description or "", task.result or "", llm=self.llm)
+            if payload.get("nodes") or payload.get("edges"):
+                counts = self.store.ingest_kg_payload(task_id, payload)
+                log.info(
+                    "verify_task: kg indexed task %s (%d node(s), %d edge(s))",
+                    task_id,
+                    counts["nodes"],
+                    counts["edges"],
+                )
+        except Exception as exc:  # noqa: BLE001 - KG indexing must never block verification
+            log.warning("verify_task: kg indexing failed for task %s (%s); task still verified", task_id, type(exc).__name__)
+
+    def _read_execution_log(self, detail: dict[str, Any]) -> str:
+        for a in reversed(detail.get("artefacts") or []):
+            if a.get("name") in ("last_execute.log", "exec_stdout.txt") and a.get("relpath"):
+                fpath = os.path.join(self.artefacts_path, a["relpath"])
+                if os.path.isfile(fpath):
+                    try:
+                        with open(fpath, encoding="utf-8", errors="replace") as fh:
+                            return fh.read(EXEC_LOG_PREVIEW_CHARS)
+                    except OSError as exc:
+                        log.debug("get_task_detail: failed reading %s: %s", fpath, exc)
+                    break
+        return ""
 
     # ---------------------------------------------------------- tools
     def _register_tools(self) -> None:
-        s = self.server
+        self._register_worker_tools(self.server)
+        self._register_orchestrator_tools(self.server)
+        self._register_run_tools(self.server)
 
+    def _register_worker_tools(self, s: MCPServer) -> None:
         @s.tool(name="claim_task", description="Claim the highest-priority task: a queued task, or a running task whose agent's lease lapsed (crash recovery). Optionally filter by allowed_types and allowed_difficulties.")
         def claim_task(
             agent_id: str | None = None,
             allowed_types: list[str] | None = None,
             allowed_difficulties: list[str] | None = None,
         ) -> str:
-            agent_id = agent_id or "agent"
             got = self.store.claim_next(
-                agent_id,
+                agent_id or "agent",
                 self.lease_ttl_seconds,
                 allowed_types=allowed_types,
                 allowed_difficulties=allowed_difficulties,
@@ -111,33 +183,14 @@ class EreborServer:
             if not got:
                 return json.dumps({"claimed": False})
             task, prior_state = got
-            recovered = prior_state == "running"
             workdir = os.path.join(self.artefacts_path, f"task-{task.id}")
             os.makedirs(workdir, exist_ok=True)
             detail = self.store.task_detail(task.id)
-            parent_results = []
-            parent_workdirs: dict[str, str] = {}
-            parent_artefacts: dict[str, list[str]] = {}
-            for pid in self.store.get_dependencies(task.id):
-                pt = self.store.get_task(pid)
-                pdir = os.path.join(self.artefacts_path, f"task-{pid}")
-                if os.path.isdir(pdir):
-                    parent_workdirs[str(pid)] = os.path.abspath(pdir)
-                p_arts = sorted({a["name"] for a in self.store.get_artefacts(pid) if a.get("name")})
-                if p_arts:
-                    parent_artefacts[str(pid)] = p_arts
-                if pt and (pt.result or "").strip():
-                    parent_results.append(
-                        {
-                            "id": pt.id,
-                            "title": pt.title,
-                            "result": (pt.result or "")[:RESUME_CONTEXT_CHARS],
-                        }
-                    )
+            parent_results, parent_workdirs, parent_artefacts = self._collect_parent_context(task.id)
             return json.dumps(
                 {
                     "claimed": True,
-                    "recovered": recovered,
+                    "recovered": prior_state == "running",
                     "workdir": workdir,
                     "parent_workdirs": parent_workdirs,
                     "parent_artefacts": parent_artefacts,
@@ -154,18 +207,15 @@ class EreborServer:
 
         @s.tool(name="submit_result", description="Submit an agent's result for a running task; marks it completed.")
         def submit_result(task_id: int, result: str) -> str:
-            t = self.store.set_result(task_id, result)
-            if not t:
-                return json.dumps({"ok": False, "error": "no such task"})
             try:
-                self.store.transition(task_id, "completed", actor="agent")
+                t = self.store.submit_result(task_id, result, actor="agent")
             except ValueError:
-                # The task is no longer running (e.g. it was reset/requeued while the agent
-                # worked): report it clearly instead of crashing the tool call.
                 cur = self.store.get_task(task_id)
                 state = cur.state if cur else "?"
                 log.warning("submit_result: task %s not running (state=%s); rejecting", task_id, state)
                 return json.dumps({"ok": False, "error": f"task not running (state={state})"})
+            if not t:
+                return json.dumps({"ok": False, "error": "no such task"})
             return json.dumps({"ok": True, "task_id": task_id})
 
         @s.tool(name="renew_lease", description="Renew an agent's lease on a task it is still working on.")
@@ -181,10 +231,7 @@ class EreborServer:
                 content = "".join(t["delta"] for t in (detail["transcript"] if detail else [])).strip()
             if content:
                 self.store.save_artefact(task_id, "partial_result.md", content, "markdown", base_dir=self.artefacts_path)
-            try:
-                self.store.release_task(task_id, actor=actor)
-            except ValueError:
-                log.warning("release_task: task %s no longer running (state already moved)", task_id)
+            self.store.release_task(task_id, actor=actor)
             return json.dumps({"ok": True})
 
         @s.tool(name="mark_failed", description="Mark a running task as failed.")
@@ -194,11 +241,6 @@ class EreborServer:
             except ValueError:
                 log.warning("mark_failed: task %s not in a failable state (state already moved)", task_id)
             return json.dumps({"ok": True})
-
-        @s.tool(name="add_verdict", description="Record why a task was reviewed (verified, requeued, incomplete, or failed) on its verdict history.")
-        def add_verdict(task_id: int, decision: str, note: str = "") -> str:
-            row = self.store.add_verdict(task_id, decision, note)
-            return json.dumps({"ok": True, "verdict_id": row["id"]})
 
         @s.tool(name="report_activity", description="Append a stage/progress line to a task's activity timeline.")
         def report_activity(task_id: int, stage: str, message: str = "", detail: str = "") -> str:
@@ -212,29 +254,28 @@ class EreborServer:
 
         @s.tool(name="save_artefact", description="Persist a text or base64-encoded binary artefact produced for a task on the daemon.")
         def save_artefact(task_id: int, name: str, content: str, kind: str = "text", encoding: str = "utf-8") -> str:
-            import base64
-
             payload: str | bytes = content
             if (encoding or "").strip().lower() == "base64":
-                payload = base64.b64decode(content.encode("ascii"))
+                try:
+                    payload = base64.b64decode(content.encode("ascii"))
+                except (binascii.Error, ValueError) as exc:
+                    return json.dumps({"ok": False, "error": f"invalid base64 payload: {exc}"})
             a = self.store.save_artefact(task_id, name, payload, kind, base_dir=self.artefacts_path)
             return json.dumps({"ok": True, "artefact": a})
 
         @s.tool(name="get_artefact", description="Fetch a task artefact over MCP (zero-shared-disk sync for remote workers).")
         def get_artefact(task_id: int, name: str) -> str:
-            import base64
-
-            safe_name = TaskStore._safe_artefact_name(name or "")
             if not (name or "").strip():
                 return json.dumps({"ok": False, "error": "invalid artefact name"})
+            safe_name = TaskStore._safe_artefact_name(name)
             fpath = os.path.join(self.artefacts_path, f"task-{int(task_id)}", *safe_name.split("/"))
             if not os.path.isfile(fpath):
                 return json.dumps({"ok": False, "error": "artefact not found"})
-            max_bytes = 2 * 1024 * 1024
             size = os.path.getsize(fpath)
-            if size > max_bytes:
+            if size > MAX_ARTEFACT_BYTES:
                 return json.dumps({"ok": False, "error": f"artefact too large ({size} bytes > 2MB limit)"})
-            raw = open(fpath, "rb").read()
+            with open(fpath, "rb") as f:
+                raw = f.read()
             try:
                 text = raw.decode("utf-8")
                 return json.dumps({"ok": True, "name": safe_name, "encoding": "utf-8", "content": text})
@@ -244,8 +285,6 @@ class EreborServer:
 
         @s.tool(name="report_usage", description="Report token/cost usage to the global budget from outside the daemon.")
         def report_usage(input_tokens: int, output_tokens: int, cost: float | None = None, model: str = "", task_id: int | None = None) -> str:
-            # If the caller had no local pricing for this model (cost is None or 0.0 on nonzero tokens),
-            # let the daemon's authoritative [pricing.*] from erebor.toml compute the cost.
             if (cost is None or cost == 0.0) and (input_tokens > 0 or output_tokens > 0) and model in self.budget.pricing:
                 cost = None
             resolved_cost = self.budget.record(input_tokens, output_tokens, cost, model)
@@ -268,193 +307,6 @@ class EreborServer:
         @s.tool(name="query_graph", description="Query the verified Research Knowledge Graph for canonical symbols, theorems, assumptions, algorithms, experiments, citations, and their 1-hop typed relations.")
         def query_graph(query: str = "", kind: str = "", limit: int = 15) -> str:
             return json.dumps(self.store.query_kg(query=query, kind=kind, limit=limit))
-
-        @s.tool(name="propose_task", description="Place a new task into the queue as 'proposed' for approval.")
-        def propose_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, created_by: str = "", difficulty: str = "medium") -> str:
-            t = self.store.add_task(
-                title, description, required_agent_type or None, priority, "proposed", created_by or "dashboard", difficulty=difficulty
-            )
-            return json.dumps({"ok": True, "task": _task_dict(t)})
-
-        @s.tool(name="set_priority", description="Change a task's priority.")
-        def set_priority(task_id: int, priority: int) -> str:
-            self.store.set_priority(task_id, priority)
-            return json.dumps({"ok": True})
-
-        @s.tool(name="edit_task_description", description="Edit a task's description.")
-        def edit_task_description(task_id: int, description: str) -> str:
-            self.store.set_description(task_id, description)
-            return json.dumps({"ok": True})
-
-        @s.tool(name="start_run", description="Set the research question and start the run.")
-        def start_run(question: str) -> str:
-            _, rs = self.store.start_run(question)
-            return json.dumps({"ok": True, "status": rs.status})
-
-        @s.tool(name="pause_run", description="Soft-pause the current run (blocks new task claims while active tasks finish).")
-        def pause_run(reason: str = "") -> str:
-            paused, rs = self.store.pause_run()
-            if paused and reason:
-                self.store.audit.record("agent", None, "running", "paused", detail=reason[:300])
-            return json.dumps({"ok": True, "paused": paused, "status": rs.status})
-
-        @s.tool(name="end_erebor", description="End Erebor run.")
-        def end_erebor(reason: str = "ended") -> str:
-            rs = self.store.get_run()
-            rs.status = "budget_exhausted" if reason == "budget_exhausted" else "ended"
-            self.store.set_run(rs)
-            return json.dumps({"ok": True})
-
-        # ---- orchestrator internals ----
-        @s.tool(name="approve_task", description="Orchestrator: approve a proposed task into queued.")
-        def approve_task(task_id: int) -> str:
-            self.store.transition(task_id, "queued", actor="orchestrator")
-            return json.dumps({"ok": True})
-
-        @s.tool(name="reject_task", description="Orchestrator: remove a proposed task entirely.")
-        def reject_task(task_id: int) -> str:
-            self.store.delete_task(task_id)
-            return json.dumps({"ok": True})
-
-        @s.tool(name="verify_task", description="Orchestrator: confirm a completed task is verified and index its result in the vector store and knowledge graph.")
-        def verify_task(task_id: int) -> str:
-            t = self.store.transition(task_id, "verified", actor="orchestrator")
-            if t and self.vectors is not None:
-                try:
-                    cid = f"task-{task_id}"
-                    meta = {
-                        "task_id": task_id,
-                        "title": (t.title or "")[:120],
-                        "agent_type": t.required_agent_type or "research",
-                    }
-                    self.vectors.upsert(cid, f"{t.title}\n{t.description}\n===RESULT===\n{t.result or ''}", meta)
-                    self.store.register_embedding(task_id, cid)
-                except Exception as exc:  # noqa: BLE001 - embedding must never block verification
-                    log.warning("verify_task: embedding failed for task %s (%s); task still verified", task_id, type(exc).__name__)
-            if t:
-                try:
-                    from .store.kg import extract_kg_from_task
-
-                    payload = extract_kg_from_task(t.title or "", t.description or "", t.result or "", llm=self.llm)
-                    if payload.get("nodes") or payload.get("edges"):
-                        counts = self.store.ingest_kg_payload(task_id, payload)
-                        log.info(
-                            "verify_task: kg indexed task %s (%d node(s), %d edge(s))",
-                            task_id,
-                            counts["nodes"],
-                            counts["edges"],
-                        )
-                except Exception as exc:  # noqa: BLE001 - KG indexing must never block verification
-                    log.warning("verify_task: kg indexing failed for task %s (%s); task still verified", task_id, type(exc).__name__)
-            return json.dumps({"ok": True})
-
-        @s.tool(name="fail_task", description="Orchestrator: move a completed task to the terminal `failed` state (it was superseded by replacement sub-tasks or given up after max requeues).")
-        def fail_task(task_id: int) -> str:
-            cur = self.store.get_task(task_id)
-            if not cur:
-                return json.dumps({"ok": False, "error": "no such task"})
-            cid = self.store.forget_embedding(task_id)
-            if cid and self.vectors is not None:
-                self.vectors.delete(cid, task_id=task_id)
-            self.store.delete_kg_for_task(task_id)
-            if cur.state == "failed":
-                return json.dumps({"ok": True, "state": "failed"})
-            try:
-                t = self.store.transition(task_id, "failed", actor="orchestrator", detail="superseded / gave up")
-            except ValueError as exc:
-                log.warning("fail_task: task %s not failable (state=%s): %s", task_id, cur.state, exc)
-                return json.dumps({"ok": False, "error": str(exc)})
-            return json.dumps({"ok": True, "state": t.state if t else None})
-
-        @s.tool(name="requeue_task", description="Orchestrator: requeue a completed/failed task (optionally clearing its result, seeding resume_context from partial output, or updating difficulty).")
-        def requeue_task(task_id: int, clear_result: bool = True, new_description: str = "", seed_resume: bool = False, difficulty: str = "") -> str:
-            cur = self.store.get_task(task_id)
-            if seed_resume and cur and cur.result:
-                self.store.set_resume_context(task_id, cur.result[-RESUME_CONTEXT_CHARS:])
-            elif clear_result:
-                self.store.set_resume_context(task_id, "")
-            if new_description:
-                self.store.set_description(task_id, new_description)
-            if difficulty:
-                self.store.set_difficulty(task_id, difficulty)
-            if clear_result:
-                self.store.set_result(task_id, "")
-            cid = self.store.forget_embedding(task_id)
-            if cid and self.vectors is not None:
-                self.vectors.delete(cid, task_id=task_id)
-            self.store.delete_kg_for_task(task_id)
-            self.store.transition(task_id, "queued", actor="orchestrator", detail="requeued")
-            self.store.incr_requeue_count(task_id)
-            return json.dumps({"ok": True})
-
-        @s.tool(name="requeue_running_tasks", description="Orchestrator: on startup, reclaim expired running leases back to queued (or force-reset all running tasks when force=True).")
-        def requeue_running_tasks(force: bool = False) -> str:
-            ids = self.store.reset_stuck_running() if force else self.store.reset_expired_running()
-            return json.dumps({"ok": True, "count": len(ids)})
-
-        @s.tool(name="set_run_steering", description="Orchestrator: set awaiting_steering flag and optionally consume human-requested expansion quota.")
-        def set_run_steering(awaiting_steering: bool = False, consume_expand: int = 0) -> str:
-            rs = self.store.set_steering(awaiting=awaiting_steering, consume_expand=consume_expand)
-            return json.dumps({"ok": True, "awaiting_steering": rs.awaiting_steering, "expand_request": rs.expand_request})
-
-        @s.tool(name="create_task", description="Orchestrator: create a task directly in queued state.")
-        def create_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, followup_of: int | None = None, difficulty: str = "medium") -> str:
-            t = self.store.add_task(title, description, required_agent_type or None, priority, "queued", "orchestrator", followup_of=followup_of, difficulty=difficulty)
-            return json.dumps({"ok": True, "task": _task_dict(t)})
-
-        @s.tool(name="get_dependents", description="Orchestrator: ids of tasks that depend on this task (its children).")
-        def get_dependents(task_id: int) -> str:
-            return json.dumps(self.store.get_dependents(task_id))
-
-        @s.tool(name="add_dependencies", description="Orchestrator: record that a task depends on other tasks (its parents).")
-        def add_dependencies(task_id: int, parent_ids: list[int]) -> str:
-            self.store.add_dependencies(task_id, parent_ids)
-            return json.dumps({"ok": True})
-
-        @s.tool(name="replace_dependencies", description="Orchestrator: swap a task's parent dependencies (drop old parents, add new ones). Used when a failed task is replaced by rewrite sub-tasks.")
-        def replace_dependencies(task_id: int, old_parent_ids: list[int], new_parent_ids: list[int]) -> str:
-            self.store.replace_dependency_parent(task_id, old_parent_ids, new_parent_ids)
-            return json.dumps({"ok": True})
-
-        @s.tool(name="set_children_generated", description="Orchestrator: mark a task as already expanded into sub-tasks (idempotent).")
-        def set_children_generated(task_id: int) -> str:
-            self.store.mark_children_generated(task_id)
-            return json.dumps({"ok": True})
-
-        @s.tool(name="publish_report", description="Orchestrator: publish the final report and mark run answered.")
-        def publish_report(markdown: str) -> str:
-            rs = self.store.get_run()
-            rs.final_report = markdown
-            rs.status = "answered"
-            self.store.set_run(rs)
-            return json.dumps({"ok": True, "status": rs.status})
-
-        @s.tool(name="finalize_report", description="Build the final report from all verified tasks and mark the run answered (no LLM; a manual override).")
-        def finalize_report() -> str:
-            rs, count = self.store.finalize_report()
-            return json.dumps({"ok": True, "status": rs.status, "tasks_verified": count})
-
-        @s.tool(name="create_paper", description="Compile the final report into a publication-grade academic research paper.")
-        def create_paper() -> str:
-            from .paper import generate_research_paper
-            rs = self.store.get_run()
-            report_text = rs.final_report or ""
-            if not report_text.strip():
-                verified_tasks = self.store.get_tasks(["verified"])
-                if verified_tasks:
-                    report_text = self.store.format_report(verified_tasks, question=rs.question)
-            if not report_text.strip():
-                return json.dumps({"ok": False, "error": "No final report or verified tasks available"})
-            paper_text = generate_research_paper(
-                report_text,
-                question=rs.question,
-                llm=self.llm,
-                store=self.store,
-                vectors=self.vectors,
-                artefacts_path=self.artefacts_path,
-            )
-            self.store.save_paper(paper_text)
-            return json.dumps({"ok": True, "paper_length": len(paper_text)})
 
         @s.tool(name="register_agent", description="Register an agent harness with the daemon. Agent identity is anchored by workdir/agent_uid, so reconnecting from the same run directory reuses the same agent id.")
         def register_agent(name: str, agent_type: str, workdir: str = "", hostname: str = "", agent_uid: str = "", pid: int | None = None) -> str:
@@ -481,6 +333,108 @@ class EreborServer:
                 }
             )
 
+    def _register_orchestrator_tools(self, s: MCPServer) -> None:
+        @s.tool(name="add_verdict", description="Record why a task was reviewed (verified, requeued, incomplete, or failed) on its verdict history.")
+        def add_verdict(task_id: int, decision: str, note: str = "") -> str:
+            row = self.store.add_verdict(task_id, decision, note)
+            return json.dumps({"ok": True, "verdict_id": row["id"]})
+
+        @s.tool(name="propose_task", description="Place a new task into the queue as 'proposed' for approval.")
+        def propose_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, created_by: str = "", difficulty: str = "medium") -> str:
+            t = self.store.add_task(
+                title, description, required_agent_type or None, priority, "proposed", created_by or "dashboard", difficulty=difficulty
+            )
+            return json.dumps({"ok": True, "task": _task_dict(t)})
+
+        @s.tool(name="set_priority", description="Change a task's priority.")
+        def set_priority(task_id: int, priority: int) -> str:
+            self.store.set_priority(task_id, priority)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="edit_task_description", description="Edit a task's description.")
+        def edit_task_description(task_id: int, description: str) -> str:
+            self.store.set_description(task_id, description)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="approve_task", description="Orchestrator: approve a proposed task into queued.")
+        def approve_task(task_id: int) -> str:
+            self.store.transition(task_id, "queued", actor="orchestrator")
+            return json.dumps({"ok": True})
+
+        @s.tool(name="reject_task", description="Orchestrator: remove a proposed task entirely.")
+        def reject_task(task_id: int) -> str:
+            self.store.delete_task(task_id)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="verify_task", description="Orchestrator: confirm a completed task is verified and index its result in the vector store and knowledge graph.")
+        def verify_task(task_id: int) -> str:
+            t = self.store.transition(task_id, "verified", actor="orchestrator")
+            if t:
+                self._index_verified_task(task_id, t)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="fail_task", description="Orchestrator: move a completed task to the terminal `failed` state (it was superseded by replacement sub-tasks or given up after max requeues).")
+        def fail_task(task_id: int) -> str:
+            cur = self.store.get_task(task_id)
+            if not cur:
+                return json.dumps({"ok": False, "error": "no such task"})
+            self._clear_task_indexes(task_id)
+            if cur.state == "failed":
+                return json.dumps({"ok": True, "state": "failed"})
+            try:
+                t = self.store.transition(task_id, "failed", actor="orchestrator", detail="superseded / gave up")
+            except ValueError as exc:
+                log.warning("fail_task: task %s not failable (state=%s): %s", task_id, cur.state, exc)
+                return json.dumps({"ok": False, "error": str(exc)})
+            return json.dumps({"ok": True, "state": t.state if t else None})
+
+        @s.tool(name="requeue_task", description="Orchestrator: requeue a completed/failed task (optionally clearing its result, seeding resume_context from partial output, or updating difficulty).")
+        def requeue_task(task_id: int, clear_result: bool = True, new_description: str = "", seed_resume: bool = False, difficulty: str = "") -> str:
+            cur = self.store.get_task(task_id)
+            if seed_resume and cur and cur.result:
+                self.store.set_resume_context(task_id, cur.result[-RESUME_CONTEXT_CHARS:])
+            elif clear_result:
+                self.store.set_resume_context(task_id, "")
+            if new_description:
+                self.store.set_description(task_id, new_description)
+            if difficulty:
+                self.store.set_difficulty(task_id, difficulty)
+            if clear_result:
+                self.store.set_result(task_id, "")
+            self._clear_task_indexes(task_id)
+            self.store.transition(task_id, "queued", actor="orchestrator", detail="requeued")
+            self.store.incr_requeue_count(task_id)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="requeue_running_tasks", description="Orchestrator: on startup, reclaim expired running leases back to queued (or force-reset all running tasks when force=True).")
+        def requeue_running_tasks(force: bool = False) -> str:
+            ids = self.store.reset_stuck_running() if force else self.store.reset_expired_running()
+            return json.dumps({"ok": True, "count": len(ids)})
+
+        @s.tool(name="create_task", description="Orchestrator: create a task directly in queued state.")
+        def create_task(title: str, description: str, required_agent_type: str = "", priority: int = 0, followup_of: int | None = None, difficulty: str = "medium") -> str:
+            t = self.store.add_task(title, description, required_agent_type or None, priority, "queued", "orchestrator", followup_of=followup_of, difficulty=difficulty)
+            return json.dumps({"ok": True, "task": _task_dict(t)})
+
+        @s.tool(name="get_dependents", description="Orchestrator: ids of tasks that depend on this task (its children).")
+        def get_dependents(task_id: int) -> str:
+            return json.dumps(self.store.get_dependents(task_id))
+
+        @s.tool(name="add_dependencies", description="Orchestrator: record that a task depends on other tasks (its parents).")
+        def add_dependencies(task_id: int, parent_ids: list[int]) -> str:
+            self.store.add_dependencies(task_id, parent_ids)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="replace_dependencies", description="Orchestrator: swap a task's parent dependencies (drop old parents, add new ones). Used when a failed task is replaced by rewrite sub-tasks.")
+        def replace_dependencies(task_id: int, old_parent_ids: list[int], new_parent_ids: list[int]) -> str:
+            self.store.replace_dependency_parent(task_id, old_parent_ids, new_parent_ids)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="set_children_generated", description="Orchestrator: mark a task as already expanded into sub-tasks (idempotent).")
+        def set_children_generated(task_id: int) -> str:
+            self.store.mark_children_generated(task_id)
+            return json.dumps({"ok": True})
+
         @s.tool(name="set_agent_types", description="Orchestrator: publish [[agent_types]] definitions to the daemon so worker agents inherit them automatically.")
         def set_agent_types(agent_types: list[dict[str, Any]]) -> str:
             self.store.set_agent_types(agent_types)
@@ -491,22 +445,73 @@ class EreborServer:
             self.store.orchestrator_heartbeat(uid, status, message, detail)
             return json.dumps({"ok": True})
 
+    def _register_run_tools(self, s: MCPServer) -> None:
+        @s.tool(name="start_run", description="Set the research question and start the run.")
+        def start_run(question: str) -> str:
+            _, rs = self.store.start_run(question)
+            return json.dumps({"ok": True, "status": rs.status})
+
+        @s.tool(name="pause_run", description="Soft-pause the current run (blocks new task claims while active tasks finish).")
+        def pause_run(reason: str = "") -> str:
+            paused, rs = self.store.pause_run()
+            if paused and reason:
+                self.store.audit.record("agent", None, "running", "paused", detail=reason[:300])
+            return json.dumps({"ok": True, "paused": paused, "status": rs.status})
+
+        @s.tool(name="set_run_steering", description="Orchestrator: set awaiting_steering flag and optionally consume human-requested expansion quota.")
+        def set_run_steering(awaiting_steering: bool = False, consume_expand: int = 0) -> str:
+            rs = self.store.set_steering(awaiting=awaiting_steering, consume_expand=consume_expand)
+            return json.dumps({"ok": True, "awaiting_steering": rs.awaiting_steering, "expand_request": rs.expand_request})
+
+        @s.tool(name="end_erebor", description="End Erebor run.")
+        def end_erebor(reason: str = "ended") -> str:
+            rs = self.store.get_run()
+            rs.status = "budget_exhausted" if reason == "budget_exhausted" else "ended"
+            self.store.set_run(rs)
+            return json.dumps({"ok": True})
+
+        @s.tool(name="publish_report", description="Orchestrator: publish the final report and mark run answered.")
+        def publish_report(markdown: str) -> str:
+            rs = self.store.get_run()
+            rs.final_report = markdown
+            rs.status = "answered"
+            self.store.set_run(rs)
+            return json.dumps({"ok": True, "status": rs.status})
+
+        @s.tool(name="finalize_report", description="Build the final report from all verified tasks and mark the run answered (no LLM; a manual override).")
+        def finalize_report() -> str:
+            rs, count = self.store.finalize_report()
+            return json.dumps({"ok": True, "status": rs.status, "tasks_verified": count})
+
+        @s.tool(name="create_paper", description="Compile the final report into a publication-grade academic research paper.")
+        def create_paper() -> str:
+            from .paper import generate_research_paper
+
+            rs = self.store.get_run()
+            report_text = rs.final_report or ""
+            if not report_text.strip():
+                verified_tasks = self.store.get_tasks(["verified"])
+                if verified_tasks:
+                    report_text = self.store.format_report(verified_tasks, question=rs.question)
+            if not report_text.strip():
+                return json.dumps({"ok": False, "error": "No final report or verified tasks available"})
+            paper_text = generate_research_paper(
+                report_text,
+                question=rs.question,
+                llm=self.llm,
+                store=self.store,
+                vectors=self.vectors,
+                artefacts_path=self.artefacts_path,
+            )
+            self.store.save_paper(paper_text)
+            return json.dumps({"ok": True, "paper_length": len(paper_text)})
+
         @s.tool(name="get_task_detail", description="Full detail for a task: state, result, activity timeline, transcript, artefacts.")
         def get_task_detail(task_id: int) -> str:
             detail = self.store.task_detail(task_id)
             if not detail:
-                return json.dumps({"error": "no such task", "id": task_id})
-            exec_log = ""
-            for a in reversed(detail.get("artefacts") or []):
-                if a.get("name") in ("last_execute.log", "exec_stdout.txt") and a.get("relpath"):
-                    fpath = os.path.join(self.artefacts_path, a["relpath"])
-                    if os.path.isfile(fpath):
-                        try:
-                            with open(fpath, encoding="utf-8", errors="replace") as fh:
-                                exec_log = fh.read(4000)
-                        except OSError:
-                            pass
-                        break
+                return json.dumps({"ok": False, "error": "no such task", "id": task_id})
+            exec_log = self._read_execution_log(detail)
             if exec_log:
                 detail["execution_log"] = exec_log
             return json.dumps(detail)
@@ -554,28 +559,8 @@ class EreborServer:
 
         @s.resource("erebor://kg", name="kg", description="Verified Research Knowledge Graph nodes, relations, and stats.", mime_type="application/json")
         def kg() -> str:
-            return json.dumps(self.store.query_kg(limit=100))
+            return json.dumps(self.store.query_kg(limit=KG_RESOURCE_LIMIT))
 
         @s.resource("erebor://usage", name="usage", description="Token and cost counters (total plus per-model breakdown).")
         def usage() -> str:
-            by_model = [
-                {
-                    "model": m,
-                    "tokens_in": mu.tokens_in,
-                    "tokens_out": mu.tokens_out,
-                    "cost": mu.cost,
-                }
-                for m, mu in self.budget.by_model.items()
-            ]
-            by_model.sort(key=lambda x: -x["cost"])
-            return json.dumps(
-                {
-                    "tokens_in": self.budget.tokens_in,
-                    "tokens_out": self.budget.tokens_out,
-                    "cost": self.budget.cost,
-                    "max_tokens": int(self.budget.caps.max_tokens or 0),
-                    "max_money": float(self.budget.caps.max_money or 0.0),
-                    "exhausted": bool(self.budget.exhausted()),
-                    "by_model": by_model,
-                }
-            )
+            return json.dumps(self.budget.to_dict())

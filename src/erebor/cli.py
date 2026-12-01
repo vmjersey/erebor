@@ -1,5 +1,5 @@
 """Entry points. A single `erebor` binary with subcommands:
-  daemon, orchestrator, agent, status, budget, agents, publish, end.
+  daemon, orchestrator, agent, status, budget, agents, publish, paper, end.
 Also available as separate scripts: erebor-orchestrator, erebor-agent.
 Module use: `python -m erebor.cli <subcommand>`.
 """
@@ -8,15 +8,26 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
-import signal
-import subprocess
 import sys
-import time
 
 from .agent_loop import AgentHarness
 from .client import _loads, call_tool_sync, read_resource_sync
-from .config import load_agent_config, load_erebor_config, load_orchestrator_config
+from .config import (
+    TASK_DIFFICULTIES,
+    load_agent_config,
+    load_erebor_config,
+    load_orchestrator_config,
+    normalize_difficulty,
+)
 from .daemon import Daemon
+from .logging import setup_logging
+from .orchestrator import Orchestrator
+from .supervisor import (
+    daemon_live_workdirs as _supervisor_daemon_live_workdirs,
+    remove_pid_file,
+    spawn_multi_agents,
+    write_pid_file,
+)
 
 
 def default_log_file(role: str, name: str = "", uid: str = "") -> str:
@@ -28,6 +39,11 @@ def default_log_file(role: str, name: str = "", uid: str = "") -> str:
     if role == "agent":
         return f"agent-{name}-{uid[:8]}.log"
     return f"{role}.log"
+
+
+def _daemon_live_workdirs(daemon_endpoint: str) -> set[str]:
+    """Compatibility wrapper forwarding `cli.read_resource_sync` for test monkeypatching."""
+    return _supervisor_daemon_live_workdirs(daemon_endpoint, reader=read_resource_sync)
 
 
 def _add_daemon_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -64,12 +80,8 @@ def _add_agent_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
     return p
 
 
-def daemon_main(argv: list[str] | None = None) -> None:
-    """erebor daemon [--config erebor.toml] [--problem problem.toml] [--log-file PATH]"""
-    p = _add_daemon_args(argparse.ArgumentParser(prog="erebor daemon", description="Run the Erebor MCP server, queue, and dashboard."))
-    args = p.parse_args(argv)
+def _run_daemon(args: argparse.Namespace) -> None:
     cfg = load_erebor_config(args.config)
-    # --log-file overrides the config file path; otherwise fall back to config or a local default.
     cfg.logging.file = args.log_file or cfg.logging.file or default_log_file("daemon")
     daemon = Daemon(cfg)
     if args.problem:
@@ -77,198 +89,49 @@ def daemon_main(argv: list[str] | None = None) -> None:
     daemon.run()
 
 
-_PID_FILE = ".erebor_agent.pid"
-
-
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-def _workdir_has_live_agent(worker_dir: str) -> bool:
-    pid_path = os.path.join(worker_dir, _PID_FILE)
-    if not os.path.isfile(pid_path):
-        return False
-    try:
-        with open(pid_path, encoding="utf-8") as fh:
-            pid = int(fh.read().strip())
-        return _pid_alive(pid)
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _write_pid_file(workdir: str, pid: int) -> None:
-    try:
-        os.makedirs(workdir, exist_ok=True)
-        with open(os.path.join(workdir, _PID_FILE), "w", encoding="utf-8") as fh:
-            fh.write(f"{int(pid)}\n")
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _remove_pid_file(workdir: str, expected_pid: int | None = None) -> None:
-    pid_path = os.path.join(workdir, _PID_FILE)
-    try:
-        if expected_pid is not None and os.path.isfile(pid_path):
-            with open(pid_path, encoding="utf-8") as fh:
-                cur = int(fh.read().strip())
-            if cur != int(expected_pid):
-                return
-        if os.path.isfile(pid_path):
-            os.remove(pid_path)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _daemon_live_workdirs(daemon_endpoint: str) -> set[str]:
-    """Query `erebor://agents` on the daemon for workdirs on THIS host whose registered PID is currently alive."""
-    import socket
-
-    live: set[str] = set()
-    if not daemon_endpoint:
-        return live
-    local_host = socket.gethostname()
-    try:
-        agents = _loads(read_resource_sync(daemon_endpoint, "erebor://agents")) or []
-        for a in agents:
-            host = str(a.get("hostname") or "").strip()
-            if host and host != local_host:
-                continue
-            wdir = a.get("workdir")
-            pid = a.get("pid")
-            if wdir and pid and _pid_alive(int(pid)):
-                live.add(os.path.abspath(str(wdir)))
-    except Exception:  # noqa: BLE001
-        pass
-    return live
-
-
-def _next_available_worker_slots(
-    base_workdir: str, base_name: str, count: int, daemon_endpoint: str = ""
-) -> list[tuple[int, str, str]]:
-    """Return `count` (index, worker_name, worker_dir) slots skipping any directory with a live agent PID
-    (either from `.erebor_agent.pid` on disk or from `erebor://agents` on the daemon)."""
-    daemon_live = _daemon_live_workdirs(daemon_endpoint)
-    slots: list[tuple[int, str, str]] = []
-    idx = 1
-    while len(slots) < count:
-        worker_name = f"{base_name}-{idx}"
-        worker_dir = os.path.abspath(os.path.join(base_workdir, worker_name))
-        if not _workdir_has_live_agent(worker_dir) and worker_dir not in daemon_live:
-            slots.append((idx, worker_name, worker_dir))
-        idx += 1
-    return slots
-
-
-def _spawn_multi_agents(args: argparse.Namespace, base_workdir: str, daemon_endpoint: str = "") -> None:
-    """Spawn and supervise `args.count` worker agent subprocesses, each in its own workdir."""
-    count = int(args.count)
-    procs: list[tuple[subprocess.Popen, str]] = []
-    stopping = False
-
-    def _forward_signal(signum, _frame):  # noqa: ANN001
-        nonlocal stopping
-        stopping = True
-        for proc, _wdir in procs:
-            if proc.poll() is None:
-                try:
-                    proc.send_signal(signum)
-                except Exception:  # noqa: BLE001
-                    pass
-
-    try:
-        signal.signal(signal.SIGINT, _forward_signal)
-        signal.signal(signal.SIGTERM, _forward_signal)
-    except ValueError:
-        pass  # not main thread
-
-    slots = _next_available_worker_slots(base_workdir, args.name, count, daemon_endpoint=daemon_endpoint)
-    for idx, worker_name, worker_dir in slots:
-        os.makedirs(worker_dir, exist_ok=True)
-        cmd = [
-            sys.executable,
-            "-m",
-            "erebor.cli",
-            "agent",
-            "--config",
-            os.path.abspath(args.config),
-            "--name",
-            worker_name,
-            "--workdir",
-            worker_dir,
-        ]
-        if args.log_file:
-            base, ext = os.path.splitext(args.log_file)
-            worker_log = f"{base}-{idx}{ext or '.log'}"
-            cmd.extend(["--log-file", worker_log])
-        if getattr(args, "types", ""):
-            cmd.extend(["--types", args.types])
-        if getattr(args, "difficulties", ""):
-            cmd.extend(["--difficulties", args.difficulties])
-        proc = subprocess.Popen(cmd, start_new_session=True)
-        if getattr(proc, "pid", None):
-            _write_pid_file(worker_dir, proc.pid)
-        procs.append((proc, worker_dir))
-
-    try:
-        while any(proc.poll() is None for proc, _wdir in procs):
-            time.sleep(0.2)
-    except KeyboardInterrupt:
-        _forward_signal(signal.SIGINT, None)
-        for proc, _wdir in procs:
-            try:
-                proc.wait(timeout=10.0)
-            except Exception:  # noqa: BLE001
-                proc.kill()
-    finally:
-        for proc, wdir in procs:
-            _remove_pid_file(wdir, getattr(proc, "pid", None))
-
-
-def agent_main(argv: list[str] | None = None) -> None:
-    p = _add_agent_args(argparse.ArgumentParser(prog="erebor agent", description="Launch an agent harness client process."))
-    args = p.parse_args(argv)
+def _run_agent(args: argparse.Namespace, parser: argparse.ArgumentParser | None = None) -> None:
     if args.count < 1:
-        p.error("-n / --count must be >= 1")
+        if parser is not None:
+            parser.error("-n / --count must be >= 1")
+        raise SystemExit("error: -n / --count must be >= 1")
     cfg = load_agent_config(args.config)
     if getattr(args, "types", ""):
         cfg.allowed_types = [t.strip().lower() for t in args.types.split(",") if t.strip()]
     if getattr(args, "difficulties", ""):
-        from .config import normalize_difficulty
         cfg.allowed_difficulties = [normalize_difficulty(d) for d in args.difficulties.split(",") if d.strip()]
     base_workdir = os.path.abspath(args.workdir or cfg.workdir or os.getcwd())
     if args.count > 1:
-        _spawn_multi_agents(args, base_workdir, daemon_endpoint=cfg.daemon_endpoint)
+        spawn_multi_agents(args, base_workdir, daemon_endpoint=cfg.daemon_endpoint, reader=read_resource_sync)
         return
     harness = AgentHarness(cfg, name=args.name, workdir=args.workdir or cfg.workdir or None)
-    from .logging import setup_logging
-
     setup_logging(args.log_file or default_log_file("agent", harness.name, harness.agent_uid), "INFO")
-    _write_pid_file(harness.workdir, os.getpid())
+    write_pid_file(harness.workdir, os.getpid())
     try:
         asyncio.run(harness.run_forever())
     finally:
-        _remove_pid_file(harness.workdir, os.getpid())
+        remove_pid_file(harness.workdir, os.getpid())
+
+
+def _run_orchestrator(args: argparse.Namespace) -> None:
+    cfg = load_orchestrator_config(args.config)
+    setup_logging(args.log_file or cfg.logging.file or default_log_file("orchestrator"), cfg.logging.level)
+    asyncio.run(Orchestrator(cfg, reset_running=bool(getattr(args, "reset_running", False))).run_forever())
+
+
+def daemon_main(argv: list[str] | None = None) -> None:
+    """erebor daemon [--config erebor.toml] [--problem problem.toml] [--log-file PATH]"""
+    p = _add_daemon_args(argparse.ArgumentParser(prog="erebor daemon", description="Run the Erebor MCP server, queue, and dashboard."))
+    _run_daemon(p.parse_args(argv))
+
+
+def agent_main(argv: list[str] | None = None) -> None:
+    p = _add_agent_args(argparse.ArgumentParser(prog="erebor agent", description="Launch an agent harness client process."))
+    _run_agent(p.parse_args(argv), parser=p)
 
 
 def orchestrator_main(argv: list[str] | None = None) -> None:
     p = _add_orchestrator_args(argparse.ArgumentParser(prog="erebor orchestrator", description="Run the orchestrator as a standalone MCP client."))
-    args = p.parse_args(argv)
-    cfg = load_orchestrator_config(args.config)
-    from .logging import setup_logging
-    from .orchestrator import Orchestrator
-
-    setup_logging(args.log_file or cfg.logging.file or default_log_file("orchestrator"), cfg.logging.level)
-    asyncio.run(Orchestrator(cfg, reset_running=bool(getattr(args, "reset_running", False))).run_forever())
+    _run_orchestrator(p.parse_args(argv))
 
 
 def _endpoint(cfg_path: str) -> str:
@@ -277,9 +140,11 @@ def _endpoint(cfg_path: str) -> str:
 
 
 def _print_usage(usage: dict, prefix: str = "", indent: str = "  ") -> None:
-    print(f"{prefix}tokens_in={usage.get('tokens_in')} tokens_out={usage.get('tokens_out')} cost={usage.get('cost'):.4f}")
+    total_cost = float(usage.get("cost") or 0.0)
+    print(f"{prefix}tokens_in={usage.get('tokens_in')} tokens_out={usage.get('tokens_out')} cost={total_cost:.4f}")
     for m in usage.get("by_model") or []:
-        print(f"{indent}{m.get('model')}: in={m.get('tokens_in')} out={m.get('tokens_out')} cost={m.get('cost'):.4f}")
+        model_cost = float(m.get("cost") or 0.0)
+        print(f"{indent}{m.get('model')}: in={m.get('tokens_in')} out={m.get('tokens_out')} cost={model_cost:.4f}")
 
 
 def ctl_status(args) -> None:
@@ -292,7 +157,7 @@ def ctl_status(args) -> None:
     print(f"Tasks: {len(tasks)}")
     if tasks:
         by_state: dict[str, int] = {}
-        by_diff: dict[str, int] = {"easy": 0, "medium": 0, "hard": 0}
+        by_diff: dict[str, int] = {d: 0 for d in TASK_DIFFICULTIES}
         for t in tasks:
             st = str(t.get("state") or "unknown")
             by_state[st] = by_state.get(st, 0) + 1
@@ -300,7 +165,7 @@ def ctl_status(args) -> None:
                 d = str(t.get("difficulty") or "medium")
                 by_diff[d] = by_diff.get(d, 0) + 1
         st_str = " ".join(f"{k}={v}" for k, v in sorted(by_state.items()))
-        df_str = " ".join(f"{k}={by_diff.get(k, 0)}" for k in ("easy", "medium", "hard"))
+        df_str = " ".join(f"{k}={by_diff.get(k, 0)}" for k in TASK_DIFFICULTIES)
         print(f"  States: {st_str} | Difficulty: {df_str}")
     for t in tasks:
         diff = t.get("difficulty") or "medium"
@@ -351,9 +216,10 @@ def erebor_main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="erebor", description="Erebor Automated Research Platform.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    _add_daemon_args(sub.add_parser("daemon", help="Run the MCP server, queue, and dashboard."))
-    _add_orchestrator_args(sub.add_parser("orchestrator", help="Run the orchestrator as a standalone MCP client."))
-    _add_agent_args(sub.add_parser("agent", help="Launch an agent harness client process."))
+    _add_daemon_args(sub.add_parser("daemon", help="Run the MCP server, queue, and dashboard.")).set_defaults(func=_run_daemon)
+    _add_orchestrator_args(sub.add_parser("orchestrator", help="Run the orchestrator as a standalone MCP client.")).set_defaults(func=_run_orchestrator)
+    agent_parser = _add_agent_args(sub.add_parser("agent", help="Launch an agent harness client process."))
+    agent_parser.set_defaults(func=lambda a: _run_agent(a, parser=agent_parser))
 
     sub.add_parser("status", help="Show queue, run, and budget.", parents=[_add_daemon_config()]).set_defaults(func=ctl_status)
     sub.add_parser("budget", help="Show token and cost usage.", parents=[_add_daemon_config()]).set_defaults(func=ctl_budget)
@@ -367,21 +233,7 @@ def erebor_main(argv: list[str] | None = None) -> None:
     sub.add_parser("paper", help="Compile the final report into a publication-grade research paper.", parents=[_add_daemon_config()]).set_defaults(func=ctl_paper)
 
     args = p.parse_args(argv)
-    cmd = args.cmd
-    if cmd == "daemon":
-        daemon_main(_rest(argv))
-    elif cmd == "orchestrator":
-        orchestrator_main(_rest(argv))
-    elif cmd == "agent":
-        agent_main(_rest(argv))
-    else:
-        args.func(args)
-
-
-def _rest(argv: list[str] | None) -> list[str]:
-    """Return the args after the first token, falling back to sys.argv when argv is None."""
-    src = argv if argv is not None else sys.argv[1:]
-    return src[1:] if src else []
+    args.func(args)
 
 
 def main() -> None:

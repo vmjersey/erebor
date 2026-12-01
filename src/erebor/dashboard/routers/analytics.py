@@ -1,0 +1,337 @@
+"""Run Analytics & Usage dashboard page."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from fastapi import APIRouter
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+from ..context import DashboardContext
+from ..rendering import (
+    AGENT_TYPE_COLORS,
+    STATE_COLORS,
+    _agent_chip,
+    _base_html,
+    _diff_pill,
+    _empty_row,
+    _end_html,
+    _escape,
+    _fmt_dur,
+    _pill,
+    _rel_time,
+    _svg_donut,
+)
+
+_FALLBACK_PALETTE = ("#38bdf8", "#e6b74c", "#4ade80", "#c084fc", "#f97316", "#f472b6", "#22d3ee")
+
+
+def build_analytics_router(ctx: DashboardContext) -> APIRouter:
+    router = APIRouter()
+    store = ctx.store
+    budget = ctx.budget
+
+    @router.get("/usage")
+    def usage_redirect() -> RedirectResponse:
+        return RedirectResponse("/analytics", status_code=307)
+
+    @router.get("/analytics", response_class=HTMLResponse)
+    def analytics() -> str:
+        c = store.get_counters()
+        tin = int(c.get("tokens_in", 0))
+        tout = int(c.get("tokens_out", 0))
+        tot_tokens = tin + tout
+        total_cost = float(c.get("cost", 0.0)) or 0.0
+
+        max_tok = int(getattr(getattr(budget, "caps", None), "max_tokens", 0) or 0)
+        max_money = float(getattr(getattr(budget, "caps", None), "max_money", 0.0) or 0.0)
+
+        def _gauge(used: float, cap: float, unit_label: str) -> str:
+            if cap <= 0:
+                return "<small>no budget cap</small>"
+            pct = min(100.0, 100.0 * used / cap)
+            gcls = "bad" if pct >= 90 else ("warn" if pct >= 70 else "")
+            return (
+                f"<small>{unit_label} ({pct:.1f}%)</small>"
+                f"<div class='sw-gauge'><div class='sw-gauge-fill {gcls}' style='width:{pct:.1f}%'></div></div>"
+            )
+
+        usage_kpi_cards = (
+            f"<div class='sw-kpi-grid'>"
+            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Total tokens in</div><div class='sw-stat-value'>{tin:,}</div><small>prompt / input</small></div>"
+            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Total tokens out</div><div class='sw-stat-value'>{tout:,}</div><small>completion / output</small></div>"
+            f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>Total tokens</div><div class='sw-stat-value'>{tot_tokens:,}</div>"
+            f"{_gauge(tot_tokens, max_tok, f'cap {max_tok:,}')}</div>"
+            f"<div class='sw-card sw-kpi kpi-gold' style='margin:0'><div class='sw-stat-label'>Total cost</div><div class='sw-stat-value'>${total_cost:.4f}</div>"
+            f"{_gauge(total_cost, max_money, f'cap ${max_money:.2f}')}</div>"
+            f"</div>"
+        )
+
+        per = store.get_model_usage()
+        sorted_models = sorted(per.items(), key=lambda kv: -kv[1].get("cost", 0))
+        max_m_cost = max((float(d.get("cost", 0.0)) for d in per.values()), default=0.0) or 1.0
+        model_slices = [
+            (m, float(d.get("cost", 0.0)), _FALLBACK_PALETTE[i % len(_FALLBACK_PALETTE)], f"${float(d.get('cost', 0.0)):.4f}")
+            for i, (m, d) in enumerate(sorted_models)
+        ]
+        model_chart = (
+            f"<div class='sw-card'><h3>Cost Share by Model</h3>"
+            f"{_svg_donut(model_slices, f'${total_cost:.4f}', f'{len(sorted_models)} models')}</div>"
+            if any(v > 0 for _, v, _, _ in model_slices)
+            else ""
+        )
+        model_rows = "".join(
+            f"<tr><td><b>{_escape(m)}</b></td><td>{int(d.get('tokens_in', 0)):,}</td><td>{int(d.get('tokens_out', 0)):,}</td>"
+            f"<td><div class='sw-hbar-wrap'><span>${float(d.get('cost', 0)):.4f}</span>"
+            f"<div class='sw-hbar'><div class='sw-hbar-fill gold' style='width:{min(100.0, 100.0 * float(d.get('cost', 0)) / max_m_cost):.1f}%'></div></div></div></td></tr>"
+            for m, d in sorted_models
+        ) or _empty_row(4)
+        model_breakdown = (
+            f"<div class='sw-card'><h3>By model</h3>"
+            f"<div class='sw-table-wrap'><table><thead><tr><th>Model</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr></thead>"
+            f"<tbody>{model_rows}</tbody></table></div></div>"
+            if per
+            else ""
+        )
+
+        all_tasks = store.get_tasks()
+        task_by_id = {t.id: t for t in all_tasks}
+        by_task_rows = store.get_usage_by_task()
+        by_task_usage = {int(u["task_id"]): u for u in by_task_rows}
+        max_t_cost = max((float(u.get("cost", 0.0)) for u in by_task_rows), default=0.0) or 1.0
+        task_usage_rows = "".join(
+            f"<tr><td><a href='/task/{u['task_id']}'>#{u['task_id']} {_escape(getattr(task_by_id.get(u['task_id']), 'title', '') or '')}</a></td>"
+            f"<td>{int(u['tokens_in']):,}</td><td>{int(u['tokens_out']):,}</td>"
+            f"<td><div class='sw-hbar-wrap'><span>${float(u['cost']):.4f}</span>"
+            f"<div class='sw-hbar'><div class='sw-hbar-fill' style='width:{min(100.0, 100.0 * float(u['cost']) / max_t_cost):.1f}%'></div></div></div></td></tr>"
+            for u in by_task_rows
+        ) or _empty_row(4)
+        by_task_card = (
+            f"<div class='sw-card'><h3>By task</h3>"
+            f"<div class='sw-table-wrap'><table><thead><tr><th>Task</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr></thead>"
+            f"<tbody>{task_usage_rows}</tbody></table></div></div>"
+            if by_task_rows
+            else ""
+        )
+
+        total_tasks = len(all_tasks)
+        verified_tasks = [t for t in all_tasks if t.state == "verified"]
+        failed_tasks = [t for t in all_tasks if t.state == "failed"]
+        first_pass = [t for t in verified_tasks if (t.requeue_count or 0) == 0]
+        judged = len(verified_tasks) + len(failed_tasks)
+        pass_rate = (100.0 * len(verified_tasks) / judged) if judged else 0.0
+        first_pass_rate = (100.0 * len(first_pass) / len(verified_tasks)) if verified_tasks else 0.0
+
+        productive_cost = sum(float(by_task_usage.get(t.id, {}).get("cost", 0.0)) for t in verified_tasks)
+        wasted_cost = sum(float(by_task_usage.get(t.id, {}).get("cost", 0.0)) for t in failed_tasks)
+        cost_per_verified = (productive_cost / len(verified_tasks)) if verified_tasks else 0.0
+        avg_requeues = (sum(int(t.requeue_count or 0) for t in all_tasks) / total_tasks) if total_tasks else 0.0
+
+        by_type: dict[str, dict] = {}
+        for t in all_tasks:
+            at = t.required_agent_type or "(unassigned)"
+            row = by_type.setdefault(
+                at, {"total": 0, "verified": 0, "first_pass": 0, "failed": 0, "requeues": 0, "cost": 0.0}
+            )
+            row["total"] += 1
+            if t.state == "verified":
+                row["verified"] += 1
+                if (t.requeue_count or 0) == 0:
+                    row["first_pass"] += 1
+            elif t.state == "failed":
+                row["failed"] += 1
+            row["requeues"] += int(t.requeue_count or 0)
+            row["cost"] += float(by_task_usage.get(t.id, {}).get("cost", 0.0))
+
+        max_type_cost = max((d["cost"] for d in by_type.values()), default=0.0) or 1.0
+        type_rows_list: list[str] = []
+        for at, d in sorted(by_type.items(), key=lambda kv: (-kv[1]["total"], kv[0])):
+            fp_cell = (
+                f"<div class='sw-hbar-wrap'><span>{(100.0 * d['first_pass'] / d['verified']):.0f}%</span>"
+                f"<div class='sw-hbar'><div class='sw-hbar-fill ok' style='width:{100.0 * d['first_pass'] / d['verified']:.1f}%'></div></div></div>"
+                if d["verified"]
+                else "-"
+            )
+            type_rows_list.append(
+                f"<tr><td>{_agent_chip(at) if at != '(unassigned)' else _escape(at)}</td>"
+                f"<td>{d['total']}</td><td>{d['verified']}</td><td>{d['failed']}</td>"
+                f"<td>{fp_cell}</td><td>{(d['requeues'] / d['total']):.2f}</td>"
+                f"<td><div class='sw-hbar-wrap'><span>${d['cost']:.4f}</span>"
+                f"<div class='sw-hbar'><div class='sw-hbar-fill gold' style='width:{min(100.0, 100.0 * d['cost'] / max_type_cost):.1f}%'></div></div></div></td></tr>"
+            )
+        type_rows = "".join(type_rows_list) or _empty_row(7)
+
+        by_diff: dict[str, dict] = {
+            d: {"total": 0, "verified": 0, "first_pass": 0, "failed": 0, "requeues": 0, "escalated": 0, "cost": 0.0}
+            for d in ("easy", "medium", "hard")
+        }
+        for t in all_tasks:
+            if t.state == "removed":
+                continue
+            dkey = (t.difficulty or "medium").strip().lower()
+            if dkey not in by_diff:
+                dkey = "medium"
+            drow = by_diff[dkey]
+            drow["total"] += 1
+            if t.state == "verified":
+                drow["verified"] += 1
+                if (t.requeue_count or 0) == 0:
+                    drow["first_pass"] += 1
+            elif t.state == "failed":
+                drow["failed"] += 1
+            rc = int(t.requeue_count or 0)
+            drow["requeues"] += rc
+            if rc > 0 and dkey in ("medium", "hard"):
+                drow["escalated"] += 1
+            drow["cost"] += float(by_task_usage.get(t.id, {}).get("cost", 0.0))
+
+        diff_rows_list: list[str] = []
+        for d, v in by_diff.items():
+            fp_str = f"{(100.0 * v['first_pass'] / v['verified']):.0f}%" if v["verified"] else "-"
+            avg_req = (v["requeues"] / v["total"]) if v["total"] else 0.0
+            diff_rows_list.append(
+                f"<tr><td>{_diff_pill(d)}</td><td>{v['total']}</td><td>{v['verified']}</td><td>{v['failed']}</td>"
+                f"<td>{fp_str}</td><td>{avg_req:.2f}</td><td>{v['escalated']}</td><td>${v['cost']:.4f}</td></tr>"
+            )
+        diff_rows = "".join(diff_rows_list)
+
+        now = datetime.now(timezone.utc)
+        rs = store.get_run()
+        verified_per_hr = 0.0
+        if rs.started_at and verified_tasks:
+            try:
+                hrs = max((now - datetime.fromisoformat(rs.started_at)).total_seconds() / 3600.0, 1.0 / 3600.0)
+                verified_per_hr = len(verified_tasks) / hrs
+            except (TypeError, ValueError):
+                pass
+        durations = store.get_completed_task_durations()
+        avg_dur_label = _fmt_dur(sum(durations) / len(durations)) if durations else "-"
+
+        running_tasks = [t for t in all_tasks if t.state == "running"]
+        last_act_map = store.get_last_activity_map(t.id for t in running_tasks)
+        slow_rows_list: list[str] = []
+        for rt in running_tasks:
+            ref_ts = last_act_map.get(rt.id) or rt.updated_at or ""
+            try:
+                idle_s = (now - datetime.fromisoformat(ref_ts)).total_seconds() if ref_ts else 0.0
+                run_s = (now - datetime.fromisoformat(rt.updated_at)).total_seconds() if rt.updated_at else idle_s
+            except (TypeError, ValueError):
+                idle_s = run_s = 0.0
+            if run_s >= 600 or idle_s >= 300:
+                slow_rows_list.append(
+                    f"<tr><td><a href='/task/{rt.id}'>#{rt.id} {_escape(rt.title)}</a></td>"
+                    f"<td>{_agent_chip(rt.required_agent_type)}</td><td>{_diff_pill(rt.difficulty)}</td>"
+                    f"<td>{_fmt_dur(run_s)}</td><td>{_fmt_dur(idle_s)}</td></tr>"
+                )
+        slow_card = (
+            "<div class='sw-card'><h3>Slow / Potentially Stuck Tasks</h3>"
+            "<div class='sw-table-wrap'><table><thead><tr>"
+            "<th>Task</th><th>Agent</th><th>Difficulty</th><th>Running</th><th>Since Last Activity</th>"
+            f"</tr></thead><tbody>{''.join(slow_rows_list)}</tbody></table></div></div>"
+            if slow_rows_list
+            else ""
+        )
+
+        issues = store.get_recent_issues(limit=20)
+        issue_rows = "".join(
+            f"<tr><td>{_rel_time(it.get('ts'))}</td>"
+            f"<td><a href='/task/{it['task_id']}'>#{it['task_id']} {_escape((it.get('title') or '')[:45])}</a></td>"
+            f"<td>{_pill(str(it.get('kind') or ''))}</td>"
+            f"<td>{_escape((it.get('note') or '')[:180])}</td></tr>"
+            for it in issues
+        ) or _empty_row(4)
+
+        state_palette = [
+            ("Verified", sum(1 for t in all_tasks if t.state == "verified"), STATE_COLORS["verified"]),
+            ("Running", sum(1 for t in all_tasks if t.state == "running"), STATE_COLORS["running"]),
+            ("Awaiting verify", sum(1 for t in all_tasks if t.state == "completed"), STATE_COLORS["completed"]),
+            ("Queued", sum(1 for t in all_tasks if t.state == "queued"), "#94a3b8"),
+            ("Failed", sum(1 for t in all_tasks if t.state == "failed"), STATE_COLORS["failed"]),
+            ("Proposed", sum(1 for t in all_tasks if t.state == "proposed"), "#818cf8"),
+        ]
+        state_slices = [(lbl, float(cnt), col, str(cnt)) for lbl, cnt, col in state_palette if cnt > 0]
+        tot_type_cost = sum(d["cost"] for d in by_type.values())
+        if tot_type_cost > 0:
+            agent_slices = [
+                (
+                    at,
+                    d["cost"],
+                    AGENT_TYPE_COLORS.get(at.lower(), _FALLBACK_PALETTE[i % len(_FALLBACK_PALETTE)]),
+                    f"${d['cost']:.4f}",
+                )
+                for i, (at, d) in enumerate(sorted(by_type.items(), key=lambda kv: -kv[1]["cost"]))
+                if d["cost"] > 0
+            ]
+            agent_chart_title = "Cost by Agent Type"
+            agent_center = (f"${tot_type_cost:.4f}", "attributed")
+        else:
+            agent_slices = [
+                (
+                    at,
+                    float(d["total"]),
+                    AGENT_TYPE_COLORS.get(at.lower(), _FALLBACK_PALETTE[i % len(_FALLBACK_PALETTE)]),
+                    f"{d['total']} tasks",
+                )
+                for i, (at, d) in enumerate(sorted(by_type.items(), key=lambda kv: -kv[1]["total"]))
+                if d["total"] > 0
+            ]
+            agent_chart_title = "Tasks by Agent Type"
+            agent_center = (str(total_tasks), "tasks")
+        charts_row = (
+            f"<div class='sw-chart-grid'>"
+            f"<div class='sw-card' style='margin:0'><h3>Task State Distribution</h3>"
+            f"{_svg_donut(state_slices, str(total_tasks), 'total tasks')}</div>"
+            f"<div class='sw-card' style='margin:0'><h3>{agent_chart_title}</h3>"
+            f"{_svg_donut(agent_slices, agent_center[0], agent_center[1])}</div>"
+            f"</div>"
+        )
+
+        tot_active_diff = max(1, sum(v["total"] for v in by_diff.values()))
+        e_pct = 100.0 * by_diff["easy"]["total"] / tot_active_diff
+        m_pct = 100.0 * by_diff["medium"]["total"] / tot_active_diff
+        h_pct = 100.0 * by_diff["hard"]["total"] / tot_active_diff
+        diff_bar_card = (
+            f"<div class='sw-card'><h3>Difficulty Mix (Actual vs Target)</h3>"
+            f"<div style='font-size:.82rem; color:var(--muted); display:flex; justify-content:space-between'>"
+            f"<span>Actual: Easy {e_pct:.0f}% · Medium {m_pct:.0f}% · Hard {h_pct:.0f}%</span>"
+            f"<span>Target: Easy 55% · Medium 30% · Hard 15%</span></div>"
+            f"<div class='sw-pbar'>"
+            f"<div class='sw-pbar-seg seg-easy' style='width:{e_pct:.2f}%'></div>"
+            f"<div class='sw-pbar-seg seg-medium' style='width:{m_pct:.2f}%'></div>"
+            f"<div class='sw-pbar-seg seg-hard' style='width:{h_pct:.2f}%'></div>"
+            f"</div></div>"
+        )
+
+        summary_cards = (
+            f"<div class='sw-kpi-grid'>"
+            f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>Verification pass rate</div><div class='sw-stat-value ok'>{pass_rate:.1f}%</div><small>{len(verified_tasks)}/{judged} terminal judged</small></div>"
+            f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>First-pass verified</div><div class='sw-stat-value ok'>{first_pass_rate:.1f}%</div><small>{len(first_pass)}/{len(verified_tasks)} zero-requeue</small></div>"
+            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Throughput &amp; Avg Duration</div><div class='sw-stat-value'>{verified_per_hr:.1f}/hr</div><small>avg {avg_dur_label} / task</small></div>"
+            f"<div class='sw-card sw-kpi kpi-gold' style='margin:0'><div class='sw-stat-label'>Cost / verified task</div><div class='sw-stat-value'>${cost_per_verified:.4f}</div><small>avg {avg_requeues:.2f} requeues/task</small></div>"
+            f"<div class='sw-card sw-kpi kpi-bad' style='margin:0'><div class='sw-stat-label'>Productive vs Failed spend</div><div class='sw-stat-value'>${productive_cost:.4f}</div><small class='bad'>${wasted_cost:.4f} on failed tasks</small></div>"
+            f"</div>"
+        )
+        return _base_html("analytics") + (
+            f"<div class='sw-card'><h1>Run Analytics &amp; Usage</h1><p class='dim'>Token consumption, budget caps, verification efficiency, throughput, retry rates, and cost attribution across models, agent types, difficulties, and tasks.</p></div>"
+            f"{usage_kpi_cards}"
+            f"{summary_cards}"
+            f"{charts_row}"
+            f"{model_chart}"
+            f"{diff_bar_card}"
+            f"{slow_card}"
+            f"<div class='sw-card'><h3>Performance &amp; Cost by Difficulty</h3>"
+            f"<div class='sw-table-wrap'><table><thead><tr>"
+            f"<th>Difficulty</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Escalated</th><th>Attributed Cost</th>"
+            f"</tr></thead><tbody>{diff_rows}</tbody></table></div></div>"
+            f"<div class='sw-card'><h3>Performance by Agent Type</h3>"
+            f"<div class='sw-table-wrap'><table><thead><tr>"
+            f"<th>Agent Type</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Attributed Cost</th>"
+            f"</tr></thead><tbody>{type_rows}</tbody></table></div></div>"
+            f"{model_breakdown}"
+            f"{by_task_card}"
+            f"<div class='sw-card'><h3>Recent Retries &amp; Issues</h3>"
+            f"<div class='sw-table-wrap'><table><thead><tr>"
+            f"<th>Time</th><th>Task</th><th>Event</th><th>Detail</th>"
+            f"</tr></thead><tbody>{issue_rows}</tbody></table></div></div>"
+        ) + _end_html()
+
+    return router

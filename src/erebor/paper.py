@@ -7,11 +7,18 @@ from __future__ import annotations
 import json
 import re
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .logging import console, get_logger
+from .paper_manuscript import (
+    PaperManuscript,
+    _clean_scaffolding,
+    _detect_scaffolding_leaks,
+    _extract_references,
+    _norm_heading_key,
+    _parse_report_sections,
+)
 from .prompts.paper import (
     PAPER_AGENT_SYSTEM_PROMPT,
     PAPER_AUDIT_REVIEW_TEMPLATE,
@@ -36,361 +43,6 @@ if TYPE_CHECKING:
 log = get_logger()
 
 ProgressCallback = Callable[[str, str, str | None], None]
-
-SCAFFOLDING_PATTERNS = [
-    r"\[orchestrator note:.*?\]",
-    r"\[orchestrator:.*?\]",
-    r"^(Success criterion|Success):.*$",
-    r"^REPLACES failed task.*$",
-    r"ERROR:\s*file not found.*",
-    r"^Verdict:\s*(PASS|FAIL)\b.*$",
-]
-
-
-def _clean_scaffolding(text: str) -> str:
-    """Remove agent task prompts, orchestrator notes, and audit chatter from text."""
-    lines = text.splitlines()
-    cleaned: list[str] = []
-    skip = False
-
-    for line in lines:
-        s = line.strip()
-        if s.startswith("[orchestrator note:") or s.startswith("[orchestrator:"):
-            skip = True
-            if "]" in s:
-                skip = False
-            continue
-        if skip:
-            if "]" in s:
-                skip = False
-            continue
-
-        if re.match(r"^(Success criterion|Success):", s, re.IGNORECASE):
-            continue
-        if re.match(r"^REPLACES failed task", s, re.IGNORECASE):
-            continue
-        if re.match(
-            r"^(Report the exact statement|Search arXiv and the web|Run at least|Spot-check|Audit the|Audit checklist)",
-            s,
-            re.IGNORECASE,
-        ):
-            continue
-        if re.match(r"^##\s*\d+\.\d+", s):
-            continue
-        if "ERROR: file not found" in s:
-            continue
-
-        cleaned.append(line)
-
-    return "\n".join(cleaned)
-
-
-def _detect_scaffolding_leaks(text: str) -> list[str]:
-    """Return a list of leaked prompt/orchestrator scaffolding strings found in text."""
-    leaks: list[str] = []
-    checks = [
-        (r"\[orchestrator note:", "Leaked '[orchestrator note:' block"),
-        (r"Success criterion:", "Leaked 'Success criterion:' prompt instructions"),
-        (r"REPLACES failed task", "Leaked 'REPLACES failed task' marker"),
-        (r"ERROR:\s*file not found", "Leaked 'ERROR: file not found' tool failure log"),
-        (r"\bTask\s+#\d+\b", "Internal task ID reference (e.g., 'Task #123')"),
-        (r"\bParent\s+Task\s+#\d+\b", "Internal parent task ID reference"),
-    ]
-    for pattern, label in checks:
-        m = re.search(pattern, text, re.IGNORECASE)
-        if m:
-            leaks.append(f"{label} (matched '{m.group(0)}')")
-    return leaks
-
-
-def _extract_references(text: str) -> list[str]:
-    """Extract and deduplicate references from text."""
-    refs: list[str] = []
-    seen: set[str] = set()
-
-    skip_prefixes = (
-        "result:",
-        "foundational paper:",
-        "textbook treatment:",
-        "modern reference:",
-        "foundational reference:",
-        "tool limit:",
-        "supporting sentence:",
-        "note:",
-        "verdict:",
-    )
-
-    ref_section = False
-    for line in text.splitlines():
-        s = line.strip()
-        if re.match(r"^#+\s*(References|Sources|Cited Sources)", s, re.IGNORECASE):
-            ref_section = True
-            continue
-        if ref_section and s.startswith("#"):
-            ref_section = False
-            continue
-
-        if ref_section and s:
-            # Only strip a list marker (*, -, 1., [1]) when followed by whitespace so **Bold** is preserved
-            cleaned = re.sub(r"^(?:\d+\.|\[\d+\]|[*+-]\s+)\s*", "", s).strip()
-            # Fix accidentally unbalanced leading bold marker like *Author** -> **Author**
-            if re.match(r"^\*[^*]+\*\*", cleaned):
-                cleaned = "*" + cleaned
-            plain_lower = re.sub(r"[*_`]", "", cleaned).strip().lower()
-            if any(plain_lower.startswith(p) for p in skip_prefixes):
-                continue
-            norm_key = re.sub(r"[^a-zA-Z0-9]", "", cleaned.lower())[:60]
-            if norm_key and norm_key not in seen and len(cleaned) > 15:
-                seen.add(norm_key)
-                refs.append(cleaned)
-
-    return refs
-
-
-def _parse_report_sections(report_text: str) -> tuple[str, list[dict[str, Any]]]:
-    """Parse report markdown into (abstract_intro, list of section dicts)."""
-    clean_text = _clean_scaffolding(report_text)
-    lines = clean_text.splitlines()
-    body_start_idx = 0
-    summary_paras: list[str] = []
-
-    for idx, l in enumerate(lines[:40]):
-        if l.startswith("# Research Report") or l.startswith("Question:"):
-            continue
-        if l.startswith("## "):
-            body_start_idx = idx
-            break
-        if l.strip():
-            summary_paras.append(l.strip())
-
-    intro = " ".join(summary_paras)
-    parsed_sections: list[dict[str, Any]] = []
-    sec_id = 1
-
-    for block in re.split(r"\n(?=##\s+)", clean_text[body_start_idx:]):
-        b_lines = block.strip().splitlines()
-        if not b_lines:
-            continue
-        header = b_lines[0].lstrip("#").strip()
-        content = "\n".join(b_lines[1:]).strip()
-        if not content:
-            continue
-
-        # Strip leading prompt instruction lines
-        c_lines = content.splitlines()
-        while c_lines and any(
-            c_lines[0].strip().startswith(prefix)
-            for prefix in ["Report ", "State ", "Search ", "Audit ", "Check ", "Find ", "Using only", "From tasks"]
-        ):
-            c_lines.pop(0)
-        cleaned_content = "\n".join(c_lines).strip()
-        if not cleaned_content:
-            continue
-
-        parsed_sections.append(
-            {
-                "id": sec_id,
-                "title": header,
-                "content": cleaned_content,
-                "is_audit": any(
-                    w in header.lower()
-                    for w in ["audit", "search queries", "exact-phrase sweep", "locate"]
-                ),
-            }
-        )
-        sec_id += 1
-
-    return intro, parsed_sections
-
-
-def _norm_heading_key(h: str) -> str:
-    """Normalize a section heading for matching (strips leading section numbers like '1.', '§2.1')."""
-    s = h.strip().lstrip("#").strip()
-    s = re.sub(r"^(?:§\s*)?\d+(?:\.\d+)*[\.\)\s:\-]+\s*", "", s).strip()
-    return s.lower()
-
-
-@dataclass
-class PaperManuscript:
-    """Mutable working state of the research paper during the agentic loop."""
-
-    title: str = ""
-    abstract: str = ""
-    outline: list[str] = field(default_factory=list)
-    sections: dict[str, str] = field(default_factory=dict)
-    references: list[str] = field(default_factory=list)
-    audited: bool = False
-    critique_rounds: int = 0
-    finalized: bool = False
-
-    def _resolve_heading(self, heading: str) -> str:
-        """Map a candidate heading to its canonical outline entry if one matches."""
-        clean = heading.strip().lstrip("#").strip()
-        if clean in self.outline:
-            return clean
-        norm = _norm_heading_key(clean)
-        if norm:
-            for existing in self.outline:
-                if _norm_heading_key(existing) == norm:
-                    return existing
-        return clean
-
-    def pending_sections(self) -> list[str]:
-        return [s for s in self.outline if not self.sections.get(s, "").strip()]
-
-    def has_conclusion(self) -> bool:
-        for h, body in self.sections.items():
-            if "conclusion" in h.lower() and body.strip():
-                return True
-        return False
-
-    def is_complete(self) -> bool:
-        return bool(self.title.strip() and self.outline and not self.pending_sections() and self.has_conclusion())
-
-    def set_outline(self, title: str, abstract: str, sections: list[str]) -> str:
-        if title.strip():
-            self.title = _clean_scaffolding(title.strip())
-        if abstract.strip():
-            self.abstract = _clean_scaffolding(abstract.strip())
-        cleaned_secs = [s.strip().lstrip("#").strip() for s in sections if s and s.strip()]
-        if cleaned_secs:
-            # Re-key any already drafted sections to match the new canonical outline
-            new_sections: dict[str, str] = {}
-            for old_h, body in self.sections.items():
-                matched = None
-                for cand in cleaned_secs:
-                    if _norm_heading_key(cand) == _norm_heading_key(old_h):
-                        matched = cand
-                        break
-                new_sections[matched or old_h] = body
-            self.sections = new_sections
-            self.outline = cleaned_secs
-        self.audited = False
-        pending = self.pending_sections()
-        return json.dumps(
-            {
-                "ok": True,
-                "title": self.title,
-                "outline_sections": self.outline,
-                "pending_sections": pending,
-            }
-        )
-
-    def write_section(self, heading: str, content: str) -> str:
-        raw_heading = heading.strip().lstrip("#").strip()
-        if not raw_heading:
-            return json.dumps({"ok": False, "error": "Section heading cannot be empty"})
-        clean_heading = self._resolve_heading(raw_heading)
-        clean_body = _clean_scaffolding(content.strip())
-        # Strip duplicate leading markdown heading if the LLM repeated the section title at the top of content
-        b_lines = clean_body.splitlines()
-        while b_lines and not b_lines[0].strip():
-            b_lines.pop(0)
-        if b_lines and re.match(r"^#{1,3}\s+", b_lines[0].strip()):
-            first_h = b_lines[0].strip().lstrip("#").strip()
-            if (
-                _norm_heading_key(first_h) == _norm_heading_key(clean_heading)
-                or _norm_heading_key(first_h) == _norm_heading_key(raw_heading)
-            ):
-                b_lines.pop(0)
-                while b_lines and not b_lines[0].strip():
-                    b_lines.pop(0)
-                clean_body = "\n".join(b_lines).strip()
-        # Remove internal task tags like [#52] or (Task #131)
-        clean_body = re.sub(r"\(\s*Task\s+#\d+(?:\s*,\s*#\d+)*\s*\)", "", clean_body)
-        clean_body = re.sub(r"\[#\d+(?:\s*,\s*#\d+)*\]", "", clean_body)
-        self.sections[clean_heading] = clean_body
-        if clean_heading not in self.outline:
-            self.outline.append(clean_heading)
-        self.audited = False
-        pending = self.pending_sections()
-        return json.dumps(
-            {
-                "ok": True,
-                "heading": clean_heading,
-                "chars_written": len(clean_body),
-                "pending_sections": pending,
-            }
-        )
-
-    def set_references(self, references: list[str]) -> str:
-        deduped: list[str] = []
-        seen: set[str] = set()
-        for ref in references:
-            cleaned = re.sub(r"^(?:\d+\.|\[\d+\]|[*+-]\s+)\s*", "", (ref or "").strip()).strip()
-            if re.match(r"^\*[^*]+\*\*", cleaned):
-                cleaned = "*" + cleaned
-            if not cleaned:
-                continue
-            key = re.sub(r"[^a-zA-Z0-9]", "", cleaned.lower())[:60]
-            if key and key not in seen:
-                seen.add(key)
-                deduped.append(cleaned)
-        self.references = deduped
-        self.audited = False
-        return json.dumps({"ok": True, "reference_count": len(self.references)})
-
-    def is_populated(self) -> bool:
-        return bool(self.title.strip() and self.sections)
-
-    def render(self) -> str:
-        from datetime import datetime, timezone
-
-        title = self.title.strip() or "Research Paper"
-        date_str = datetime.now(timezone.utc).strftime("%B %Y")
-        parts: list[str] = [
-            f"# {title}",
-            "",
-            "**Author:** Erebor Automated Research Platform  ",
-            f"**Date:** {date_str}  ",
-            "",
-            "---",
-            "",
-        ]
-        if self.abstract.strip():
-            parts.extend(
-                [
-                    "## Abstract",
-                    "",
-                    self.abstract.strip(),
-                    "",
-                    "---",
-                    "",
-                ]
-            )
-
-        ordered_headings: list[str] = list(self.outline)
-        for h in self.sections:
-            if h not in ordered_headings:
-                ordered_headings.append(h)
-
-        for idx, heading in enumerate(ordered_headings, 1):
-            body = self.sections.get(heading, "").strip()
-            if not body:
-                continue
-            display_heading = heading if re.match(r"^(\d+\.|Abstract|Conclusion|References)", heading, re.I) else f"{idx}. {heading}"
-            parts.extend(
-                [
-                    f"## {display_heading}",
-                    "",
-                    body,
-                    "",
-                ]
-            )
-
-        if self.references:
-            parts.extend(
-                [
-                    "---",
-                    "",
-                    "## References",
-                    "",
-                ]
-            )
-            for i, ref in enumerate(self.references, 1):
-                parts.append(f"{i}. {ref}")
-
-        return "\n".join(parts).strip()
 
 
 PAPER_TOOLS: list[dict[str, Any]] = [
@@ -749,188 +401,195 @@ class PaperAgentLoop:
             "total_chars": len(rendered),
         }
 
-    def _dispatch_tool(self, name: str, args: dict[str, Any]) -> str:
-        """Execute a paper-agent tool call and return JSON/text output."""
-        try:
-            if name == "set_outline":
-                secs = list(args.get("sections") or [])
-                out = self.manuscript.set_outline(
-                    title=str(args.get("title") or ""),
-                    abstract=str(args.get("abstract") or ""),
-                    sections=secs,
-                )
-                self._emit("set_outline", f"Title: '{self.manuscript.title}' ({len(self.manuscript.outline)} sections)", push_manuscript=True)
-                return out
+    def _tool_set_outline(self, args: dict[str, Any]) -> str:
+        out = self.manuscript.set_outline(
+            title=str(args.get("title") or ""),
+            abstract=str(args.get("abstract") or ""),
+            sections=list(args.get("sections") or []),
+        )
+        self._emit("set_outline", f"Title: '{self.manuscript.title}' ({len(self.manuscript.outline)} sections)", push_manuscript=True)
+        return out
 
-            if name == "write_section":
-                heading = str(args.get("heading") or "")
-                content = str(args.get("content") or "")
-                out = self.manuscript.write_section(heading=heading, content=content)
-                self._emit(
-                    "write_section",
-                    f"Drafted section '{heading}' ({len(content)} chars, {len(self.manuscript.sections)}/{len(self.manuscript.outline)} done)",
-                    push_manuscript=True,
-                )
-                return out
+    def _tool_write_section(self, args: dict[str, Any]) -> str:
+        heading = str(args.get("heading") or "")
+        content = str(args.get("content") or "")
+        out = self.manuscript.write_section(heading=heading, content=content)
+        self._emit(
+            "write_section",
+            f"Drafted section '{heading}' ({len(content)} chars, {len(self.manuscript.sections)}/{len(self.manuscript.outline)} done)",
+            push_manuscript=True,
+        )
+        return out
 
-            if name == "set_references":
-                refs = list(args.get("references") or [])
-                out = self.manuscript.set_references(refs)
-                self._emit("set_references", f"Compiled {len(self.manuscript.references)} bibliography references", push_manuscript=True)
-                return out
+    def _tool_set_references(self, args: dict[str, Any]) -> str:
+        out = self.manuscript.set_references(list(args.get("references") or []))
+        self._emit("set_references", f"Compiled {len(self.manuscript.references)} bibliography references", push_manuscript=True)
+        return out
 
-            if name == "read_manuscript":
-                rendered = self.manuscript.render()
-                pending = [s for s in self.manuscript.outline if not self.manuscript.sections.get(s, "").strip()]
-                self._emit("read_manuscript", f"Inspected manuscript ({len(rendered)} chars, {len(pending)} pending)")
+    def _tool_read_manuscript(self, _args: dict[str, Any]) -> str:
+        rendered = self.manuscript.render()
+        pending = self.manuscript.pending_sections()
+        self._emit("read_manuscript", f"Inspected manuscript ({len(rendered)} chars, {len(pending)} pending)")
+        return json.dumps(
+            {
+                "title": self.manuscript.title,
+                "drafted_sections": list(self.manuscript.sections.keys()),
+                "pending_sections": pending,
+                "reference_count": len(self.manuscript.references),
+                "audited": self.manuscript.audited,
+                "manuscript_markdown": rendered,
+            }
+        )
+
+    def _tool_list_verified_tasks(self, _args: dict[str, Any]) -> str:
+        tasks = self._verified_tasks_list()
+        summary = [{"id": t["id"], "title": t["title"], "priority": t["priority"], "preview": t["preview"]} for t in tasks]
+        self._emit("list_verified_tasks", f"Listed {len(summary)} verified tasks/sections")
+        return json.dumps({"count": len(summary), "tasks": summary, "extracted_references": self.source_refs[:20]})
+
+    def _tool_read_task_result(self, args: dict[str, Any]) -> str:
+        tid = int(args.get("task_id") or 0)
+        if self.store is not None:
+            detail = self.store.task_detail(tid)
+            if detail and detail.get("task"):
+                t_dict = detail["task"]
+                arts = [a["name"] for a in (detail.get("artefacts") or [])]
+                self._emit("read_task_result", f"Read task #{tid} '{t_dict.get('title')}'")
                 return json.dumps(
                     {
-                        "title": self.manuscript.title,
-                        "drafted_sections": list(self.manuscript.sections.keys()),
-                        "pending_sections": pending,
-                        "reference_count": len(self.manuscript.references),
-                        "audited": self.manuscript.audited,
-                        "manuscript_markdown": rendered,
+                        "id": tid,
+                        "title": t_dict.get("title"),
+                        "result": _clean_scaffolding(t_dict.get("result") or ""),
+                        "artefacts": arts,
                     }
                 )
+        for t in self._verified_tasks_list():
+            if t["id"] == tid:
+                self._emit("read_task_result", f"Read section #{tid} '{t['title']}'")
+                return json.dumps({"id": tid, "title": t["title"], "result": t["result"], "artefacts": []})
+        return json.dumps({"error": f"No task or section found with id={tid}"})
 
-            if name == "list_verified_tasks":
-                tasks = self._verified_tasks_list()
-                summary = [
-                    {"id": t["id"], "title": t["title"], "priority": t["priority"], "preview": t["preview"]}
-                    for t in tasks
-                ]
-                self._emit("list_verified_tasks", f"Listed {len(summary)} verified tasks/sections")
-                return json.dumps({"count": len(summary), "tasks": summary, "extracted_references": self.source_refs[:20]})
+    def _tool_read_artefact(self, args: dict[str, Any]) -> str:
+        tid = int(args.get("task_id") or 0)
+        aname = str(args.get("name") or "").strip()
+        self._emit("read_artefact", f"Reading artefact '{aname}' for task #{tid}")
+        if self.store is not None:
+            for a in self.store.get_artefacts(tid):
+                if a["name"] == aname:
+                    p = Path(a["path"])
+                    if p.is_file():
+                        return p.read_text(encoding="utf-8", errors="replace")[:12000]
+        cand = Path(self.artefacts_path) / f"task-{tid}" / Path(aname).name
+        if cand.is_file():
+            return cand.read_text(encoding="utf-8", errors="replace")[:12000]
+        return json.dumps({"error": f"Artefact '{aname}' not found for task #{tid}"})
 
-            if name == "read_task_result":
-                tid = int(args.get("task_id") or 0)
-                if self.store is not None:
-                    detail = self.store.task_detail(tid)
-                    if detail and detail.get("task"):
-                        t_dict = detail["task"]
-                        arts = [a["name"] for a in (detail.get("artefacts") or [])]
-                        self._emit("read_task_result", f"Read task #{tid} '{t_dict.get('title')}'")
-                        return json.dumps(
-                            {
-                                "id": tid,
-                                "title": t_dict.get("title"),
-                                "result": _clean_scaffolding(t_dict.get("result") or ""),
-                                "artefacts": arts,
-                            }
-                        )
-                for t in self._verified_tasks_list():
-                    if t["id"] == tid:
-                        self._emit("read_task_result", f"Read section #{tid} '{t['title']}'")
-                        return json.dumps({"id": tid, "title": t["title"], "result": t["result"], "artefacts": []})
-                return json.dumps({"error": f"No task or section found with id={tid}"})
+    def _tool_search_context(self, args: dict[str, Any]) -> str:
+        query = str(args.get("query") or "").strip()
+        k = int(args.get("k") or 5)
+        hits: list[dict[str, Any]] = []
+        if self.vectors is not None and getattr(self.vectors, "enabled", False):
+            try:
+                hits.extend(self.vectors.search(query, k=k))
+            except Exception as exc:  # noqa: BLE001
+                log.debug("paper search_context vector query failed: %s", exc)
+        q_terms = [w.lower() for w in re.findall(r"\w+", query) if len(w) > 2]
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for t in self._verified_tasks_list():
+            hay = f"{t['title']} {t['result']}".lower()
+            score = sum(hay.count(term) for term in q_terms) if q_terms else 1
+            if score > 0:
+                scored.append((score, {"id": t["id"], "title": t["title"], "snippet": t["result"][:800]}))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        for _, item in scored[:k]:
+            if not any(h.get("id") == item["id"] for h in hits):
+                hits.append(item)
+        self._emit("search_context", f"Query '{query[:50]}' -> {len(hits[:k])} hit(s)")
+        return json.dumps({"query": query, "results": hits[:k]})
 
-            if name == "read_artefact":
-                tid = int(args.get("task_id") or 0)
-                aname = str(args.get("name") or "").strip()
-                self._emit("read_artefact", f"Reading artefact '{aname}' for task #{tid}")
-                if self.store is not None:
-                    for a in self.store.get_artefacts(tid):
-                        if a["name"] == aname:
-                            p = Path(a["path"])
-                            if p.is_file():
-                                return p.read_text(encoding="utf-8", errors="replace")[:12000]
-                cand = Path(self.artefacts_path) / f"task-{tid}" / Path(aname).name
-                if cand.is_file():
-                    return cand.read_text(encoding="utf-8", errors="replace")[:12000]
-                return json.dumps({"error": f"Artefact '{aname}' not found for task #{tid}"})
+    def _tool_query_graph(self, args: dict[str, Any]) -> str:
+        query = str(args.get("query") or "").strip()
+        kind = str(args.get("kind") or "").strip()
+        limit = int(args.get("limit") or 20)
+        if self.store is None or not hasattr(self.store, "query_kg"):
+            return json.dumps({"count": 0, "nodes": []})
+        res = self.store.query_kg(query=query, kind=kind, limit=limit)
+        self._emit("query_graph", f"KG query '{query[:40]}' (kind={kind or 'all'}) -> {res.get('count', 0)} node(s)")
+        return json.dumps(res, default=str)[:8000]
 
-            if name == "search_context":
-                query = str(args.get("query") or "").strip()
-                k = int(args.get("k") or 5)
-                hits: list[dict[str, Any]] = []
-                if self.vectors is not None and getattr(self.vectors, "enabled", False):
-                    try:
-                        hits.extend(self.vectors.search(query, k=k))
-                    except Exception:
-                        pass
-                q_terms = [w.lower() for w in re.findall(r"\w+", query) if len(w) > 2]
-                scored: list[tuple[int, dict[str, Any]]] = []
-                for t in self._verified_tasks_list():
-                    hay = f"{t['title']} {t['result']}".lower()
-                    score = sum(hay.count(term) for term in q_terms) if q_terms else 1
-                    if score > 0:
-                        scored.append(
-                            (
-                                score,
-                                {
-                                    "id": t["id"],
-                                    "title": t["title"],
-                                    "snippet": t["result"][:800],
-                                },
-                            )
-                        )
-                scored.sort(key=lambda x: x[0], reverse=True)
-                for _, item in scored[:k]:
-                    if not any(h.get("id") == item["id"] for h in hits):
-                        hits.append(item)
-                self._emit("search_context", f"Query '{query[:50]}' -> {len(hits[:k])} hit(s)")
-                return json.dumps({"query": query, "results": hits[:k]})
+    def _tool_read_report_section(self, args: dict[str, Any]) -> str:
+        query = str(args.get("query") or "").strip().lower()
+        matches = [
+            {"id": sec["id"], "title": sec["title"], "content": sec["content"][:3000]}
+            for sec in self.report_sections
+            if not query or query in sec["title"].lower() or query in sec["content"].lower()
+        ]
+        self._emit("read_report_section", f"Section query '{query[:40]}' -> {len(matches[:5])} match(es)")
+        return json.dumps({"query": query, "matches": matches[:5]})
 
-            if name == "query_graph":
-                query = str(args.get("query") or "").strip()
-                kind = str(args.get("kind") or "").strip()
-                limit = int(args.get("limit") or 20)
-                if self.store is None or not hasattr(self.store, "query_kg"):
-                    return json.dumps({"count": 0, "nodes": []})
-                res = self.store.query_kg(query=query, kind=kind, limit=limit)
-                self._emit("query_graph", f"KG query '{query[:40]}' (kind={kind or 'all'}) -> {res.get('count', 0)} node(s)")
-                return json.dumps(res, default=str)[:8000]
+    def _tool_arxiv_search(self, args: dict[str, Any]) -> str:
+        q = str(args.get("query") or "")
+        self._emit("arxiv_search", f"Querying arXiv for '{q[:50]}'")
+        out = run_arxiv_search(self._tool_ctx, args)
+        self.external_search_corpus.append(out)
+        return out
 
-            if name == "read_report_section":
-                query = str(args.get("query") or "").strip().lower()
-                matches = []
-                for sec in self.report_sections:
-                    if not query or query in sec["title"].lower() or query in sec["content"].lower():
-                        matches.append({"id": sec["id"], "title": sec["title"], "content": sec["content"][:3000]})
-                self._emit("read_report_section", f"Section query '{query[:40]}' -> {len(matches[:5])} match(es)")
-                return json.dumps({"query": query, "matches": matches[:5]})
+    def _tool_web_search(self, args: dict[str, Any]) -> str:
+        q = str(args.get("query") or "")
+        self._emit("web_search", f"Querying web for '{q[:50]}'")
+        out = run_web_search(self._tool_ctx, args)
+        self.external_search_corpus.append(out)
+        return out
 
-            if name == "arxiv_search":
-                q = str(args.get("query") or "")
-                self._emit("arxiv_search", f"Querying arXiv for '{q[:50]}'")
-                out = run_arxiv_search(self._tool_ctx, args)
-                self.external_search_corpus.append(out)
-                return out
+    def _tool_audit_manuscript(self, _args: dict[str, Any]) -> str:
+        audit = self._audit_manuscript()
+        self._emit(
+            "audit_manuscript",
+            f"Audit status={audit['status']} (sections={audit['sections_drafted']}/{audit['outline_total']}, issues={len(audit['issues'])})",
+        )
+        return json.dumps(audit)
 
-            if name == "web_search":
-                q = str(args.get("query") or "")
-                self._emit("web_search", f"Querying web for '{q[:50]}'")
-                out = run_web_search(self._tool_ctx, args)
-                self.external_search_corpus.append(out)
-                return out
+    def _tool_finalize_paper(self, _args: dict[str, Any]) -> str:
+        audit = self._audit_manuscript()
+        if audit["status"] != "PASS" and self.manuscript.critique_rounds < 2:
+            self.manuscript.critique_rounds += 1
+            self._emit("finalize_paper", f"Rejected finalization (needs revision): {audit['issues']}")
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "NEEDS_REVISION",
+                    "message": "Manuscript failed audit checks. Please fix the issues below before finalizing.",
+                    "audit": audit,
+                }
+            )
+        self.manuscript.finalized = True
+        self._emit("finalize_paper", f"Finalized manuscript ({audit['total_chars']} chars)", push_manuscript=True)
+        return json.dumps({"ok": True, "status": "FINALIZED", "audit": audit})
 
-            if name == "audit_manuscript":
-                audit = self._audit_manuscript()
-                self._emit(
-                    "audit_manuscript",
-                    f"Audit status={audit['status']} (sections={audit['sections_drafted']}/{audit['outline_total']}, issues={len(audit['issues'])})",
-                )
-                return json.dumps(audit)
+    _TOOL_HANDLERS: dict[str, Callable[["PaperAgentLoop", dict[str, Any]], str]] = {
+        "set_outline": _tool_set_outline,
+        "write_section": _tool_write_section,
+        "set_references": _tool_set_references,
+        "read_manuscript": _tool_read_manuscript,
+        "list_verified_tasks": _tool_list_verified_tasks,
+        "read_task_result": _tool_read_task_result,
+        "read_artefact": _tool_read_artefact,
+        "search_context": _tool_search_context,
+        "query_graph": _tool_query_graph,
+        "read_report_section": _tool_read_report_section,
+        "arxiv_search": _tool_arxiv_search,
+        "web_search": _tool_web_search,
+        "audit_manuscript": _tool_audit_manuscript,
+        "finalize_paper": _tool_finalize_paper,
+    }
 
-            if name == "finalize_paper":
-                audit = self._audit_manuscript()
-                if audit["status"] != "PASS" and self.manuscript.critique_rounds < 2:
-                    self.manuscript.critique_rounds += 1
-                    self._emit("finalize_paper", f"Rejected finalization (needs revision): {audit['issues']}")
-                    return json.dumps(
-                        {
-                            "ok": False,
-                            "status": "NEEDS_REVISION",
-                            "message": "Manuscript failed audit checks. Please fix the issues below before finalizing.",
-                            "audit": audit,
-                        }
-                    )
-                self.manuscript.finalized = True
-                self._emit("finalize_paper", f"Finalized manuscript ({audit['total_chars']} chars)", push_manuscript=True)
-                return json.dumps({"ok": True, "status": "FINALIZED", "audit": audit})
-
+    def _dispatch_tool(self, name: str, args: dict[str, Any]) -> str:
+        """Execute a paper-agent tool call and return JSON/text output."""
+        handler = self._TOOL_HANDLERS.get(name)
+        if handler is None:
             return json.dumps({"error": f"Unknown tool '{name}'"})
+        try:
+            return handler(self, args)
         except Exception as exc:  # noqa: BLE001
             return json.dumps({"error": f"{type(exc).__name__}: {exc}"})
 
@@ -1147,13 +806,12 @@ class PaperAgentLoop:
         if not self.report_text.strip():
             return "# Research Paper\n\nNo report content provided."
 
-        has_llm = self.llm is not None and (
-            bool(getattr(getattr(self.llm, "config", None), "api_key", ""))
-            or bool(getattr(getattr(self.llm, "cfg", None), "api_key", ""))
-            or hasattr(self.llm, "chat_tools")
-        )
-        if self.llm is not None and hasattr(self.llm, "config") and not getattr(self.llm.config, "api_key", ""):
+        if self.llm is None:
             has_llm = False
+        elif hasattr(self.llm, "has_live_api_key"):
+            has_llm = bool(self.llm.has_live_api_key())
+        else:
+            has_llm = hasattr(self.llm, "chat_tools")
 
         if not has_llm or self.llm is None:
             self._emit("deterministic", "No LLM API key configured; running deterministic paper synthesis...")
@@ -1306,8 +964,6 @@ class PaperAgentLoop:
 
 def generate_paper_deterministic(report_text: str, question: str = "") -> str:
     """Deterministically compile a domain-agnostic research paper from verified report markdown."""
-    from datetime import datetime, timezone
-
     title = "Research Synthesis"
     if question:
         q_clean = question.strip().rstrip("?.")
@@ -1325,96 +981,56 @@ def generate_paper_deterministic(report_text: str, question: str = "") -> str:
     code_blocks: list[str] = []
     tables: list[str] = []
     substantive_sections: dict[str, str] = {}
-
     for sec in parsed_sections:
         if sec["is_audit"]:
             continue
         content = sec["content"]
         for m in re.finditer(r"```python[\s\S]*?```", content):
-            cb = m.group(0)
-            if cb not in code_blocks:
-                code_blocks.append(cb)
+            if m.group(0) not in code_blocks:
+                code_blocks.append(m.group(0))
         for m in re.finditer(r"(\|.+?\|\n\|[-:\s|]+\|\n(?:\|.+?\|\n?)+)", content):
             tb = m.group(0).strip()
             if tb.count("\n") >= 2 and tb not in tables:
                 tables.append(tb)
         substantive_sections[sec["title"]] = content
 
-    all_refs = _extract_references(report_text)
-    date_str = datetime.now(timezone.utc).strftime("%B %Y")
-
-    paper_parts: list[str] = [
-        f"# {title}",
-        "",
-        "**Author:** Erebor Automated Research Platform  ",
-        f"**Date:** {date_str}  ",
-        "",
-        "---",
-        "",
-        "## Abstract",
-        "",
-        abstract,
-        "",
-        "---",
-        "",
-        "## 1. Introduction",
-        "",
-        (
-            f"This study investigates the following research question: **{question.strip()}**"
-            if question and question.strip()
-            else "This study synthesizes the verified findings produced by the Erebor Automated Research Platform."
-        ),
-        "",
-        intro or "The sections below compile the verified analytical, algorithmic, and experimental findings from the run.",
-        "",
-    ]
+    manuscript = PaperManuscript(title=title, abstract=abstract)
+    intro_lead = (
+        f"This study investigates the following research question: **{question.strip()}**"
+        if question and question.strip()
+        else "This study synthesizes the verified findings produced by the Erebor Automated Research Platform."
+    )
+    intro_body = intro or "The sections below compile the verified analytical, algorithmic, and experimental findings from the run."
+    manuscript.sections["1. Introduction"] = f"{intro_lead}\n\n{intro_body}"
+    manuscript.outline.append("1. Introduction")
 
     sec_num = 2
     if substantive_sections:
-        paper_parts.extend([f"## {sec_num}. Verified Findings and Analysis", ""])
+        heading = f"{sec_num}. Verified Findings and Analysis"
+        manuscript.sections[heading] = "\n\n".join(
+            f"### {sec_name}\n\n{sec_body}" for sec_name, sec_body in substantive_sections.items()
+        )
+        manuscript.outline.append(heading)
         sec_num += 1
-        for sec_name, sec_body in substantive_sections.items():
-            paper_parts.extend([f"### {sec_name}", "", sec_body, ""])
 
     if code_blocks:
-        paper_parts.extend(
-            [
-                f"## {sec_num}. Experimental Implementations",
-                "",
-                "The following self-contained Python implementations were executed and verified during the run:",
-                "",
-            ]
-        )
+        heading = f"{sec_num}. Experimental Implementations"
+        lead = "The following self-contained Python implementations were executed and verified during the run:"
+        manuscript.sections[heading] = lead + "\n\n" + "\n\n".join(code_blocks[:3])
+        manuscript.outline.append(heading)
         sec_num += 1
-        for cb in code_blocks[:3]:
-            paper_parts.extend([cb, ""])
 
     if tables:
-        paper_parts.extend(
-            [
-                f"## {sec_num}. Evidence and Comparison Matrix",
-                "",
-                tables[0],
-                "",
-            ]
-        )
-        sec_num += 1
+        heading = f"{sec_num}. Evidence and Comparison Matrix"
+        manuscript.sections[heading] = tables[0]
+        manuscript.outline.append(heading)
 
-    paper_parts.extend(
-        [
-            "## Conclusion",
-            "",
-            intro or "The verified tasks above summarize the current findings, methods, and open boundaries for this investigation.",
-            "",
-        ]
+    manuscript.sections["Conclusion"] = (
+        intro or "The verified tasks above summarize the current findings, methods, and open boundaries for this investigation."
     )
-
-    if all_refs:
-        paper_parts.extend(["---", "", "## References", ""])
-        for i, ref in enumerate(all_refs, 1):
-            paper_parts.append(f"{i}. {ref}")
-
-    return "\n".join(paper_parts).strip()
+    manuscript.outline.append("Conclusion")
+    manuscript.references = _extract_references(report_text)
+    return manuscript.render()
 
 
 def generate_research_paper(

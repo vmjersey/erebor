@@ -710,4 +710,44 @@ def test_claim_next_filters_by_types_and_difficulties(tmp_path):
     assert got3 is not None and got3[0].id == t_code_hard.id
 
 
+def test_store_phase1_regressions(tmp_path):
+    import pytest
+
+    store = TaskStore(tmp_path / "reg.db")
+
+    # add_task raises ValueError (not AssertionError) on invalid state
+    with pytest.raises(ValueError, match="invalid state"):
+        store.add_task("Bad", "d", state="not_a_state")
+
+    # get_tasks accepts a single-use generator
+    t1 = store.add_task("Q1", "d", state="queued")
+    t2 = store.add_task("R1", "d", state="running")
+    got = store.get_tasks(s for s in ("queued", "running"))
+    assert {t.id for t in got} == {t1.id, t2.id}
+
+    # submit_result is atomic: rejects non-running task without overwriting result
+    store.set_result(t1.id, "original")
+    with pytest.raises(ValueError, match="invalid transition"):
+        store.submit_result(t1.id, "overwritten", actor="agent")
+    assert store.get_task(t1.id).result == "original"
+    assert store.get_task(t1.id).state == "queued"
+
+    # submit_result succeeds on running task
+    done = store.submit_result(t2.id, "final answer", actor="agent")
+    assert done is not None and done.state == "completed" and done.result == "final answer"
+
+    # delete_task cleans up KG nodes/edges sourced from that task
+    store.ingest_kg_payload(
+        t2.id,
+        {
+            "nodes": [{"name": "Alpha", "kind": "Symbol", "summary": "s"}],
+            "edges": [],
+        },
+    )
+    assert store.kg_stats()["nodes"] == 1
+    store.delete_task(t2.id)
+    assert store.kg_stats()["nodes"] == 0
+
+
+
 

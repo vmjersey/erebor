@@ -201,3 +201,20 @@ def test_daemon_live_workdirs_filters_by_hostname(monkeypatch):
     assert os.path.abspath("/tmp/local-w") in live
     assert os.path.abspath("/tmp/remote-w") not in live
 
+
+def test_print_usage_handles_none_cost(capsys):
+    import erebor.cli as cli
+
+    cli._print_usage(
+        {
+            "tokens_in": 100,
+            "tokens_out": 50,
+            "cost": None,
+            "by_model": [{"model": "m1", "tokens_in": 100, "tokens_out": 50, "cost": None}],
+        }
+    )
+    out = capsys.readouterr().out
+    assert "cost=0.0000" in out
+    assert "m1: in=100 out=50 cost=0.0000" in out
+
+

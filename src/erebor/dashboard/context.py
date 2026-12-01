@@ -1,0 +1,159 @@
+"""Shared runtime context and thread-safe paper job runner for dashboard routers."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+import threading
+from typing import Any
+
+from ..llm import Budget, LLMClient
+from ..paper import generate_research_paper
+from ..store.db import RunState, TaskStore
+from ..store.vectors import VectorStore
+
+
+class PaperJobRunner:
+    """Thread-safe controller for background research-paper generation."""
+
+    def __init__(
+        self,
+        store: TaskStore,
+        vectors: VectorStore | None,
+        llm: LLMClient | None,
+        artefacts_path: str,
+    ) -> None:
+        self._store = store
+        self._vectors = vectors
+        self._llm = llm
+        self._artefacts_path = artefacts_path
+        self._lock = threading.Lock()
+        self._state: dict[str, Any] = {
+            "running": False,
+            "stage": "idle",
+            "message": "",
+            "error": None,
+            "activity": [],
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "running": self._state["running"],
+                "stage": self._state["stage"],
+                "message": self._state["message"],
+                "error": self._state["error"],
+                "activity": list(self._state["activity"]),
+            }
+
+    def record_progress(self, stage: str, message: str, partial_md: str | None = None) -> None:
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._state["stage"] = stage
+            self._state["message"] = message
+            self._state["activity"].append({"ts": ts, "stage": stage, "message": message})
+            if len(self._state["activity"]) > 100:
+                self._state["activity"] = self._state["activity"][-100:]
+        if partial_md and partial_md.strip():
+            self._store.save_paper(partial_md)
+
+    def has_report_source(self, rs: RunState) -> bool:
+        if rs.final_report and rs.final_report.strip():
+            return True
+        for p in (Path("report.md"), Path(self._artefacts_path) / "report.md"):
+            if p.is_file():
+                return True
+        return bool(self._store.get_tasks(["verified"]))
+
+    def resolve_report_text(self, rs: RunState) -> str:
+        report_text = rs.final_report or ""
+        if not report_text.strip():
+            for p in (Path("report.md"), Path(self._artefacts_path) / "report.md"):
+                if p.is_file():
+                    try:
+                        report_text = p.read_text(encoding="utf-8")
+                        break
+                    except OSError:
+                        pass
+        if not report_text.strip():
+            tasks = self._store.get_tasks(["verified"])
+            if tasks:
+                report_text = self._store.format_report(tasks, question=rs.question)
+        return report_text
+
+    def start(self, rs: RunState, report_text: str) -> bool:
+        """Start generation if not already running; returns True if launched."""
+        with self._lock:
+            if self._state["running"]:
+                return False
+            self._state["running"] = True
+            self._state["error"] = None
+            self._state["activity"] = []
+
+        has_live_llm = self._llm is not None and (
+            bool(self._llm.has_live_api_key())
+            if hasattr(self._llm, "has_live_api_key")
+            else bool(getattr(getattr(self._llm, "config", None), "api_key", ""))
+        )
+        self.record_progress("start", "Starting agentic paper generation loop...")
+
+        def _worker() -> None:
+            try:
+                paper_text = generate_research_paper(
+                    report_text,
+                    question=rs.question,
+                    llm=self._llm,
+                    store=self._store,
+                    vectors=self._vectors,
+                    artefacts_path=self._artefacts_path,
+                    on_progress=self.record_progress,
+                )
+                self._store.save_paper(paper_text)
+                self.record_progress("done", f"Research paper ready ({len(paper_text)} chars)")
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    self._state["error"] = f"{type(exc).__name__}: {exc}"
+                self.record_progress("error", f"Failed: {type(exc).__name__}: {exc}")
+            finally:
+                with self._lock:
+                    self._state["running"] = False
+
+        if has_live_llm:
+            threading.Thread(target=_worker, daemon=True).start()
+        else:
+            _worker()
+        return True
+
+
+@dataclass
+class DashboardContext:
+    """Shared dependencies passed into every dashboard APIRouter."""
+
+    store: TaskStore
+    vectors: VectorStore | None
+    budget: Budget
+    artefacts_path: str = "artefacts"
+    orchestrator_stale_seconds: float = 60.0
+    llm: LLMClient | None = None
+    paper_runner: PaperJobRunner = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.paper_runner = PaperJobRunner(
+            store=self.store,
+            vectors=self.vectors,
+            llm=self.llm,
+            artefacts_path=self.artefacts_path,
+        )
+
+    def artefact_path(self, relpath: str) -> Path:
+        return Path(self.artefacts_path) / relpath
+
+    def requeue_task(self, task_id: int) -> None:
+        task = self.store.get_task(task_id)
+        if task and task.state in ("completed", "failed", "verified", "removed"):
+            cid = self.store.forget_embedding(task_id)
+            if cid and self.vectors is not None:
+                self.vectors.delete(cid, task_id=task_id)
+            self.store.delete_kg_for_task(task_id)
+            self.store.set_result(task_id, "")
+            self.store.transition(task_id, "queued", actor="dashboard", detail="requeued from dashboard")

@@ -410,3 +410,23 @@ def test_audit_manuscript_strict_arxiv_doi_check(tmp_path):
     assert not any("10.1234/abc.567" in iss for iss in audit["issues"])
 
 
+def test_parse_report_sections_slices_by_line_not_char():
+    from erebor.paper import _parse_report_sections
+
+    report = (
+        "# Research Report\n\n"
+        "Question: How fast does it converge?\n\n"
+        "Summary paragraph line.\n\n"
+        "## First Section\n\n"
+        "Body of first section.\n\n"
+        "## Second Section\n\n"
+        "Body of second section.\n"
+    )
+    intro, sections = _parse_report_sections(report)
+    assert intro == "Summary paragraph line."
+    assert [s["title"] for s in sections] == ["First Section", "Second Section"]
+    assert sections[0]["content"] == "Body of first section."
+    assert sections[1]["content"] == "Body of second section."
+
+
+

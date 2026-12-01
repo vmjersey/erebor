@@ -15,7 +15,9 @@ import signal
 import socket
 import threading
 import time
+from typing import Any
 
+from .agent_workspace import ToolDedupGuard, WorkspaceStager
 from .agents import spec_for
 from .client import (
     EreborClient,
@@ -75,44 +77,9 @@ _EXEC_FAIL_RE = re.compile(
 
 def _format_kg_response(res: Any, max_chars: int = 4000, max_edges_per_node: int = 6) -> str:
     """Format a `query_graph` payload compactly so hub nodes don't trigger mid-JSON truncation."""
-    if not isinstance(res, dict):
-        return json.dumps(res, default=str)[:max_chars]
-    nodes = res.get("nodes") or []
-    stats = res.get("stats") or {}
-    if not nodes:
-        return f"KG ({stats.get('nodes', 0)} nodes, {stats.get('edges', 0)} edges): no matching entities."
-    lines = [
-        f"KG ({stats.get('nodes', len(nodes))} nodes, {stats.get('edges', 0)} edges; {len(nodes)} matched):"
-    ]
-    used = len(lines[0]) + 1
-    shown = 0
-    for n in nodes:
-        if not isinstance(n, dict):
-            continue
-        tid = n.get("source_task_id")
-        src_tag = f" [task #{tid}]" if tid else ""
-        summ = (n.get("summary") or "").strip()
-        head = f"- [{n.get('kind', '?')}] {n.get('name', '?')}{src_tag}" + (f": {summ}" if summ else "")
-        block = [head]
-        out_edges = n.get("outgoing") or []
-        in_edges = n.get("incoming") or []
-        for e in out_edges[:max_edges_per_node]:
-            det = f" ({e['detail'][:60]})" if e.get("detail") else ""
-            block.append(f"    -> {e.get('relation')} [{e.get('target_kind', '')}] {e.get('target')}{det}")
-        if len(out_edges) > max_edges_per_node:
-            block.append(f"    -> (+{len(out_edges) - max_edges_per_node} more outgoing)")
-        for e in in_edges[:max_edges_per_node]:
-            block.append(f"    <- {e.get('relation')} [{e.get('source_kind', '')}] {e.get('source')}")
-        if len(in_edges) > max_edges_per_node:
-            block.append(f"    <- (+{len(in_edges) - max_edges_per_node} more incoming)")
-        chunk = "\n".join(block)
-        if shown > 0 and used + len(chunk) + 40 > max_chars:
-            lines.append(f"... (+{len(nodes) - shown} more matched nodes)")
-            break
-        lines.append(chunk)
-        used += len(chunk) + 1
-        shown += 1
-    return "\n".join(lines)[:max_chars]
+    from .store.kg import format_kg_payload
+
+    return format_kg_payload(res, max_chars=max_chars, max_edges_per_node=max_edges_per_node)
 
 
 def _exec_log_has_failure(log_text: str) -> bool:
@@ -164,15 +131,13 @@ class AgentHarness:
         self._current_tid: int | None = None
         self._current_workdir: str | None = None
         self._current_parent_workdirs: dict[str, str] = {}
-        self._seen_queries: set[tuple[str, str]] = set()
-        self._seen_writes: set[tuple[str, str]] = set()
-        self._seen_reads: set[tuple[str, str]] = set()
+        self._stager = WorkspaceStager(self.workdir)
+        self._dedup = ToolDedupGuard()
         self._last_ok_exec_log: str = ""
         self._lease_thread: threading.Thread | None = None
         self._agent_id: int | None = None
-
-    def _identity_path(self) -> str:
-        return os.path.join(self.workdir, ".erebor_agent_id")
+        self._llm_error_streak: int = 0
+        self._llm_backoff_until: float = 0.0
 
     def _persist_agent_id(self, agent_id: int | None) -> None:
         """Record the daemon-assigned numeric id alongside the uid in the identity file."""
@@ -221,14 +186,14 @@ class AgentHarness:
             log.info("task #%s [%s] %s", tid, stage, message)
         try:
             await c.tool("report_activity", task_id=tid, stage=stage, message=message, detail=detail)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.debug("report_activity failed for task #%s: %s", tid, exc)
 
     async def _save(self, c: EreborClient, tid: int, name: str, content: str, kind: str = "text") -> None:
         try:
             await c.tool("save_artefact", task_id=tid, name=name, content=content, kind=kind)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.debug("save_artefact(%s) failed for task #%s: %s", name, tid, exc)
 
     def _start_lease(self, tid: int, ttl: float) -> None:
         """While this agent owns a task, renew the lease from a background thread so the task
@@ -241,8 +206,8 @@ class AgentHarness:
             while not self._stop and self._current_tid == tid:
                 try:
                     call_tool_sync(self.url, "renew_lease", task_id=tid, agent_id=self.agent_uid)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("renew_lease failed for task #%s: %s", tid, exc)
                 time.sleep(interval)
 
         self._lease_thread = threading.Thread(target=_loop, daemon=True)
@@ -291,128 +256,40 @@ class AgentHarness:
         return "\n\n".join(parts)
 
     async def _download_artefact_to(self, c: EreborClient, task_id: int, name: str, dest_dir: str) -> bool:
-        """Fetch a single artefact from the daemon over MCP and write it into `dest_dir` (preserving subpaths)."""
-        import base64
-        from pathlib import PurePosixPath
-
-        raw = str(name or "").replace("\\", "/").strip().lstrip("/")
-        parts = [p for p in PurePosixPath(raw).parts if p not in ("", ".", "..", "/")]
-        if not parts:
-            return False
-        rel_name = "/".join(parts)
-        try:
-            resp = _loads(await c.tool("get_artefact", task_id=int(task_id), name=rel_name)) or {}
-        except Exception:  # noqa: BLE001
-            return False
-        if not resp.get("ok"):
-            return False
-        dest = os.path.join(dest_dir, *parts)
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        enc = str(resp.get("encoding") or "utf-8").lower()
-        content = resp.get("content") or ""
-        try:
-            if enc == "base64":
-                with open(dest, "wb") as fh:
-                    fh.write(base64.b64decode(content.encode("ascii")))
-            else:
-                with open(dest, "w", encoding="utf-8") as fh:
-                    fh.write(str(content))
-            return True
-        except Exception:  # noqa: BLE001
-            return False
+        return await self._stager.download_artefact(c, task_id, name, dest_dir)
 
     async def _stage_workspace(
         self, c: EreborClient, tid: int, claimed: dict
     ) -> tuple[str, dict[str, str], dict[str, float]]:
-        """Create a local worker-side staging directory for task `tid` and sync prior + parent
-        artefacts from the daemon over MCP (zero shared disk required between daemon and workers)."""
-        stage_root = os.path.join(self.workdir, "staged", f"task-{tid}")
-        os.makedirs(stage_root, exist_ok=True)
-
-        # Download prior artefacts for this task (e.g. crash recovery / partial work)
-        for aname in claimed.get("prior_artefacts") or []:
-            await self._download_artefact_to(c, tid, str(aname), stage_root)
-
-        # Snapshot initial mtimes recursively so we only upload newly created/modified files
-        initial_mtimes: dict[str, float] = {}
-        try:
-            for root, dirs, files in os.walk(stage_root):
-                dirs[:] = [d for d in dirs if d != "_parents" and not d.startswith(".")]
-                for fn in files:
-                    if fn.startswith("."):
-                        continue
-                    fp = os.path.join(root, fn)
-                    rel = os.path.relpath(fp, stage_root).replace(os.sep, "/")
-                    initial_mtimes[rel] = os.path.getmtime(fp)
-        except OSError:
-            pass
-
-        # Download parent dependency artefacts into read-only-mounted local subdirectories
-        local_parent_dirs: dict[str, str] = {}
-        parents_root = os.path.join(stage_root, "_parents")
-        for pid_str, pnames in (claimed.get("parent_artefacts") or {}).items():
-            if not pnames:
-                continue
-            pdir = os.path.join(parents_root, f"task-{pid_str}")
-            downloaded = 0
-            for pname in pnames:
-                if await self._download_artefact_to(c, int(pid_str), str(pname), pdir):
-                    downloaded += 1
-            if downloaded > 0:
-                local_parent_dirs[str(pid_str)] = os.path.abspath(pdir)
-
-        return os.path.abspath(stage_root), local_parent_dirs, initial_mtimes
+        self._stager.base_workdir = self.workdir
+        return await self._stager.stage(c, tid, claimed)
 
     async def _upload_staged_artefacts(
         self, c: EreborClient, tid: int, stage_dir: str, initial_mtimes: dict[str, float]
     ) -> None:
-        """Recursively upload newly created or modified files from the worker's staging directory
-        back to the daemon via `save_artefact` over MCP."""
-        import base64
+        await self._stager.upload_modified(c, tid, stage_dir, initial_mtimes)
 
-        skip = {"result.md", "last_execute.log", "partial_result.md"}
-        max_bytes = 2 * 1024 * 1024
-        found: list[tuple[str, str]] = []
-        try:
-            for root, dirs, files in os.walk(stage_dir):
-                dirs[:] = sorted(d for d in dirs if d != "_parents" and not d.startswith("."))
-                for fn in sorted(files):
-                    if fn.startswith("."):
-                        continue
-                    fp = os.path.join(root, fn)
-                    rel = os.path.relpath(fp, stage_dir).replace(os.sep, "/")
-                    if rel in skip:
-                        continue
-                    found.append((rel, fp))
-        except OSError:
-            return
-        for rel, fp in found:
-            if not os.path.isfile(fp):
-                continue
+    async def _handle_llm_connection_error(self, c: EreborClient, tid: int, exc: LLMConnectionError) -> None:
+        self._llm_error_streak += 1
+        if exc.is_fatal_auth_or_quota:
+            backoff = min(300.0, 30.0 * (2 ** (self._llm_error_streak - 1)))
             try:
-                mtime = os.path.getmtime(fp)
-                if rel in initial_mtimes and mtime <= initial_mtimes[rel]:
-                    continue
-                if os.path.getsize(fp) > max_bytes:
-                    continue
-                raw = open(fp, "rb").read()
-            except OSError:
-                continue
-            ext = os.path.splitext(rel)[1].lower()
-            kind = (
-                "image" if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
-                else "code" if ext in (".py", ".sh", ".js", ".ts")
-                else "markdown" if ext == ".md"
-                else "text"
+                await c.tool("pause_run", reason=str(exc)[:240])
+            except Exception as pause_exc:  # noqa: BLE001
+                log.debug("pause_run after fatal LLM error failed: %s", pause_exc)
+            console(
+                f"erebor-agent {self.name}: FATAL LLM AUTH/QUOTA ERROR ({exc.status_code or '401/402/403'}) — "
+                f"auto-paused run and backing off {backoff:.0f}s: {exc}"
             )
-            try:
-                text = raw.decode("utf-8")
-                await c.tool("save_artefact", task_id=tid, name=rel, content=text, kind=kind, encoding="utf-8")
-            except UnicodeDecodeError:
-                b64 = base64.b64encode(raw).decode("ascii")
-                await c.tool("save_artefact", task_id=tid, name=rel, content=b64, kind=kind, encoding="base64")
-            except Exception:  # noqa: BLE001
-                pass
+        else:
+            backoff = min(120.0, 5.0 * (2 ** (self._llm_error_streak - 1)))
+            console(
+                f"erebor-agent {self.name}: LLM COMMUNICATION FAILED — cannot reach {exc.base_url} "
+                f"(backing off {backoff:.0f}s): {exc}"
+            )
+        self._llm_backoff_until = time.time() + backoff
+        log.warning("agent %s could not reach LLM for task %s (backoff=%.0fs): %s", self.name, tid, backoff, exc)
+        await self._act(c, tid, "error", f"LLM unreachable: {exc}")
 
     async def _run_once(self, c: EreborClient) -> bool:
         claim_kw: dict = {"agent_id": self.agent_uid}
@@ -478,27 +355,7 @@ class AgentHarness:
                 console(f"erebor-agent {self.name}: completed #{tid} in {elapsed:.1f}s", to_log=False)
                 log.info("agent %s completed task %s in %.1fs", self.name, tid, elapsed)
         except LLMConnectionError as exc:
-            self._llm_error_streak = getattr(self, "_llm_error_streak", 0) + 1
-            fatal = exc.is_fatal_auth_or_quota
-            if fatal:
-                backoff = min(300.0, 30.0 * (2 ** (self._llm_error_streak - 1)))
-                try:
-                    await c.tool("pause_run", reason=str(exc)[:240])
-                except Exception:  # noqa: BLE001
-                    pass
-                console(
-                    f"erebor-agent {self.name}: FATAL LLM AUTH/QUOTA ERROR ({exc.status_code or '401/402/403'}) — "
-                    f"auto-paused run and backing off {backoff:.0f}s: {exc}"
-                )
-            else:
-                backoff = min(120.0, 5.0 * (2 ** (self._llm_error_streak - 1)))
-                console(
-                    f"erebor-agent {self.name}: LLM COMMUNICATION FAILED — cannot reach {exc.base_url} "
-                    f"(backing off {backoff:.0f}s): {exc}"
-                )
-            self._llm_backoff_until = time.time() + backoff
-            log.warning("agent %s could not reach LLM for task %s (backoff=%.0fs): %s", self.name, tid, backoff, exc)
-            await self._act(c, tid, "error", f"LLM unreachable: {exc}")
+            await self._handle_llm_connection_error(c, tid, exc)
             llm_failed = True
         except Exception as exc:  # noqa: BLE001
             console(f"erebor-agent {self.name}: FAILED #{tid}: {type(exc).__name__}: {exc}")
@@ -615,9 +472,7 @@ class AgentHarness:
             c, tid, "llm_start",
             f"calling model {llm_cfg.model} [{diff}] (base={llm_cfg.base_url}, timeout={llm_cfg.timeout}s)",
         )
-        self._seen_queries = set()
-        self._seen_writes = set()
-        self._seen_reads = set()
+        self._dedup.reset()
         self._last_ok_exec_log = ""
         messages, tools = self._build_initial_messages(task, context, resume)
         use_tools = bool(tools)
@@ -825,124 +680,67 @@ class AgentHarness:
         await self._act(c, tid, "llm_done", f"final result: {len(final)} chars in {time.time()-t_fin:.1f}s")
         return final if (final or "").strip() else result
 
+    async def _call_query_graph(self, c: EreborClient, args: dict) -> str:
+        try:
+            res = _loads(
+                await c.tool(
+                    "query_graph",
+                    query=str(args.get("query", "")),
+                    kind=str(args.get("kind") or ""),
+                    limit=int(args.get("limit") or 15),
+                )
+            )
+            return _format_kg_response(res)
+        except Exception as exc:  # noqa: BLE001
+            return f"ERROR (query_graph): {type(exc).__name__}: {exc}"
+
+    async def _call_search_context(self, c: EreborClient, args: dict) -> str:
+        try:
+            hits = _loads(
+                await c.tool(
+                    "search_context",
+                    query=str(args.get("query", "")),
+                    k=int(args.get("k") or 4),
+                    agent_type=str(args.get("agent_type") or ""),
+                )
+            )
+            return json.dumps(hits, default=str)[:4000]
+        except Exception as exc:  # noqa: BLE001
+            return f"ERROR (search_context): {type(exc).__name__}: {exc}"
+
+    async def _persist_execute_log(self, c: EreborClient, tid: int, args: dict, out: str) -> None:
+        """Persist ground-truth Podman execution log so the orchestrator verifier can audit real stdout."""
+        code_src = str(args.get("code", ""))
+        if code_src.strip():
+            await self._save(c, tid, "last_execute.py", code_src, "code")
+        is_ok = out.startswith("exit_code: 0")
+        if is_ok and (
+            not self._last_ok_exec_log
+            or len(out) >= 500
+            or len(out) >= len(self._last_ok_exec_log) // 2
+        ):
+            self._last_ok_exec_log = out
+        if self._last_ok_exec_log and self._last_ok_exec_log != out:
+            saved_log = (
+                "=== LAST SUBSTANTIVE SUCCESSFUL EXECUTE (exit_code: 0) ===\n"
+                f"{self._last_ok_exec_log}\n\n"
+                "=== LATEST EXECUTE ===\n"
+                f"{out}"
+            )
+        else:
+            saved_log = out
+        await self._save(c, tid, "last_execute.log", saved_log, "log")
+
     async def _run_llm_tool(self, c: EreborClient, tid: int, task: dict, name: str, args: dict) -> str:
         """Execute one LLM-requested tool call; returns a string for the model."""
-        if name == "write":
-            import hashlib
-
-            w_path = str(args.get("path") or args.get("filename") or "").strip()
-            w_content = str(args.get("content") or "")
-            w_hash = hashlib.sha256(w_content.encode("utf-8", errors="replace")).hexdigest()[:16]
-            w_key = (w_path, w_hash)
-            if w_path and w_key in self._seen_writes:
-                log.info("task #%s [dup_guard] blocked duplicate write(%s)", tid, w_path)
-                return (
-                    f"ALREADY WRITTEN ({w_path}): you already wrote these exact file contents in this task. "
-                    "Do NOT rewrite the same file again — run `execute` (if available), make a genuine edit, "
-                    "or finalize your deliverable now."
-                )
-            if w_path:
-                self._seen_writes.add(w_key)
-                # Invalidate cached read guard for this path since its contents changed.
-                self._seen_reads = {k for k in self._seen_reads if k[0] != w_path}
-        elif name == "read":
-            r_path = str(args.get("path") or args.get("filename") or "").strip()
-            r_range = f"{args.get('start_line', '')}:{args.get('end_line', '')}:{args.get('max_chars', '')}"
-            r_key = (r_path, r_range)
-            if r_path and r_key in self._seen_reads:
-                log.info("task #%s [dup_guard] blocked duplicate read(%s)", tid, r_path)
-                return (
-                    f"ALREADY READ ({r_path}): you already read this exact file/range and it has not changed. "
-                    "Use the contents already in context and proceed to your next step."
-                )
-            if r_path:
-                self._seen_reads.add(r_key)
-        elif name == "execute":
-            # Execution may create or modify files in the workdir; clear read cache.
-            self._seen_reads.clear()
-        if name in ("web_search", "arxiv_search"):
-            norm_q = " ".join(str(args.get("query", "")).lower().split())
-            if norm_q and (name, norm_q) in self._seen_queries:
-                log.info("task #%s [dup_guard] blocked duplicate %s(%s)", tid, name, norm_q[:80])
-                return (
-                    f"ALREADY SEARCHED ({name}): you already ran this exact query in this task. "
-                    "Use `fetch_arxiv` if you need full paper equations/theorems, try a distinct query, "
-                    "or synthesize from the results already returned."
-                )
-            if norm_q:
-                self._seen_queries.add((name, norm_q))
-        elif name == "fetch_arxiv":
-            raw_id = str(args.get("arxiv_id", "")).strip().lower()
-            norm_id = re.sub(r"^arxiv:\s*", "", raw_id)
-            norm_id = re.sub(r"v\d+$", "", norm_id).strip()
-            norm_q = " ".join(str(args.get("query", "")).lower().split())
-            key = ("fetch_arxiv", f"{norm_id}|{norm_q}")
-            if norm_id and key in self._seen_queries:
-                log.info("task #%s [dup_guard] blocked duplicate fetch_arxiv(%s, %s)", tid, norm_id, norm_q[:60])
-                return (
-                    f"ALREADY FETCHED (fetch_arxiv {norm_id}): you already fetched this paper with this query. "
-                    "Use a more specific `query` (e.g. 'Theorem 1') or synthesize from the excerpt already returned."
-                )
-            if norm_id:
-                prior_for_id = sum(
-                    1 for tname, qval in self._seen_queries
-                    if tname == "fetch_arxiv" and qval.startswith(f"{norm_id}|")
-                )
-                if prior_for_id >= 3:
-                    log.info("task #%s [dup_guard] blocked excess fetch_arxiv(%s) (%d/3)", tid, norm_id, prior_for_id)
-                    return (
-                        f"FETCH CAP REACHED (fetch_arxiv {norm_id}): you have already fetched {prior_for_id} excerpts "
-                        "from this paper in this task. Do not fetch it again — synthesize your answer from the "
-                        "excerpts already returned."
-                    )
-                self._seen_queries.add(key)
+        blocked = self._dedup.check_and_record(tid, name, args)
+        if blocked is not None:
+            return blocked
         if name == "query_graph":
-            norm_q = " ".join(str(args.get("query", "")).lower().split())
-            norm_k = str(args.get("kind") or "").strip().lower()
-            gkey = ("query_graph", f"{norm_k}|{norm_q}")
-            if gkey in self._seen_queries:
-                log.info("task #%s [dup_guard] blocked duplicate query_graph(%s, %s)", tid, norm_k, norm_q[:60])
-                return (
-                    "ALREADY QUERIED (query_graph): you already ran this exact knowledge graph query in this task. "
-                    "Use a different `query`/`kind` or synthesize from the canonical entities already returned."
-                )
-            self._seen_queries.add(gkey)
-            try:
-                res = _loads(
-                    await c.tool(
-                        "query_graph",
-                        query=str(args.get("query", "")),
-                        kind=str(args.get("kind") or ""),
-                        limit=int(args.get("limit") or 15),
-                    )
-                )
-                return _format_kg_response(res)
-            except Exception as exc:  # noqa: BLE001
-                return f"ERROR (query_graph): {type(exc).__name__}: {exc}"
+            return await self._call_query_graph(c, args)
         if name == "search_context":
-            norm_q = " ".join(str(args.get("query", "")).lower().split())
-            norm_at = str(args.get("agent_type") or "").strip().lower()
-            skey = ("search_context", f"{norm_at}|{norm_q}")
-            if norm_q and skey in self._seen_queries:
-                log.info("task #%s [dup_guard] blocked duplicate search_context(%s)", tid, norm_q[:80])
-                return (
-                    "ALREADY SEARCHED (search_context): you already ran this exact context search in this task. "
-                    "Synthesize from the verified context already returned or proceed with your implementation."
-                )
-            if norm_q:
-                self._seen_queries.add(skey)
-            try:
-                hits = _loads(
-                    await c.tool(
-                        "search_context",
-                        query=str(args.get("query", "")),
-                        k=int(args.get("k") or 4),
-                        agent_type=str(args.get("agent_type") or ""),
-                    )
-                )
-                return json.dumps(hits, default=str)[:4000]
-            except Exception as exc:  # noqa: BLE001
-                return f"ERROR (search_context): {type(exc).__name__}: {exc}"
+            return await self._call_search_context(c, args)
+
         from .tools import ToolConfig, ToolContext, run_tool
 
         tc = self.cfg.tools.get(name) or ToolConfig(name=name)
@@ -957,30 +755,7 @@ class AgentHarness:
         except Exception as exc:  # noqa: BLE001
             return f"ERROR ({name}): {type(exc).__name__}: {exc}"
         if name == "execute":
-            # Persist ground-truth Podman execution log so the orchestrator verifier can audit
-            # real container exit codes / stdout rather than trusting self-reported prose.
-            # Keep the last substantive successful run alongside a trailing failed/trivial check
-            # so a late `ls`/`pip` call cannot overwrite the real benchmark output.
-            code_src = str(args.get("code", ""))
-            if code_src.strip():
-                await self._save(c, tid, "last_execute.py", code_src, "code")
-            is_ok = out.startswith("exit_code: 0")
-            if is_ok and (
-                not self._last_ok_exec_log
-                or len(out) >= 500
-                or len(out) >= len(self._last_ok_exec_log) // 2
-            ):
-                self._last_ok_exec_log = out
-            if self._last_ok_exec_log and self._last_ok_exec_log != out:
-                saved_log = (
-                    "=== LAST SUBSTANTIVE SUCCESSFUL EXECUTE (exit_code: 0) ===\n"
-                    f"{self._last_ok_exec_log}\n\n"
-                    "=== LATEST EXECUTE ===\n"
-                    f"{out}"
-                )
-            else:
-                saved_log = out
-            await self._save(c, tid, "last_execute.log", saved_log, "log")
+            await self._persist_execute_log(c, tid, args, out)
         return out
 
     async def _llm_stream(
@@ -1007,7 +782,7 @@ class AgentHarness:
                     max_tokens=max_tokens,
                     reasoning_effort=reasoning_effort,
                 )
-            except BaseException as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 holder["error"] = exc
             finally:
                 done.set()
@@ -1143,9 +918,7 @@ class AgentHarness:
             if reg and reg.get("podman"):
                 self._merge_daemon_podman(reg["podman"])
             if reg and isinstance(reg.get("pricing"), dict):
-                for m, rates in reg["pricing"].items():
-                    if isinstance(rates, dict) and m not in self.budget.pricing:
-                        self.budget.pricing[str(m)] = (float(rates.get("input", 0.0)), float(rates.get("output", 0.0)))
+                self.budget.merge_pricing(reg["pricing"])
             if reg and reg.get("agent_types"):
                 self._merge_daemon_agent_types(reg["agent_types"])
             console(

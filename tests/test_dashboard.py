@@ -710,6 +710,30 @@ def test_queue_controls_start_pause_stop(client):
     assert store.get_run().status == "ended"
 
 
+def test_dashboard_phase1_security_and_http_fixes(client):
+    tc, store = client
+
+    # Open redirect blocked on /run/start, /run/pause, /run/stop
+    for ep in ("/run/start", "/run/pause", "/run/stop"):
+        resp = tc.post(ep, data={"next": "//evil.example/phish"}, follow_redirects=False)
+        assert resp.status_code == 303
+        assert resp.headers["location"] == "/"
+
+    # Missing task returns 404
+    r_missing = tc.get("/task/99999")
+    assert r_missing.status_code == 404
+
+    # Invalid state transition returns 400 (not 500)
+    t = store.add_task("T", "d", "research", 1, "queued", "o")
+    r_bad_state = tc.post("/set-state", data={"id": str(t.id), "state": "verified"}, follow_redirects=False)
+    assert r_bad_state.status_code == 400
+
+    # Invalid SSE stream kind returns 400
+    r_bad_stream = tc.get(f"/task/{t.id}/stream?kind=bogus")
+    assert r_bad_stream.status_code == 400
+
+
+
 
 
 

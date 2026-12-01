@@ -133,6 +133,42 @@ class Budget:
             self.on_record(input_tokens, output_tokens, cost, model)
         return cost
 
+    def merge_pricing(self, raw_pricing: dict[str, Any] | None) -> None:
+        """Merge remote pricing entries without overwriting local explicit entries."""
+        if not isinstance(raw_pricing, dict):
+            return
+        with self._lock:
+            for model, rates in raw_pricing.items():
+                key = str(model)
+                if key in self.pricing:
+                    continue
+                if isinstance(rates, dict):
+                    self.pricing[key] = (float(rates.get("input", 0.0)), float(rates.get("output", 0.0)))
+                elif isinstance(rates, (list, tuple)) and len(rates) == 2:
+                    self.pricing[key] = (float(rates[0]), float(rates[1]))
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            by_model = [
+                {
+                    "model": m,
+                    "tokens_in": u.tokens_in,
+                    "tokens_out": u.tokens_out,
+                    "cost": u.cost,
+                }
+                for m, u in self.by_model.items()
+            ]
+            by_model.sort(key=lambda x: -x["cost"])
+            return {
+                "tokens_in": self.tokens_in,
+                "tokens_out": self.tokens_out,
+                "cost": self.cost,
+                "max_tokens": int(self.caps.max_tokens or 0),
+                "max_money": float(self.caps.max_money or 0.0),
+                "exhausted": bool(self.exhausted()),
+                "by_model": by_model,
+            }
+
     def exhausted(self) -> str | None:
         if self.caps.max_tokens and self.total_tokens >= self.caps.max_tokens:
             return "budget_exhausted"
@@ -155,7 +191,7 @@ def _parse_tool_args(raw: str) -> dict[str, Any]:
     try:
         parsed = json.loads(raw)
         return parsed if isinstance(parsed, dict) else {}
-    except Exception:  # noqa: BLE001
+    except json.JSONDecodeError:
         pass
     # Try closing an unterminated string/object (common when long write_section hits token limit)
     for suffix in ('"}', '"\n}', '"]}'):
@@ -163,8 +199,9 @@ def _parse_tool_args(raw: str) -> dict[str, Any]:
             parsed = json.loads(raw + suffix)
             if isinstance(parsed, dict):
                 return parsed
-        except Exception:  # noqa: BLE001
-            pass
+        except json.JSONDecodeError:
+            continue
+    _log.warning("failed to parse tool-call JSON arguments (len=%d): %.120r", len(raw), raw)
     return {}
 
 
@@ -172,9 +209,17 @@ def _parse_tool_args(raw: str) -> dict[str, Any]:
 class ChatResult:
     content: str
     tool_calls: list[ChatToolCall] = field(default_factory=list)
+    finish_reason: str = ""
+    from_reasoning: bool = False
 
     @classmethod
-    def from_choice(cls, choice: Any) -> "ChatResult":
+    def from_choice(
+        cls,
+        choice: Any,
+        *,
+        finish_reason: str = "",
+        from_reasoning: bool = False,
+    ) -> "ChatResult":
         msg = choice.message
         content = getattr(msg, "content", None) or ""
         calls: list[ChatToolCall] = []
@@ -182,31 +227,71 @@ class ChatResult:
             raw_args = getattr(tc.function, "arguments", "{}") or "{}"
             args = _parse_tool_args(raw_args)
             calls.append(ChatToolCall(id=tc.id, name=tc.function.name, arguments=args))
-        return cls(content=content, tool_calls=calls)
+        return cls(
+            content=content,
+            tool_calls=calls,
+            finish_reason=finish_reason or str(getattr(choice, "finish_reason", "") or ""),
+            from_reasoning=from_reasoning,
+        )
 
 
-def _extract_usage(resp: Any, model: str) -> tuple[int, int, float | None]:
-    """Return (input_tokens, output_tokens, cost_or_None)."""
+def _usage_from_obj(usage_obj: Any) -> tuple[int, int, float | None] | None:
+    """Extract (prompt_tokens, completion_tokens, total_cost_or_None) from an OpenAI usage object."""
+    if usage_obj is None:
+        return None
     try:
-        u = resp.usage
-        inp = int(u.prompt_tokens)
-        out = int(u.completion_tokens)
-    except Exception:
-        return 0, 0, None
-    cost = None
-    try:
-        cost = float(resp.usage.total_cost)
-    except Exception:
-        pass
+        inp = int(getattr(usage_obj, "prompt_tokens", 0) or 0)
+        out = int(getattr(usage_obj, "completion_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    cost: float | None = None
+    raw_cost = getattr(usage_obj, "total_cost", None)
+    if raw_cost is not None:
+        try:
+            cost = float(raw_cost)
+        except (TypeError, ValueError):
+            cost = None
     return inp, out, cost
+
+
+def _extract_usage(resp: Any, model: str = "") -> tuple[int, int, float | None]:
+    """Return (input_tokens, output_tokens, cost_or_None)."""
+    del model  # retained for call-site compatibility
+    parsed = _usage_from_obj(getattr(resp, "usage", None))
+    return parsed if parsed is not None else (0, 0, None)
+
+
+def _extract_choice_content(choice: Any) -> tuple[str, bool]:
+    """Return (text, from_reasoning) for a completion choice, falling back to reasoning text if empty."""
+    msg = getattr(choice, "message", None)
+    content = getattr(msg, "content", None) or ""
+    if content.strip():
+        return content, False
+    reasoning = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None) or ""
+    if reasoning:
+        return reasoning, True
+    return content, False
+
+
+def _extract_stream_event(ev: Any) -> tuple[str | None, str | None, str | None, tuple[int, int, float | None] | None]:
+    """Return (content_delta, reasoning_delta, finish_reason, usage_tuple) for one SSE chunk."""
+    usage = _usage_from_obj(getattr(ev, "usage", None))
+    try:
+        choice = ev.choices[0]
+        delta_obj = choice.delta
+        content_delta = getattr(delta_obj, "content", None)
+        reasoning_delta = getattr(delta_obj, "reasoning_content", None)
+        finish_reason = getattr(choice, "finish_reason", None)
+    except (IndexError, AttributeError, TypeError):
+        return None, None, None, usage
+    return content_delta, reasoning_delta, finish_reason, usage
 
 
 class LLMClient:
     def __init__(self, config: LLMConfig, budget: Budget) -> None:
         self.config = config
         self.budget = budget
-        self.last_finish_reason: str = ""
-        self.last_from_reasoning: bool = False  # finish_reason of the most recent chat/chat_stream call
+        self._local = threading.local()
         self._client = None
         if config.api_key:
             self._client = OpenAI(
@@ -216,15 +301,46 @@ class LLMClient:
                 max_retries=config.max_retries,
             )
 
+    @property
+    def last_finish_reason(self) -> str:
+        """Finish reason of the most recent chat/chat_stream call on this thread."""
+        return str(getattr(self._local, "finish_reason", ""))
+
+    @last_finish_reason.setter
+    def last_finish_reason(self, value: str) -> None:
+        self._local.finish_reason = str(value or "")
+
+    @property
+    def last_from_reasoning(self) -> bool:
+        """True if the most recent chat/chat_stream call on this thread fell back to reasoning text."""
+        return bool(getattr(self._local, "from_reasoning", False))
+
+    @last_from_reasoning.setter
+    def last_from_reasoning(self, value: bool) -> None:
+        self._local.from_reasoning = bool(value)
+
+    def has_live_api_key(self) -> bool:
+        return bool(self.config.api_key)
+
+    def _require_client(self) -> OpenAI:
+        if not self._client:
+            raise RuntimeError("LLMClient has no api_key configured; cannot call LLM")
+        return self._client
+
     def _request_kwargs(
         self,
         messages: list[dict[str, Any]],
         tools: Iterable[dict[str, Any]] | None,
         *,
+        temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {"model": self.config.model, "messages": messages, "temperature": self.config.temperature}
+        kwargs: dict[str, Any] = {
+            "model": self.config.model,
+            "messages": messages,
+            "temperature": self.config.temperature if temperature is None else temperature,
+        }
         if tools:
             kwargs["tools"] = list(tools)
         eff_max = self.config.max_output_tokens if max_tokens is None else int(max_tokens)
@@ -268,37 +384,36 @@ class LLMClient:
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
     ) -> Any:
-        if not self._client:
-            raise RuntimeError("LLMClient has no api_key configured; cannot call LLM")
-        kwargs = self._request_kwargs(messages, tools, max_tokens=max_tokens, reasoning_effort=reasoning_effort)
-        kwargs["temperature"] = self.config.temperature if temperature is None else temperature
+        client = self._require_client()
+        kwargs = self._request_kwargs(
+            messages,
+            tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
         t0 = time.monotonic()
         try:
-            resp = self._client.chat.completions.create(**kwargs)
+            resp = client.chat.completions.create(**kwargs)
         except Exception as exc:  # noqa: BLE001
             _raise_transport_error(exc, self.config.base_url)
             raise
         elapsed = time.monotonic() - t0
-        inp, out, cost = _extract_usage(resp, self.config.model)
+        inp, out, cost = _extract_usage(resp)
         resolved_cost = self.budget.record(inp, out, cost, self.config.model)
         choice = resp.choices[0]
-        self.last_finish_reason = str(choice.finish_reason or "")
-        msg = getattr(choice, "message", None)
-        content = getattr(msg, "content", None) or ""
-        reasoning = (
-            getattr(msg, "reasoning_content", None)
-            or getattr(msg, "reasoning", None)
-            or ""
-        )
-        self.last_from_reasoning = bool(not content.strip() and reasoning)
+        finish_reason = str(choice.finish_reason or "")
+        _, from_reasoning = _extract_choice_content(choice)
+        self.last_finish_reason = finish_reason
+        self.last_from_reasoning = from_reasoning
         _log.info(
             "llm model=%s in=%d out=%d cost=$%.5f finish=%s reasoning=%s elapsed=%.1fs",
             self.config.model,
             inp,
             out,
             resolved_cost,
-            self.last_finish_reason or "-",
-            self.last_from_reasoning,
+            finish_reason or "-",
+            from_reasoning,
             elapsed,
         )
         return choice
@@ -312,23 +427,15 @@ class LLMClient:
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
     ) -> str:
-        extra: dict[str, Any] = {}
-        if max_tokens is not None:
-            extra["max_tokens"] = max_tokens
-        if reasoning_effort is not None:
-            extra["reasoning_effort"] = reasoning_effort
-        choice = self._complete(messages, tools, temperature, **extra)
-        content = getattr(choice.message, "content", None) or ""
-        self.last_from_reasoning = False
-        if not content.strip():
-            reasoning = (
-                getattr(choice.message, "reasoning_content", None)
-                or getattr(choice.message, "reasoning", None)
-                or ""
-            )
-            if reasoning:
-                content = reasoning
-                self.last_from_reasoning = True
+        choice = self._complete(
+            messages,
+            tools,
+            temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+        content, from_reasoning = _extract_choice_content(choice)
+        self.last_from_reasoning = from_reasoning
         return content
 
     def chat_tools(
@@ -345,13 +452,35 @@ class LLMClient:
         Returns both the assistant's text content and any tool_calls it made
         (already JSON-parsed), so the harness can execute them and continue.
         """
-        extra: dict[str, Any] = {}
-        if max_tokens is not None:
-            extra["max_tokens"] = max_tokens
-        if reasoning_effort is not None:
-            extra["reasoning_effort"] = reasoning_effort
-        choice = self._complete(messages, tools, temperature, **extra)
-        return ChatResult.from_choice(choice)
+        choice = self._complete(
+            messages,
+            tools,
+            temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+        _, from_reasoning = _extract_choice_content(choice)
+        return ChatResult.from_choice(
+            choice,
+            finish_reason=str(getattr(choice, "finish_reason", "") or ""),
+            from_reasoning=from_reasoning,
+        )
+
+    def _open_stream(self, kwargs: dict[str, Any]) -> Any:
+        client = self._require_client()
+        stream_kwargs = {**kwargs, "stream": True, "stream_options": {"include_usage": True}}
+        try:
+            return client.chat.completions.create(**stream_kwargs)
+        except (openai.BadRequestError, openai.APIError):
+            stream_kwargs.pop("stream_options", None)
+            try:
+                return client.chat.completions.create(**stream_kwargs)
+            except Exception as exc:  # noqa: BLE001
+                _raise_transport_error(exc, self.config.base_url)
+                raise
+        except Exception as exc:  # noqa: BLE001
+            _raise_transport_error(exc, self.config.base_url)
+            raise
 
     def chat_stream(
         self,
@@ -365,55 +494,24 @@ class LLMClient:
     ) -> str:
         """Stream the LLM response; on_delta is called per token. Returns the full text.
         Usage/cost is recorded once the stream finishes."""
-        if not self._client:
-            raise RuntimeError("LLMClient has no api_key configured; cannot call LLM")
-        kwargs = self._request_kwargs(messages, tools, max_tokens=max_tokens, reasoning_effort=reasoning_effort)
-        kwargs["temperature"] = self.config.temperature if temperature is None else temperature
-        kwargs["stream"] = True
-        kwargs["stream_options"] = {"include_usage": True}
-        try:
-            stream = self._client.chat.completions.create(**kwargs)
-        except (openai.BadRequestError, openai.APIError):
-            kwargs.pop("stream_options", None)
-            try:
-                stream = self._client.chat.completions.create(**kwargs)
-            except Exception as exc:  # noqa: BLE001
-                _raise_transport_error(exc, self.config.base_url)
-                raise
-        except Exception as exc:  # noqa: BLE001
-            _raise_transport_error(exc, self.config.base_url)
-            raise
+        kwargs = self._request_kwargs(
+            messages,
+            tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+        stream = self._open_stream(kwargs)
         chunks: list[str] = []
         reasoning: list[str] = []
-        self.last_finish_reason = ""
-        self.last_from_reasoning = False
+        finish_reason = ""
+        from_reasoning = False
         inp, out, cost = 0, 0, None
         try:
             for ev in stream:
-                reason = None
-                fr = None
-                try:
-                    u = getattr(ev, "usage", None)
-                    if u is not None:
-                        inp = int(getattr(u, "prompt_tokens", 0) or 0)
-                        out = int(getattr(u, "completion_tokens", 0) or 0)
-                        try:
-                            if getattr(u, "total_cost", None) is not None:
-                                cost = float(u.total_cost)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-                try:
-                    choice = ev.choices[0]
-                    delta = choice.delta.content
-                    try:
-                        reason = choice.delta.reasoning_content
-                    except (IndexError, AttributeError, TypeError):
-                        reason = None
-                    fr = choice.finish_reason
-                except (IndexError, AttributeError, TypeError):
-                    delta = None
+                delta, reason, fr, usage = _extract_stream_event(ev)
+                if usage is not None:
+                    inp, out, cost = usage
                 if delta:
                     chunks.append(delta)
                     if on_delta:
@@ -421,7 +519,7 @@ class LLMClient:
                 elif reason:
                     reasoning.append(reason)
                 if fr:
-                    self.last_finish_reason = str(fr)
+                    finish_reason = str(fr)
         except Exception as exc:  # noqa: BLE001
             _raise_transport_error(exc, self.config.base_url)
             raise
@@ -430,15 +528,13 @@ class LLMClient:
             # Some reasoning models only stream chain-of-thought; fall back so the
             # call isn't silently empty, while flagging last_from_reasoning.
             full = "".join(reasoning)
-            self.last_from_reasoning = True
-        # usage may also be attached to the stream object itself
+            from_reasoning = True
+        self.last_finish_reason = finish_reason
+        self.last_from_reasoning = from_reasoning
         if not inp and not out:
-            try:
-                u = stream.usage
-                inp = int(u.prompt_tokens)
-                out = int(u.completion_tokens)
-            except Exception:
-                pass
+            stream_usage = _usage_from_obj(getattr(stream, "usage", None))
+            if stream_usage is not None:
+                inp, out, cost = stream_usage
         self.budget.record(inp, out, cost, self.config.model)
         return full
 

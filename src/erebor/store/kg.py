@@ -248,3 +248,78 @@ def extract_kg_from_task(
     except Exception as exc:  # noqa: BLE001
         log.warning("kg extraction failed (%s); falling back to heuristic", type(exc).__name__)
     return _heuristic_extract(title, body)
+
+
+def format_kg_payload(
+    res: Any,
+    *,
+    compact: bool = False,
+    max_chars: int = 4000,
+    max_edges_per_node: int = 6,
+    limit: int | None = None,
+) -> str:
+    """Format a `query_graph` payload into bounded markdown bullets.
+
+    When `compact=True` (used by orchestrator prompts), renders one bullet per node with
+    inline outgoing relations and returns `""` when no nodes match. Otherwise renders a
+    detailed header + 1-hop incoming/outgoing edge listing for agent tool output.
+    """
+    if not isinstance(res, dict):
+        return "" if compact else json.dumps(res, default=str)[:max_chars]
+    nodes = res.get("nodes") or []
+    if limit is not None:
+        nodes = nodes[:limit]
+    if compact:
+        if not nodes:
+            return ""
+        lines: list[str] = []
+        for n in nodes:
+            if not isinstance(n, dict):
+                continue
+            kind = n.get("kind") or "Entity"
+            name = n.get("name") or ""
+            summ = (n.get("summary") or "")[:160]
+            rels = [
+                f"{e.get('relation')}->{e.get('target')}"
+                for e in (n.get("outgoing") or [])[:max_edges_per_node]
+                if e.get("target")
+            ]
+            rel_txt = f" [{'; '.join(rels)}]" if rels else ""
+            lines.append(f"- [{kind}] {name}: {summ}{rel_txt}")
+        return "\n".join(lines)[:max_chars]
+
+    stats = res.get("stats") or {}
+    if not nodes:
+        return f"KG ({stats.get('nodes', 0)} nodes, {stats.get('edges', 0)} edges): no matching entities."
+    lines = [
+        f"KG ({stats.get('nodes', len(nodes))} nodes, {stats.get('edges', 0)} edges; {len(nodes)} matched):"
+    ]
+    used = len(lines[0]) + 1
+    shown = 0
+    for n in nodes:
+        if not isinstance(n, dict):
+            continue
+        tid = n.get("source_task_id")
+        src_tag = f" [task #{tid}]" if tid else ""
+        summ = (n.get("summary") or "").strip()
+        head = f"- [{n.get('kind', '?')}] {n.get('name', '?')}{src_tag}" + (f": {summ}" if summ else "")
+        block = [head]
+        out_edges = n.get("outgoing") or []
+        in_edges = n.get("incoming") or []
+        for e in out_edges[:max_edges_per_node]:
+            det = f" ({e['detail'][:60]})" if e.get("detail") else ""
+            block.append(f"    -> {e.get('relation')} [{e.get('target_kind', '')}] {e.get('target')}{det}")
+        if len(out_edges) > max_edges_per_node:
+            block.append(f"    -> (+{len(out_edges) - max_edges_per_node} more outgoing)")
+        for e in in_edges[:max_edges_per_node]:
+            block.append(f"    <- {e.get('relation')} [{e.get('source_kind', '')}] {e.get('source')}")
+        if len(in_edges) > max_edges_per_node:
+            block.append(f"    <- (+{len(in_edges) - max_edges_per_node} more incoming)")
+        chunk = "\n".join(block)
+        if shown > 0 and used + len(chunk) + 40 > max_chars:
+            lines.append(f"... (+{len(nodes) - shown} more matched nodes)")
+            break
+        lines.append(chunk)
+        used += len(chunk) + 1
+        shown += 1
+    return "\n".join(lines)[:max_chars]

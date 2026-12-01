@@ -214,3 +214,30 @@ def test_kg_canonical_normalization_unifies_symbols_citations_and_concepts(tmp_p
     assert st["nodes"] == 2
     assert st["by_kind"] == {"Symbol": 1, "Citation": 1}
 
+
+def test_format_kg_payload_compact_and_detailed():
+    from erebor.store.kg import format_kg_payload
+
+    payload = {
+        "stats": {"nodes": 2, "edges": 1},
+        "nodes": [
+            {
+                "name": "Theorem 1",
+                "kind": "Theorem",
+                "summary": "Main convergence bound",
+                "source_task_id": 7,
+                "outgoing": [{"relation": "USES_SYMBOL", "target_kind": "Symbol", "target": "alpha", "detail": "step size"}],
+                "incoming": [],
+            }
+        ],
+    }
+    detailed = format_kg_payload(payload)
+    assert "KG (2 nodes, 1 edges; 1 matched):" in detailed
+    assert "[Theorem] Theorem 1 [task #7]: Main convergence bound" in detailed
+    assert "-> USES_SYMBOL [Symbol] alpha (step size)" in detailed
+
+    compact = format_kg_payload(payload, compact=True, max_edges_per_node=3)
+    assert compact == "- [Theorem] Theorem 1: Main convergence bound [USES_SYMBOL->alpha]"
+    assert format_kg_payload({"nodes": []}, compact=True) == ""
+
+
