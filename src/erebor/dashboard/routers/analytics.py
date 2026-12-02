@@ -160,6 +160,35 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             )
         type_rows = "".join(type_rows_list) or _empty_row(7)
 
+        skill_usage = store.get_skill_usage() if hasattr(store, "get_skill_usage") else []
+        skill_rows_list: list[str] = []
+        for su in skill_usage:
+            tids = su["task_ids"]
+            stasks = [task_by_id[tid] for tid in tids if tid in task_by_id]
+            s_total = len(stasks)
+            s_ver = sum(1 for t in stasks if t.state == "verified")
+            s_fail = sum(1 for t in stasks if t.state == "failed")
+            s_fp = sum(1 for t in stasks if t.state == "verified" and (t.requeue_count or 0) == 0)
+            s_judged = s_ver + s_fail
+            s_ver_rate = f"{(100.0 * s_ver / s_judged):.0f}%" if s_judged else "-"
+            s_fp_rate = f"{(100.0 * s_fp / s_ver):.0f}%" if s_ver else "-"
+            s_avg_req = (sum(int(t.requeue_count or 0) for t in stasks) / s_total) if s_total else 0.0
+            s_cost = sum(float(by_task_usage.get(tid, {}).get("cost", 0.0)) for tid in tids)
+            skill_rows_list.append(
+                f"<tr><td><code>{_escape(su['skill'])}</code></td><td>{su['loads']}</td><td>{s_total}</td>"
+                f"<td>{s_ver}</td><td>{s_fail}</td><td>{s_ver_rate}</td><td>{s_fp_rate}</td>"
+                f"<td>{s_avg_req:.2f}</td><td>${s_cost:.4f}</td></tr>"
+            )
+        skill_card = (
+            "<div class='sw-card'><h3>Skill Effectiveness (On-Demand <code>load_skill</code>)</h3>"
+            "<div class='sw-table-wrap'><table><thead><tr>"
+            "<th>Skill</th><th>Loads</th><th>Tasks</th><th>Verified</th><th>Failed</th>"
+            "<th>Verify Rate</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Attributed Cost</th>"
+            f"</tr></thead><tbody>{''.join(skill_rows_list)}</tbody></table></div></div>"
+            if skill_rows_list
+            else ""
+        )
+
         by_diff: dict[str, dict] = {
             d: {"total": 0, "verified": 0, "first_pass": 0, "failed": 0, "requeues": 0, "escalated": 0, "cost": 0.0}
             for d in ("easy", "medium", "hard")
@@ -326,6 +355,7 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             f"<div class='sw-table-wrap'><table><thead><tr>"
             f"<th>Agent Type</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Attributed Cost</th>"
             f"</tr></thead><tbody>{type_rows}</tbody></table></div></div>"
+            f"{skill_card}"
             f"{model_breakdown}"
             f"{by_task_card}"
             f"<div class='sw-card'><h3>Recent Retries &amp; Issues</h3>"

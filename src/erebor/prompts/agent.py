@@ -87,3 +87,186 @@ AGENT_FINALIZE_RECOVERY_PROMPT = (
     "Your previous reply exhausted its token budget in reasoning without producing final text. "
     "Do NOT deliberate further — output the concise, self-contained final deliverable directly now."
 )
+
+
+def _resolve_prompts_dir(prompts_cfg: object | None, base_dir: str | None) -> "Path | None":
+    from pathlib import Path
+
+    base = Path(base_dir) if base_dir else Path.cwd()
+    raw_dir = getattr(prompts_cfg, "dir", "prompts") if prompts_cfg is not None else "prompts"
+    if not raw_dir:
+        return None
+    p = Path(raw_dir).expanduser()
+    cand = p if p.is_absolute() else (base / p)
+    return cand if cand.is_dir() else None
+
+
+def _read_prompt_file(raw_path: str, base_dir: str | None, prompts_dir: "Path | None") -> str:
+    from pathlib import Path
+
+    ref = (raw_path or "").strip()
+    if not ref:
+        return ""
+    p = Path(ref).expanduser()
+    candidates = [p] if p.is_absolute() else []
+    if not p.is_absolute():
+        if prompts_dir is not None:
+            candidates.append(prompts_dir / "agents" / p)
+            candidates.append(prompts_dir / p)
+        if base_dir:
+            candidates.append(Path(base_dir) / p)
+        candidates.append(Path.cwd() / p)
+    for cand in candidates:
+        if cand.is_file():
+            return cand.read_text(encoding="utf-8", errors="replace").strip()
+    return ""
+
+
+def _read_agent_prompt_named(prompts_dir: "Path | None", filename: str) -> str:
+    """Look up `<prompts_dir>/agents/<filename>` first, falling back to `<prompts_dir>/<filename>`."""
+    if prompts_dir is None:
+        return ""
+    for cand in (prompts_dir / "agents" / filename, prompts_dir / filename):
+        if cand.is_file():
+            text = cand.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                return text
+    return ""
+
+
+def resolve_base_prompt(
+    prompts_cfg: object | None = None,
+    base_dir: str | None = None,
+    override_text: str = "",
+) -> str:
+    """Resolve the universal agent base system prompt (user override > file > prompts/agents/base.md > AGENT_SYSTEM)."""
+    if (override_text or "").strip():
+        return override_text.strip()
+    if prompts_cfg is not None:
+        inline = str(getattr(prompts_cfg, "base_system_prompt", "") or "").strip()
+        if inline:
+            return inline
+        prompts_dir = _resolve_prompts_dir(prompts_cfg, base_dir)
+        from_file = _read_prompt_file(
+            str(getattr(prompts_cfg, "base_system_prompt_file", "") or ""),
+            base_dir,
+            prompts_dir,
+        )
+        if from_file:
+            return from_file
+        auto_base = _read_agent_prompt_named(prompts_dir, "base.md")
+        if auto_base:
+            return auto_base
+    return AGENT_SYSTEM
+
+
+def resolve_append_prompt(
+    prompts_cfg: object | None = None,
+    base_dir: str | None = None,
+    extra_text: str = "",
+) -> str:
+    """Resolve global appended instructions (`append_system_prompt`, `append_system_prompt_file`, `prompts/agents/append.md`)."""
+    parts: list[str] = []
+    if prompts_cfg is not None:
+        prompts_dir = _resolve_prompts_dir(prompts_cfg, base_dir)
+        from_file = _read_prompt_file(
+            str(getattr(prompts_cfg, "append_system_prompt_file", "") or ""),
+            base_dir,
+            prompts_dir,
+        )
+        if from_file:
+            parts.append(from_file)
+        else:
+            auto_append = _read_agent_prompt_named(prompts_dir, "append.md")
+            if auto_append:
+                parts.append(auto_append)
+        inline = str(getattr(prompts_cfg, "append_system_prompt", "") or "").strip()
+        if inline and inline not in parts:
+            parts.append(inline)
+    extra = (extra_text or "").strip()
+    if extra and extra not in parts:
+        parts.append(extra)
+    return "\n\n".join(parts)
+
+
+def resolve_role_prompt(
+    agent_type: object | None = None,
+    prompts_cfg: object | None = None,
+    base_dir: str | None = None,
+) -> str:
+    """Resolve an agent type's role prompt (`system_prompt_file` > `prompts/agents/<id>.md` > inline `system_prompt`)."""
+    if agent_type is None:
+        return ""
+    prompts_dir = _resolve_prompts_dir(prompts_cfg, base_dir)
+    inline = str(getattr(agent_type, "system_prompt", "") or "").strip()
+    explicit_file = str(getattr(agent_type, "system_prompt_file", "") or "").strip()
+    if explicit_file:
+        file_text = _read_prompt_file(explicit_file, base_dir, prompts_dir)
+        if file_text:
+            return f"{file_text}\n\n{inline}" if (inline and inline != file_text) else file_text
+    tid = str(getattr(agent_type, "id", "") or "").strip()
+    if tid:
+        auto_role = _read_agent_prompt_named(prompts_dir, f"{tid}.md")
+        if auto_role:
+            return auto_role
+    return inline
+
+
+def compose_agent_system_prompt(
+    agent_type: object | None = None,
+    prompts_cfg: object | None = None,
+    skills_cfg: object | None = None,
+    base_dir: str | None = None,
+    on_demand_catalog: dict[str, dict[str, str]] | None = None,
+) -> str:
+    """Compose the final system prompt for a worker agent: base + role + append + wired skills + on-demand catalog."""
+    from ..skills import format_skill_catalog, load_skills
+
+    parts: list[str] = []
+    replace_base = bool(getattr(agent_type, "replace_base_prompt", False)) if agent_type is not None else False
+    if not replace_base:
+        # Local [prompts] config overrides synced orchestrator base_system_prompt if explicitly set,
+        # otherwise synced agent_type.base_system_prompt overrides built-in AGENT_SYSTEM.
+        local_base = resolve_base_prompt(prompts_cfg=prompts_cfg, base_dir=base_dir)
+        synced_base = str(getattr(agent_type, "base_system_prompt", "") or "").strip() if agent_type is not None else ""
+        base_prompt = local_base if local_base != AGENT_SYSTEM else (synced_base or AGENT_SYSTEM)
+        if base_prompt:
+            parts.append(base_prompt)
+
+    role_prompt = resolve_role_prompt(agent_type=agent_type, prompts_cfg=prompts_cfg, base_dir=base_dir)
+    if role_prompt:
+        parts.append(role_prompt)
+
+    synced_append = str(getattr(agent_type, "append_system_prompt", "") or "").strip() if agent_type is not None else ""
+    append_prompt = resolve_append_prompt(prompts_cfg=prompts_cfg, base_dir=base_dir, extra_text=synced_append)
+    if append_prompt:
+        parts.append(append_prompt)
+
+    skill_refs: list = []
+    if skills_cfg is not None:
+        skill_refs.extend(getattr(skills_cfg, "global_skills", None) or [])
+    if agent_type is not None:
+        skill_refs.extend(getattr(agent_type, "skills", None) or [])
+
+    disabled: list[str] = []
+    if skills_cfg is not None:
+        disabled.extend(getattr(skills_cfg, "disabled_skills", None) or [])
+    if agent_type is not None:
+        disabled.extend(getattr(agent_type, "disabled_skills", None) or [])
+
+    skills_dir = getattr(skills_cfg, "dir", None) if skills_cfg is not None else None
+    skills_text = load_skills(
+        skill_refs,
+        base_dir=base_dir,
+        skills_dir=skills_dir,
+        disabled_skills=disabled,
+    )
+    if skills_text:
+        parts.append(skills_text)
+
+    if on_demand_catalog and not replace_base:
+        catalog_text = format_skill_catalog(on_demand_catalog)
+        if catalog_text:
+            parts.append(catalog_text)
+
+    return "\n\n".join(parts)

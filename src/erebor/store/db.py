@@ -1331,6 +1331,33 @@ class TaskStore:
                 pass
         return out
 
+    def get_skill_usage(self) -> list[dict[str, Any]]:
+        """Aggregate on-demand skill loads (`stage='skill'`) from task_activity.
+
+        Returns a list of `{skill, loads, task_ids}` sorted by load count descending.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT task_id, detail, message FROM task_activity WHERE stage='skill' ORDER BY id ASC"
+            ).fetchall()
+        agg: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            name = str(r["detail"] or "").strip()
+            if not name:
+                msg = str(r["message"] or "")
+                m = re.search(r"loaded skill '([^']+)'", msg)
+                if m:
+                    name = m.group(1).strip()
+            if not name:
+                continue
+            entry = agg.setdefault(name, {"skill": name, "loads": 0, "task_ids": set()})
+            entry["loads"] += 1
+            entry["task_ids"].add(int(r["task_id"]))
+        return [
+            {"skill": d["skill"], "loads": d["loads"], "task_ids": sorted(d["task_ids"])}
+            for d in sorted(agg.values(), key=lambda x: (-x["loads"], x["skill"]))
+        ]
+
     # ---- Research Knowledge Graph (delegated to KnowledgeGraphStore) ----
     def upsert_kg_node(
         self,

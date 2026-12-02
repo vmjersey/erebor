@@ -1,3 +1,8 @@
+---
+name: code_rigor_check
+description: "Execution and interface rigor checklist for sandboxed Python tasks: inspect parent artefacts first, avoid consecutive writes without execution, forbid stubbed metrics, and report final code with verbatim stdout."
+---
+
 SKILL: Code Interface & Execution Rigor
 - Each `execute` call runs in a fresh, stateless Podman container (`cwd=/work`). Run a quick `pip list` on your first execute call to discover installed packages (e.g. numpy, scipy, sympy, pandas, scikit-learn) and use vectorized libraries when available.
 - Inspect parent artefacts FIRST: before importing or calling functions from `/work/parents/task-<pid>/`, call `read` on the parent file to verify exact function names, arguments, and return dict keys (never guess keys).

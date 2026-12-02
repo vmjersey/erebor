@@ -83,3 +83,29 @@ PAPER_AUDIT_REVIEW_TEMPLATE = (
     "Review the audit result above. If any sections are pending or issues are listed, "
     "fix them using `write_section` and `set_references`, then call `finalize_paper`."
 )
+
+PAPER_PROMPTS: dict[str, str] = {
+    "system": PAPER_AGENT_SYSTEM_PROMPT,
+    "outline": PAPER_OUTLINE_SYSTEM,
+    "expand_outline": PAPER_EXPAND_OUTLINE_SYSTEM,
+}
+
+
+def resolve_paper_prompt(
+    name: str,
+    prompts_cfg: object | None = None,
+    base_dir: str | None = None,
+) -> str:
+    """Resolve a paper-agent system prompt (`prompts/paper/<name>.md` > built-in constant)."""
+    from .agent import _resolve_prompts_dir
+
+    key = name.removeprefix("paper/").removeprefix("paper_")
+    default = PAPER_PROMPTS[key]
+    prompts_dir = _resolve_prompts_dir(prompts_cfg, base_dir)
+    if prompts_dir is not None:
+        cand = prompts_dir / "paper" / f"{key}.md"
+        if cand.is_file():
+            text = cand.read_text(encoding="utf-8", errors="replace").strip()
+            if text and text != default.strip():
+                return text
+    return default

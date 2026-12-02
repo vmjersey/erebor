@@ -131,6 +131,7 @@ class AgentHarness:
         self._current_tid: int | None = None
         self._current_workdir: str | None = None
         self._current_parent_workdirs: dict[str, str] = {}
+        self._current_on_demand_skills: dict[str, dict[str, str]] = {}
         self._stager = WorkspaceStager(self.workdir)
         self._dedup = ToolDedupGuard()
         self._last_ok_exec_log: str = ""
@@ -375,17 +376,28 @@ class AgentHarness:
         return not llm_failed
 
     def _build_initial_messages(self, task: dict, context: list, resume: str = "") -> tuple[list[dict], list[dict]]:
-        from .skills import load_skills
+        from .prompts.agent import compose_agent_system_prompt
+        from .skills import collect_on_demand_skills
 
         atype_cfg = self.agent_types_by_id.get(task.get("required_agent_type") or "")
-        system = AGENT_SYSTEM
-        if atype_cfg and atype_cfg.system_prompt.strip():
-            # Compose the universal output rules with the type-specific role/instructions.
-            system = f"{AGENT_SYSTEM}\n\n{atype_cfg.system_prompt.strip()}"
-        if atype_cfg and getattr(atype_cfg, "skills", None):
-            skills_text = load_skills(atype_cfg.skills, base_dir=self.cfg.config_dir or self.workdir)
-            if skills_text:
-                system = f"{system}\n\n{skills_text}"
+        wired = list(getattr(atype_cfg, "skills", None) or []) if atype_cfg is not None else []
+        disabled = list(getattr(atype_cfg, "disabled_skills", None) or []) if atype_cfg is not None else []
+
+        self._current_on_demand_skills = collect_on_demand_skills(
+            synced_skills=getattr(atype_cfg, "available_skills", None) if atype_cfg is not None else None,
+            wired_skills=wired,
+            disabled_skills=disabled,
+            scan_local=False,
+        )
+        from .config import AgentPromptsConfig
+
+        system = compose_agent_system_prompt(
+            agent_type=atype_cfg,
+            prompts_cfg=AgentPromptsConfig(dir=""),
+            skills_cfg=None,
+            base_dir=self.cfg.config_dir or self.workdir,
+            on_demand_catalog=self._current_on_demand_skills,
+        )
         messages: list[dict] = [
             {"role": "system", "content": system},
             {
@@ -398,7 +410,11 @@ class AgentHarness:
                 ),
             },
         ]
-        tools = spec_for(atype_cfg, self.cfg.tools) if atype_cfg else []
+        tools = (
+            spec_for(atype_cfg, self.cfg.tools, include_load_skill=bool(self._current_on_demand_skills))
+            if atype_cfg
+            else []
+        )
         return messages, tools
 
     async def _execute_tool_calls(
@@ -420,9 +436,18 @@ class AgentHarness:
         )
         for tc in tool_calls:
             out = await self._run_llm_tool(c, tid, task, tc.name, tc.arguments)
-            label = f"podman/{tc.name}" if tc.name == "execute" else tc.name
-            await self._act(c, tid, "tool", f"{label} -> {len(out)} chars")
-            console(f"  -> tool {label}({json.dumps(tc.arguments)[:80]}) -> {len(out)} chars")
+            if tc.name == "load_skill":
+                skill_name = str(tc.arguments.get("name") or "").strip()
+                if skill_name and not out.startswith("ERROR:"):
+                    await self._act(c, tid, "skill", f"loaded skill '{skill_name}' ({len(out)} chars)", detail=skill_name)
+                    log.info("agent %s task #%d loaded skill '%s' (%d chars)", self.name, tid, skill_name, len(out))
+                else:
+                    await self._act(c, tid, "tool", f"load_skill({skill_name}) -> error ({len(out)} chars)")
+                console(f"  -> skill load_skill({skill_name!r}) -> {len(out)} chars")
+            else:
+                label = f"podman/{tc.name}" if tc.name == "execute" else tc.name
+                await self._act(c, tid, "tool", f"{label} -> {len(out)} chars")
+                console(f"  -> tool {label}({json.dumps(tc.arguments)[:80]}) -> {len(out)} chars")
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": out})
 
     async def _maybe_run_inline_code(
@@ -733,11 +758,23 @@ class AgentHarness:
             saved_log = out
         await self._save(c, tid, "last_execute.log", saved_log, "log")
 
+    def _call_load_skill(self, args: dict) -> str:
+        name = str(args.get("name") or "").strip()
+        if not name:
+            return "ERROR: load_skill requires a non-empty 'name'."
+        entry = self._current_on_demand_skills.get(name)
+        if entry is None:
+            avail = ", ".join(sorted(self._current_on_demand_skills)) or "(none)"
+            return f"ERROR: Unknown or unavailable skill '{name}'. Available on-demand skills: {avail}"
+        return f"# Skill: {name}\n\n{entry['content']}"
+
     async def _run_llm_tool(self, c: EreborClient, tid: int, task: dict, name: str, args: dict) -> str:
         """Execute one LLM-requested tool call; returns a string for the model."""
         blocked = self._dedup.check_and_record(tid, name, args)
         if blocked is not None:
             return blocked
+        if name == "load_skill":
+            return self._call_load_skill(args)
         if name == "query_graph":
             return await self._call_query_graph(c, args)
         if name == "search_context":
@@ -881,6 +918,12 @@ class AgentHarness:
                 system_prompt=str(raw.get("system_prompt") or ""),
                 tools=list(raw.get("tools") or []),
                 skills=list(raw.get("skills") or []),
+                system_prompt_file=str(raw.get("system_prompt_file") or ""),
+                replace_base_prompt=bool(raw.get("replace_base_prompt", False)),
+                disabled_skills=list(raw.get("disabled_skills") or []),
+                base_system_prompt=str(raw.get("base_system_prompt") or ""),
+                append_system_prompt=str(raw.get("append_system_prompt") or ""),
+                available_skills=list(raw.get("available_skills") or []),
             )
 
     def _merge_daemon_podman(self, daemon_podman: dict | None) -> None:

@@ -47,6 +47,7 @@ from .prompts import (
     REPORT_INTRO_SYSTEM,
     REWRITE_SYSTEM,
     VERIFY_SYSTEM,
+    resolve_orchestrator_prompt,
 )
 from .store.db import TaskStore
 
@@ -80,7 +81,7 @@ class Orchestrator:
         self.budget = Budget(caps=caps, pricing=cfg.pricing)
         self.usage = UsageReporter(self.url)
         self.budget.on_record = self.usage.push
-        self.llm = LLMClient(cfg.llm, self.budget) if cfg.llm.api_key else None
+        self.llm = LLMClient(cfg.llm, self.budget) if (cfg.llm.api_key or "").strip() else None
         self._stop = False
         self._seen_completed: set[int] = set()
         self._seen_proposed: set[int] = set()
@@ -99,6 +100,14 @@ class Orchestrator:
         self._last_reclaim_ts = 0.0
         self.workdir = normalize_workdir()
         self.agent_uid = self._load_or_create_identity()
+        # Validate any skills/<name>/SKILL.md frontmatter immediately on orchestrator startup.
+        from .skills import discover_skills
+
+        skills_cfg = getattr(cfg, "skills", None)
+        discover_skills(
+            skills_dir=getattr(skills_cfg, "dir", None) if skills_cfg is not None else None,
+            base_dir=getattr(cfg, "config_dir", "") or self.workdir,
+        )
 
     def _load_or_create_identity(self) -> str:
         """Persist a UUID in the run directory so the orchestrator keeps the same agent id
@@ -110,6 +119,14 @@ class Orchestrator:
         self.usage.stop()
 
     # ------------------------------------------------ judging helpers
+    def _prompt(self, name: str) -> str:
+        """Resolve an orchestrator prompt (checks `prompts/orchestrator_<name>.md` before built-in default)."""
+        return resolve_orchestrator_prompt(
+            name,
+            prompts_cfg=getattr(self.cfg, "prompts", None),
+            base_dir=getattr(self.cfg, "config_dir", "") or self.workdir,
+        )
+
     async def _judge_chat(self, system: str, user: str) -> str:
         """Run a system+user chat completion under the orchestrator's concurrency semaphore."""
         assert self.llm is not None
@@ -212,7 +229,7 @@ class Orchestrator:
             parts.append(f"Proposed sub-task title: {task.get('title') or ''}")
             parts.append(f"Proposed sub-task description:\n{task['description']}")
             prompt = "Does this sub-task fit a coherent research plan without duplicating existing work?\n\n" + "\n".join(parts)
-            answer = await self._judge_chat(APPROVE_SYSTEM, prompt)
+            answer = await self._judge_chat(self._prompt("approve"), prompt)
             return answer.strip().upper().startswith("APPROVE")
         return True
 
@@ -301,7 +318,7 @@ class Orchestrator:
                 answer = await self._judge(
                     lambda: llm.chat(
                         [
-                            {"role": "system", "content": VERIFY_SYSTEM},
+                            {"role": "system", "content": self._prompt("verify")},
                             {
                                 "role": "user",
                                 "content": (
@@ -859,7 +876,7 @@ class Orchestrator:
         answer = await self._judge(
             lambda: llm.chat(
                 [
-                    {"role": "system", "content": EXPAND_SYSTEM},
+                    {"role": "system", "content": self._prompt("expand")},
                     {"role": "user", "content": "\n".join(lines)},
                 ]
             )
@@ -960,7 +977,7 @@ class Orchestrator:
             roles_block = self._configured_roles_block()
             roles_part = f"\n{roles_block}\n" if roles_block else "\n"
             answer = await self._judge_chat(
-                DECOMPOSE_SYSTEM,
+                self._prompt("decompose"),
                 (
                     f"Research question: {question}\n"
                     f"Batch size: emit up to {per_call} atomic sub-tasks (aim for ~{per_call} distinct "
@@ -1062,7 +1079,7 @@ class Orchestrator:
             answer = await self._judge(
                 lambda: llm.chat(
                     [
-                        {"role": "system", "content": REWRITE_SYSTEM},
+                        {"role": "system", "content": self._prompt("rewrite")},
                         {"role": "user", "content": (
                             f"Original task #{t['id']}: {t['title']}\n"
                             f"Original description:\n{t['description']}\n\n"
@@ -1158,7 +1175,7 @@ class Orchestrator:
         body += "Is the body of verified findings enough to answer? Reply YES or NO."
         answer = await self._judge(
             lambda: llm.chat(
-                [{"role": "system", "content": DECIDE_COMPLETE_SYSTEM},
+                [{"role": "system", "content": self._prompt("decide_complete")},
                  {"role": "user", "content": body}]
             )
         )
@@ -1179,7 +1196,7 @@ class Orchestrator:
             try:
                 return await self._judge(
                     lambda: llm.chat(
-                        [{"role": "system", "content": REPORT_INTRO_SYSTEM},
+                        [{"role": "system", "content": self._prompt("report_intro")},
                          {"role": "user", "content": prompt}]
                     )
                 )
@@ -1188,45 +1205,111 @@ class Orchestrator:
         return self.question or ""
 
     def _serialize_agent_types(self) -> list[dict[str, Any]]:
-        """Serialize [[agent_types]] from orchestrator.toml (embedding custom skill file contents for remote workers)."""
+        """Serialize [[agent_types]] from orchestrator.toml (embedding custom prompt/skill files for remote workers)."""
         from pathlib import Path
-        from .skills import BUILTIN_SKILLS
+        from .prompts.agent import (
+            AGENT_SYSTEM,
+            resolve_append_prompt,
+            resolve_base_prompt,
+            resolve_role_prompt,
+        )
+        from .skills import discover_skills, resolve_skill_entry
 
         types_list = getattr(self.cfg, "agent_types", None) or self.agent_types or []
         base_dir = getattr(self.cfg, "config_dir", "") or self.workdir
+        prompts_cfg = getattr(self.cfg, "prompts", None)
+        skills_cfg = getattr(self.cfg, "skills", None)
+        skills_dir = getattr(skills_cfg, "dir", None) if skills_cfg is not None else None
+        global_skills = list(getattr(skills_cfg, "global_skills", None) or [])
+        global_disabled = {str(s).strip() for s in (getattr(skills_cfg, "disabled_skills", None) or []) if str(s).strip()}
+        discovered_catalog = discover_skills(skills_dir=skills_dir, base_dir=base_dir)
+        synced_available_skills = [
+            {"name": k, "description": info["description"], "content": info["content"]}
+            for k, info in discovered_catalog.items()
+            if info["source"] != "built-in" and k not in global_disabled
+        ]
+
+        resolved_base = resolve_base_prompt(prompts_cfg=prompts_cfg, base_dir=base_dir)
+        custom_base = resolved_base if resolved_base != AGENT_SYSTEM else ""
+        resolved_append = resolve_append_prompt(prompts_cfg=prompts_cfg, base_dir=base_dir)
+
         out: list[dict[str, Any]] = []
         for at in types_list:
+            type_disabled = global_disabled | {
+                str(s).strip() for s in (getattr(at, "disabled_skills", None) or []) if str(s).strip()
+            }
+            combined_skills = list(global_skills) + list(getattr(at, "skills", None) or [])
             resolved_skills: list[Any] = []
-            for sk in getattr(at, "skills", None) or []:
-                if isinstance(sk, dict):
-                    resolved_skills.append(sk)
+            seen_keys: set[str] = set()
+            for sk in combined_skills:
+                entry = resolve_skill_entry(sk, base_dir=base_dir, skills_dir=skills_dir)
+                if entry is None:
+                    s = str(sk or "").strip()
+                    if s and s not in type_disabled and s not in seen_keys:
+                        seen_keys.add(s)
+                        resolved_skills.append(s)
                     continue
-                s = str(sk or "").strip()
-                if not s:
+                key, text, is_custom = entry
+                if key in type_disabled or Path(key).stem in type_disabled or key in seen_keys:
                     continue
-                if s in BUILTIN_SKILLS:
-                    resolved_skills.append(s)
-                    continue
-                cand = Path(s) if Path(s).is_absolute() else (Path(base_dir) / s)
-                if cand.is_file():
-                    text = cand.read_text(encoding="utf-8", errors="replace").strip()
-                    if text:
-                        resolved_skills.append({"name": s, "content": text})
-                        continue
-                resolved_skills.append(s)
+                seen_keys.add(key)
+                if is_custom:
+                    resolved_skills.append({"name": key, "content": text})
+                else:
+                    resolved_skills.append(key)
+
+            role_prompt = resolve_role_prompt(agent_type=at, prompts_cfg=prompts_cfg, base_dir=base_dir)
+            type_base = str(getattr(at, "base_system_prompt", "") or "").strip() or custom_base
+            type_append = resolve_append_prompt(
+                prompts_cfg=prompts_cfg,
+                base_dir=base_dir,
+                extra_text=str(getattr(at, "append_system_prompt", "") or ""),
+            ) or resolved_append
+
             out.append(
                 {
                     "id": at.id,
                     "name": at.name,
                     "description": at.description,
-                    "system_prompt": at.system_prompt,
+                    "system_prompt": role_prompt,
                     "tools": list(at.tools or []),
                     "skills": resolved_skills,
+                    "replace_base_prompt": bool(getattr(at, "replace_base_prompt", False)),
+                    "disabled_skills": sorted(type_disabled),
+                    "base_system_prompt": type_base,
+                    "append_system_prompt": type_append,
+                    "available_skills": [s for s in synced_available_skills if s["name"] not in type_disabled],
                 }
             )
         return out
 
+    def _verify_llm_or_raise(self) -> None:
+        """Fail fast at startup if no LLM API key is configured or the LLM endpoint cannot be reached."""
+        if self.llm is None or (hasattr(self.llm, "has_live_api_key") and not self.llm.has_live_api_key()):
+            msg = (
+                "erebor-orchestrator: ERROR — no [llm] api_key configured in orchestrator.toml. "
+                "Set a valid api_key before starting the orchestrator."
+            )
+            console(msg)
+            log.error(msg)
+            raise RuntimeError(msg)
+        if hasattr(self.llm, "ping"):
+            timeout = min(15.0, max(5.0, float(getattr(self.cfg.llm, "timeout", 60.0)) / 4.0))
+            try:
+                self.llm.ping(timeout=timeout)
+                console(f"erebor-orchestrator: LLM verified at {self.cfg.llm.base_url} ({self.cfg.llm.model})")
+                log.info("orchestrator LLM verified at %s (%s)", self.cfg.llm.base_url, self.cfg.llm.model)
+            except Exception as exc:  # noqa: BLE001
+                msg = (
+                    f"erebor-orchestrator: ERROR — cannot talk to LLM at {self.cfg.llm.base_url} "
+                    f"(model={self.cfg.llm.model}): {type(exc).__name__}: {exc}"
+                )
+                console(msg)
+                log.error(msg)
+                raise RuntimeError(msg) from exc
+
     async def run_forever(self) -> None:
+        self._verify_llm_or_raise()
         console(f"erebor-orchestrator connecting to daemon at {self.url}")
         console("if this hangs here, the daemon isn't reachable or your endpoints don't match.")
         async with EreborClient(self.url).connect() as c:

@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import os
 import sys
+from pathlib import Path
 
 from .agent_loop import AgentHarness
 from .client import _loads, call_tool_sync, read_resource_sync
@@ -115,7 +116,11 @@ def _run_agent(args: argparse.Namespace, parser: argparse.ArgumentParser | None 
 def _run_orchestrator(args: argparse.Namespace) -> None:
     cfg = load_orchestrator_config(args.config)
     setup_logging(args.log_file or cfg.logging.file or default_log_file("orchestrator"), cfg.logging.level)
-    asyncio.run(Orchestrator(cfg, reset_running=bool(getattr(args, "reset_running", False))).run_forever())
+    try:
+        asyncio.run(Orchestrator(cfg, reset_running=bool(getattr(args, "reset_running", False))).run_forever())
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
 
 
 def daemon_main(argv: list[str] | None = None) -> None:
@@ -206,6 +211,194 @@ def ctl_paper(args) -> None:
         print(f"Error generating paper: {res.get('error', 'unknown error')}")
 
 
+def _load_prompt_skill_cfg(config_path: str | None):
+    """Load OrchestratorConfig (or AgentConfig fallback) if the config file exists."""
+    cand = config_path or _default_orchestrator_config()
+    p = Path(cand)
+    if not p.is_file():
+        return None, str(Path.cwd())
+    try:
+        cfg = load_orchestrator_config(p)
+        return cfg, cfg.config_dir or str(p.resolve().parent)
+    except Exception:
+        cfg = load_agent_config(p)
+        return cfg, cfg.config_dir or str(p.resolve().parent)
+
+
+def ctl_skills(args) -> None:
+    import json
+
+    from .skills import _SKILLS_DIR, _scan_dir_skills, discover_skills
+
+    cfg, base_dir = _load_prompt_skill_cfg(args.config)
+    skills_dir = args.dir or (cfg.skills.dir if cfg is not None else "skills")
+    if args.export:
+        builtins = {key: (desc, body) for key, desc, body, _p in _scan_dir_skills(_SKILLS_DIR)}
+        target_dir = Path(skills_dir)
+        names = sorted(builtins) if args.export == "all" else [args.export]
+        for name in names:
+            if name not in builtins:
+                print(f"Unknown built-in skill '{name}'. Available: {', '.join(sorted(builtins))}")
+                sys.exit(1)
+            dest = target_dir / name / "SKILL.md"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists() and not args.force:
+                print(f"  skipped (exists): {dest} (pass --force to overwrite)")
+                continue
+            desc, body = builtins[name]
+            content = f"---\nname: {name}\ndescription: {json.dumps(desc)}\n---\n\n{body}\n"
+            dest.write_text(content, encoding="utf-8")
+            print(f"  exported: {dest}")
+        return
+
+    catalog = discover_skills(skills_dir=skills_dir, base_dir=base_dir)
+    if not catalog:
+        print("No skills found.")
+        return
+    for name, info in catalog.items():
+        print(f"  {name:30s} [{info['source']:8s}] {info['path']}")
+
+
+def ctl_prompts(args) -> None:
+    from .prompts.agent import AGENT_SYSTEM, compose_agent_system_prompt, resolve_base_prompt, resolve_role_prompt
+    from .prompts.kg import KG_PROMPTS, resolve_kg_prompt
+    from .prompts.orchestrator import ORCHESTRATOR_PROMPTS, resolve_orchestrator_prompt
+    from .prompts.paper import PAPER_PROMPTS, resolve_paper_prompt
+
+    cfg, base_dir = _load_prompt_skill_cfg(args.config)
+    prompts_cfg = cfg.prompts if cfg is not None else None
+    skills_cfg = cfg.skills if cfg is not None else None
+    agent_types = list(cfg.agent_types) if cfg is not None else []
+    prompts_dir = args.dir or (prompts_cfg.dir if prompts_cfg is not None else "prompts")
+
+    if args.export:
+        target_dir = Path(prompts_dir)
+        items: list[tuple[Path, str]] = []
+        norm_orch = args.export.removeprefix("orchestrator/").removeprefix("orchestrator_")
+        norm_paper = args.export.removeprefix("paper/").removeprefix("paper_")
+        norm_kg = args.export.removeprefix("kg/").removeprefix("kg_")
+        if args.export == "all":
+            items.append((target_dir / "agents" / "base.md", AGENT_SYSTEM))
+            for at in agent_types:
+                text = resolve_role_prompt(agent_type=at, prompts_cfg=prompts_cfg, base_dir=base_dir)
+                if text:
+                    items.append((target_dir / "agents" / f"{at.id}.md", text))
+            for k, v in ORCHESTRATOR_PROMPTS.items():
+                items.append((target_dir / "orchestrator" / f"{k}.md", v))
+            for k, v in PAPER_PROMPTS.items():
+                items.append((target_dir / "paper" / f"{k}.md", v))
+            for k, v in KG_PROMPTS.items():
+                items.append((target_dir / "kg" / f"{k}.md", v))
+        elif args.export == "base":
+            items = [(target_dir / "agents" / "base.md", AGENT_SYSTEM)]
+        elif args.export == "agents":
+            items.append((target_dir / "agents" / "base.md", AGENT_SYSTEM))
+            for at in agent_types:
+                text = resolve_role_prompt(agent_type=at, prompts_cfg=prompts_cfg, base_dir=base_dir)
+                if text:
+                    items.append((target_dir / "agents" / f"{at.id}.md", text))
+        elif args.export == "orchestrator":
+            items = [(target_dir / "orchestrator" / f"{k}.md", v) for k, v in ORCHESTRATOR_PROMPTS.items()]
+        elif args.export == "paper":
+            items = [(target_dir / "paper" / f"{k}.md", v) for k, v in PAPER_PROMPTS.items()]
+        elif args.export == "kg":
+            items = [(target_dir / "kg" / f"{k}.md", v) for k, v in KG_PROMPTS.items()]
+        elif norm_orch in ORCHESTRATOR_PROMPTS:
+            items = [(target_dir / "orchestrator" / f"{norm_orch}.md", ORCHESTRATOR_PROMPTS[norm_orch])]
+        elif norm_paper in PAPER_PROMPTS:
+            items = [(target_dir / "paper" / f"{norm_paper}.md", PAPER_PROMPTS[norm_paper])]
+        elif norm_kg in KG_PROMPTS:
+            items = [(target_dir / "kg" / f"{norm_kg}.md", KG_PROMPTS[norm_kg])]
+        else:
+            matched = next((at for at in agent_types if at.id == args.export), None)
+            if matched is None:
+                ids = ", ".join(
+                    ["base", "agents", "orchestrator", "paper", "kg"]
+                    + [at.id for at in agent_types]
+                    + [f"orchestrator/{k}" for k in ORCHESTRATOR_PROMPTS]
+                    + [f"paper/{k}" for k in PAPER_PROMPTS]
+                    + [f"kg/{k}" for k in KG_PROMPTS]
+                )
+                print(f"Unknown prompt target '{args.export}'. Available: {ids}")
+                sys.exit(1)
+            items = [
+                (
+                    target_dir / "agents" / f"{matched.id}.md",
+                    resolve_role_prompt(agent_type=matched, prompts_cfg=prompts_cfg, base_dir=base_dir),
+                )
+            ]
+        for dest, text in items:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists() and not args.force:
+                print(f"  skipped (exists): {dest} (pass --force to overwrite)")
+                continue
+            dest.write_text(text.strip() + "\n", encoding="utf-8")
+            print(f"  exported: {dest}")
+        return
+
+    if args.show:
+        if args.show == "base":
+            print(resolve_base_prompt(prompts_cfg=prompts_cfg, base_dir=base_dir))
+            return
+        norm_orch = args.show.removeprefix("orchestrator/").removeprefix("orchestrator_")
+        if norm_orch in ORCHESTRATOR_PROMPTS:
+            print(resolve_orchestrator_prompt(norm_orch, prompts_cfg=prompts_cfg, base_dir=base_dir))
+            return
+        norm_paper = args.show.removeprefix("paper/").removeprefix("paper_")
+        if norm_paper in PAPER_PROMPTS:
+            print(resolve_paper_prompt(norm_paper, prompts_cfg=prompts_cfg, base_dir=base_dir))
+            return
+        norm_kg = args.show.removeprefix("kg/").removeprefix("kg_")
+        if norm_kg in KG_PROMPTS:
+            print(resolve_kg_prompt(norm_kg, prompts_cfg=prompts_cfg, base_dir=base_dir))
+            return
+        matched = next((at for at in agent_types if at.id == args.show), None)
+        if matched is None:
+            ids = ", ".join(
+                ["base"]
+                + [at.id for at in agent_types]
+                + [f"orchestrator/{k}" for k in ORCHESTRATOR_PROMPTS]
+                + [f"paper/{k}" for k in PAPER_PROMPTS]
+                + [f"kg/{k}" for k in KG_PROMPTS]
+            )
+            print(f"Unknown prompt target '{args.show}'. Available: {ids}")
+            sys.exit(1)
+        print(
+            compose_agent_system_prompt(
+                agent_type=matched,
+                prompts_cfg=prompts_cfg,
+                skills_cfg=skills_cfg,
+                base_dir=base_dir,
+            )
+        )
+        return
+
+    base_text = resolve_base_prompt(prompts_cfg=prompts_cfg, base_dir=base_dir)
+    base_src = "custom" if base_text != AGENT_SYSTEM else "built-in"
+    print(f"Base system prompt: [{base_src}] ({len(base_text)} chars)")
+    for at in agent_types:
+        composed = compose_agent_system_prompt(
+            agent_type=at,
+            prompts_cfg=prompts_cfg,
+            skills_cfg=skills_cfg,
+            base_dir=base_dir,
+        )
+        mode = "replace-base" if at.replace_base_prompt else "extend-base"
+        print(f"  agents/{at.id:21s} [{mode:12s}] skills={len(at.skills)} total={len(composed)} chars")
+    for k, default in ORCHESTRATOR_PROMPTS.items():
+        resolved = resolve_orchestrator_prompt(k, prompts_cfg=prompts_cfg, base_dir=base_dir)
+        src = "custom" if resolved != default else "built-in"
+        print(f"  orchestrator/{k:15s} [{src:12s}] total={len(resolved)} chars")
+    for k, default in PAPER_PROMPTS.items():
+        resolved = resolve_paper_prompt(k, prompts_cfg=prompts_cfg, base_dir=base_dir)
+        src = "custom" if resolved != default else "built-in"
+        print(f"  paper/{k:22s} [{src:12s}] total={len(resolved)} chars")
+    for k, default in KG_PROMPTS.items():
+        resolved = resolve_kg_prompt(k, prompts_cfg=prompts_cfg, base_dir=base_dir)
+        src = "custom" if resolved != default else "built-in"
+        print(f"  kg/{k:25s} [{src:12s}] total={len(resolved)} chars")
+
+
 def _add_daemon_config() -> argparse.ArgumentParser:
     sp = argparse.ArgumentParser(add_help=False)
     sp.add_argument("--daemon-config", default=os.environ.get("EREBOR_CONFIG", "erebor.toml"))
@@ -231,6 +424,21 @@ def erebor_main(argv: list[str] | None = None) -> None:
 
     sub.add_parser("publish", help="Build and publish the final report and mark the run answered.", parents=[_add_daemon_config()]).set_defaults(func=ctl_publish)
     sub.add_parser("paper", help="Compile the final report into a publication-grade research paper.", parents=[_add_daemon_config()]).set_defaults(func=ctl_paper)
+
+    ssk = sub.add_parser("skills", help="List available agent skills or export built-in skill .md templates for editing.")
+    ssk.add_argument("--config", default=None, help="Path to orchestrator.toml or agent.toml (optional).")
+    ssk.add_argument("--export", default="", help="Export a built-in skill by name or 'all' into --dir.")
+    ssk.add_argument("--dir", default="", help="Target/lookup skills directory (default: skills).")
+    ssk.add_argument("--force", action="store_true", help="Overwrite existing files when exporting.")
+    ssk.set_defaults(func=ctl_skills)
+
+    spr = sub.add_parser("prompts", help="Inspect effective agent system prompts or export .md prompt templates for editing.")
+    spr.add_argument("--config", default=None, help="Path to orchestrator.toml or agent.toml (optional).")
+    spr.add_argument("--show", default="", help="Print the full composed prompt for 'base' or an agent type id (e.g. 'code').")
+    spr.add_argument("--export", default="", help="Export 'base', an agent type id, or 'all' into --dir.")
+    spr.add_argument("--dir", default="", help="Target/lookup prompts directory (default: prompts).")
+    spr.add_argument("--force", action="store_true", help="Overwrite existing files when exporting.")
+    spr.set_defaults(func=ctl_prompts)
 
     args = p.parse_args(argv)
     args.func(args)

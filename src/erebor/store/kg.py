@@ -11,7 +11,7 @@ import re
 from typing import Any
 
 from ..logging import get_logger
-from ..prompts.kg import KG_EXTRACT_SYSTEM
+from ..prompts.kg import resolve_kg_prompt
 
 log = get_logger()
 
@@ -236,7 +236,7 @@ def extract_kg_from_task(
     try:
         raw = llm.chat(
             [
-                {"role": "system", "content": KG_EXTRACT_SYSTEM},
+                {"role": "system", "content": resolve_kg_prompt("extract")},
                 {"role": "user", "content": prompt},
             ],
             temperature=0.0,

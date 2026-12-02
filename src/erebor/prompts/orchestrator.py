@@ -215,3 +215,35 @@ REPORT_INTRO_SYSTEM = (
     "proposals and experimental findings. Never frame a survey or literature disambiguation as "
     "'resolving' an open problem. Plain prose (1-3 short paragraphs), no markdown headings."
 )
+
+ORCHESTRATOR_PROMPTS: dict[str, str] = {
+    "approve": APPROVE_SYSTEM,
+    "verify": VERIFY_SYSTEM,
+    "decompose": DECOMPOSE_SYSTEM,
+    "expand": EXPAND_SYSTEM,
+    "rewrite": REWRITE_SYSTEM,
+    "decide_complete": DECIDE_COMPLETE_SYSTEM,
+    "report_intro": REPORT_INTRO_SYSTEM,
+}
+
+
+def resolve_orchestrator_prompt(
+    name: str,
+    prompts_cfg: object | None = None,
+    base_dir: str | None = None,
+) -> str:
+    """Resolve an orchestrator system prompt (`prompts/orchestrator/<name>.md` > `prompts/orchestrator_<name>.md` > built-in)."""
+    from .agent import _resolve_prompts_dir
+
+    key = name.removeprefix("orchestrator/").removeprefix("orchestrator_")
+    default = ORCHESTRATOR_PROMPTS[key]
+    prompts_dir = _resolve_prompts_dir(prompts_cfg, base_dir)
+    if prompts_dir is not None:
+        for cand in (prompts_dir / "orchestrator" / f"{key}.md", prompts_dir / f"orchestrator_{key}.md"):
+            if cand.is_file():
+                text = cand.read_text(encoding="utf-8", errors="replace").strip()
+                if text and text != default.strip():
+                    return text
+                if text:
+                    return default
+    return default

@@ -863,6 +863,29 @@ def test_create_paper_fails_without_verified_llm(tmp_path):
     assert not (art_dir / "paper.md").exists()
 
 
+def test_analytics_skill_effectiveness_table(client):
+    tc, store = client
+    t1 = store.add_task("Proof 1", "d", "planner", 10, "verified", "o")
+    t2 = store.add_task("Proof 2", "d", "planner", 10, "verified", "o")
+    store.incr_requeue_count(t2.id)
+    t3 = store.add_task("Proof 3", "d", "planner", 10, "failed", "o")
+    store.record_task_usage(t1.id, "m1", 100, 50, 0.02)
+    store.record_task_usage(t2.id, "m1", 100, 50, 0.03)
+    store.record_task_usage(t3.id, "m1", 100, 50, 0.05)
+
+    store.add_activity(t1.id, "skill", "loaded skill 'math-verifier' (400 chars)", detail="math-verifier")
+    store.add_activity(t2.id, "skill", "loaded skill 'math-verifier' (400 chars)", detail="math-verifier")
+    store.add_activity(t3.id, "skill", "loaded skill 'math-verifier' (400 chars)", detail="math-verifier")
+
+    r = tc.get("/analytics")
+    assert r.status_code == 200
+    assert "Skill Effectiveness" in r.text
+    assert "<code>math-verifier</code>" in r.text
+    assert "67%" in r.text   # 2 verified / 3 judged
+    assert "50%" in r.text   # 1 first-pass / 2 verified
+    assert "$0.1000" in r.text
+
+
 
 
 

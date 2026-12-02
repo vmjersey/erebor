@@ -46,14 +46,36 @@ hard = 15
 level = "INFO"
 
 # ---------------------------------------------------------------------------
+# Optional prompt & skill customization (synced to worker agents via daemon).
+# Drop .md files into ./prompts/agents/ (base.md, append.md, <agent_type_id>.md),
+# ./prompts/orchestrator/ (approve.md, verify.md, decompose.md, expand.md, ...),
+# or ./skills/ (<skill_name>.md, overriding built-ins of the same name), or set
+# explicit overrides below. Run `erebor prompts --export all` / `erebor skills --export all`
+# to scaffold editable templates.
+# ---------------------------------------------------------------------------
+# [prompts]
+# dir = "prompts"
+# base_system_prompt = ""           # inline replacement for built-in AGENT_SYSTEM
+# base_system_prompt_file = ""      # or path to a .md file
+# append_system_prompt = ""         # extra instructions appended to every agent
+# append_system_prompt_file = ""    # or path to a .md file
+#
+# [skills]
+# dir = "skills"
+# global_skills = []                # attached to every agent type
+# disabled_skills = []              # suppress built-in or inherited skills globally
+
+# ---------------------------------------------------------------------------
 # Agent-type definitions (published automatically to the daemon so worker
 # agents inherit them without duplicating [[agent_types]] in agent.toml).
+# Optional per-type keys: system_prompt_file, replace_base_prompt = true,
+# disabled_skills = [...].
 # Tools available: web_search, arxiv_search, fetch_arxiv, read, write,
 # execute, plus any configured under [tools.*] in agent.toml.
-# search_context is universal and always available.
+# search_context and query_graph are universal and always available.
 # Built-in skills: proof_sanity_check, prior_context_check,
 # exact_theorem_verification, code_rigor_check, adversarial_boundary_audit
-# (or pass a relative/absolute .md file path).
+# (or any .md file in ./skills/ or a relative/absolute .md file path).
 # ---------------------------------------------------------------------------
 [[agent_types]]
 id = "research"

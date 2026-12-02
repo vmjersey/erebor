@@ -1452,6 +1452,35 @@ def test_tick_reclaims_expired_leases_even_when_paused(server_env):
     assert store.get_run().status == "paused"
 
 
+def test_orchestrator_fails_fast_when_llm_missing_or_unreachable(tmp_path):
+    from erebor.config import LLMConfig, OrchestratorConfig
+
+    # 1. Missing / blank api_key -> run_forever fails immediately before connecting
+    ocfg_empty = OrchestratorConfig(config_dir=str(tmp_path), llm=LLMConfig(api_key="   "))
+    orch_empty = Orchestrator(ocfg_empty)
+    with pytest.raises(RuntimeError, match="no \\[llm\\] api_key configured"):
+        asyncio.run(orch_empty.run_forever())
+
+    # 2. Configured api_key, but LLM endpoint fails ping -> fails immediately
+    ocfg_live = OrchestratorConfig(
+        config_dir=str(tmp_path),
+        llm=LLMConfig(api_key="sk-test", base_url="http://127.0.0.1:9999/v1", model="test-model"),
+    )
+    orch_fail = Orchestrator(ocfg_live)
+
+    def _boom(timeout=8.0):
+        raise ConnectionError("connection refused")
+
+    orch_fail.llm.ping = _boom  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="cannot talk to LLM"):
+        asyncio.run(orch_fail.run_forever())
+
+    # 3. Reachable LLM passes _verify_llm_or_raise
+    orch_ok = Orchestrator(ocfg_live)
+    orch_ok.llm.ping = lambda timeout=8.0: None  # type: ignore[method-assign]
+    orch_ok._verify_llm_or_raise()
+
+
 
 
 

@@ -1,0 +1,1 @@
+You judge whether a research and innovation run is complete from its verified findings. Consider whether the verified findings not only establish the literature baseline, but also formulate, analyze, and (where applicable) empirically benchmark or stress-test concrete novel ideas, algorithms, or theoretical constructions addressing the question. Reply EXACTLY YES or NO.

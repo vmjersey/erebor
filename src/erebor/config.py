@@ -155,13 +155,39 @@ class ToolConfig:
 
 
 @dataclass
+class AgentPromptsConfig:
+    """User customization for worker agent system prompts (`[prompts]` in orchestrator.toml / agent.toml)."""
+
+    dir: str = "prompts"  # optional directory containing base.md, append.md, and <agent_type_id>.md
+    base_system_prompt: str = ""  # inline replacement for built-in AGENT_SYSTEM
+    base_system_prompt_file: str = ""  # path to .md/.txt file replacing AGENT_SYSTEM
+    append_system_prompt: str = ""  # inline instructions appended to every agent's system prompt
+    append_system_prompt_file: str = ""  # path to .md/.txt file appended to every agent's system prompt
+
+
+@dataclass
+class AgentSkillsConfig:
+    """User customization for worker agent skills (`[skills]` in orchestrator.toml / agent.toml)."""
+
+    dir: str = "skills"  # optional directory of custom/override *.md skill files
+    global_skills: list[str] = field(default_factory=list)  # skills attached to all agent types
+    disabled_skills: list[str] = field(default_factory=list)  # skill names to suppress globally
+
+
+@dataclass
 class AgentType:
     id: str
     name: str
     description: str
     system_prompt: str
     tools: list[str] = field(default_factory=list)
-    skills: list[str] = field(default_factory=list)
+    skills: list[Any] = field(default_factory=list)
+    system_prompt_file: str = ""
+    replace_base_prompt: bool = False
+    disabled_skills: list[str] = field(default_factory=list)
+    base_system_prompt: str = ""
+    append_system_prompt: str = ""
+    available_skills: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -176,7 +202,7 @@ class AgentConfig:
     tools: dict[str, ToolConfig] = field(default_factory=dict)  # name -> tool definition
     daemon_endpoint: str = "http://127.0.0.1:8000/mcp"
     workdir: str = ""  # optional explicit run directory (defaults to the process cwd)
-    config_dir: str = ""  # directory containing agent.toml (for resolving relative skill files)
+    config_dir: str = ""  # directory containing agent.toml
     pricing: dict[str, tuple[float, float]] = field(default_factory=dict)  # model -> (in,out) per 1M tokens
     allowed_types: list[str] = field(default_factory=list)  # optional role filter (empty = all types)
     allowed_difficulties: list[str] = field(default_factory=list)  # optional difficulty filter (empty = all)
@@ -207,6 +233,8 @@ class OrchestratorConfig:
     allow_early_stop: bool = True
     difficulty_target: dict[str, int] = field(default_factory=lambda: {"easy": 55, "medium": 30, "hard": 15})
     agent_types: list[AgentType] = field(default_factory=list)
+    prompts: AgentPromptsConfig = field(default_factory=AgentPromptsConfig)
+    skills: AgentSkillsConfig = field(default_factory=AgentSkillsConfig)
     config_dir: str = ""
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     mcp: ServerEndpoint = field(default_factory=ServerEndpoint)
@@ -248,6 +276,30 @@ def _parse_difficulty_target(raw_diff: dict[str, Any], defaults: dict[str, int])
     }
 
 
+def _parse_prompts(raw: Any) -> AgentPromptsConfig:
+    if not isinstance(raw, dict):
+        return AgentPromptsConfig()
+    defaults = AgentPromptsConfig()
+    return AgentPromptsConfig(
+        dir=str(raw.get("dir", defaults.dir) or defaults.dir),
+        base_system_prompt=str(raw.get("base_system_prompt", "") or ""),
+        base_system_prompt_file=str(raw.get("base_system_prompt_file", "") or ""),
+        append_system_prompt=str(raw.get("append_system_prompt", "") or ""),
+        append_system_prompt_file=str(raw.get("append_system_prompt_file", "") or ""),
+    )
+
+
+def _parse_skills(raw: Any) -> AgentSkillsConfig:
+    if not isinstance(raw, dict):
+        return AgentSkillsConfig()
+    defaults = AgentSkillsConfig()
+    return AgentSkillsConfig(
+        dir=str(raw.get("dir", defaults.dir) or defaults.dir),
+        global_skills=[str(x).strip() for x in (raw.get("global_skills") or []) if str(x).strip()],
+        disabled_skills=[str(x).strip() for x in (raw.get("disabled_skills") or []) if str(x).strip()],
+    )
+
+
 def _parse_agent_types(raw_entries: Any, source_path: str | Path) -> list[AgentType]:
     agent_types: list[AgentType] = []
     for idx, raw in enumerate(raw_entries or []):
@@ -259,9 +311,14 @@ def _parse_agent_types(raw_entries: Any, source_path: str | Path) -> list[AgentT
                 id=agent_id,
                 name=raw.get("name", agent_id),
                 description=raw.get("description", ""),
-                system_prompt=raw.get("system_prompt", ""),
+                system_prompt=str(raw.get("system_prompt", "") or ""),
                 tools=list(raw.get("tools", [])),
                 skills=list(raw.get("skills", [])),
+                system_prompt_file=str(raw.get("system_prompt_file", "") or ""),
+                replace_base_prompt=bool(raw.get("replace_base_prompt", False)),
+                disabled_skills=[str(x).strip() for x in (raw.get("disabled_skills") or []) if str(x).strip()],
+                base_system_prompt=str(raw.get("base_system_prompt", "") or ""),
+                append_system_prompt=str(raw.get("append_system_prompt", "") or ""),
             )
         )
     return agent_types
@@ -396,6 +453,10 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
 
     _apply_orchestration_fields(cfg, data)
     cfg.agent_types = _parse_agent_types(data.get("agent_types", []), path)
+    if "prompts" in data:
+        cfg.prompts = _parse_prompts(data["prompts"])
+    if "skills" in data:
+        cfg.skills = _parse_skills(data["skills"])
 
     if "logging" in data:
         cfg.logging = _parse_logging(data["logging"])

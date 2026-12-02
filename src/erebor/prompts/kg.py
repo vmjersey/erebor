@@ -17,3 +17,27 @@ KG_EXTRACT_SYSTEM = (
     "- For `Citation`, use `Author (Year) arXiv:XXXX.XXXXX` when available.\n"
     "- Never invent facts or symbols not stated in the deliverable."
 )
+
+KG_PROMPTS: dict[str, str] = {
+    "extract": KG_EXTRACT_SYSTEM,
+}
+
+
+def resolve_kg_prompt(
+    name: str = "extract",
+    prompts_cfg: object | None = None,
+    base_dir: str | None = None,
+) -> str:
+    """Resolve a Knowledge Graph system prompt (`prompts/kg/<name>.md` > built-in constant)."""
+    from .agent import _resolve_prompts_dir
+
+    key = name.removeprefix("kg/").removeprefix("kg_")
+    default = KG_PROMPTS[key]
+    prompts_dir = _resolve_prompts_dir(prompts_cfg, base_dir)
+    if prompts_dir is not None:
+        cand = prompts_dir / "kg" / f"{key}.md"
+        if cand.is_file():
+            text = cand.read_text(encoding="utf-8", errors="replace").strip()
+            if text and text != default.strip():
+                return text
+    return default

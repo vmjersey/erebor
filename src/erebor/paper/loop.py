@@ -9,16 +9,14 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..logging import console, get_logger
 from ..prompts.paper import (
-    PAPER_AGENT_SYSTEM_PROMPT,
     PAPER_AUDIT_REVIEW_TEMPLATE,
-    PAPER_EXPAND_OUTLINE_SYSTEM,
     PAPER_EXPAND_OUTLINE_USER_TEMPLATE,
     PAPER_INITIAL_USER_TEMPLATE,
-    PAPER_OUTLINE_SYSTEM,
     PAPER_OUTLINE_USER_TEMPLATE,
     PAPER_PENDING_NUDGE_TEMPLATE,
     PAPER_SECTION_DRAFT_TEMPLATE,
     PAPER_SELF_CRITIQUE_TEMPLATE,
+    resolve_paper_prompt,
 )
 from ..tools import ToolContext
 from .manuscript import (
@@ -216,7 +214,7 @@ class PaperAgentLoop:
         )
         raw_outline = self.llm.chat(
             [
-                {"role": "system", "content": PAPER_OUTLINE_SYSTEM},
+                {"role": "system", "content": resolve_paper_prompt("outline")},
                 {"role": "user", "content": outline_prompt},
             ]
         )
@@ -281,7 +279,7 @@ class PaperAgentLoop:
             )
             sec_body = self.llm.chat(
                 [
-                    {"role": "system", "content": PAPER_AGENT_SYSTEM_PROMPT},
+                    {"role": "system", "content": resolve_paper_prompt("system")},
                     {"role": "user", "content": sec_prompt},
                 ]
             )
@@ -325,7 +323,7 @@ class PaperAgentLoop:
                     )
                     raw_arr = self.llm.chat(
                         [
-                            {"role": "system", "content": PAPER_EXPAND_OUTLINE_SYSTEM},
+                            {"role": "system", "content": resolve_paper_prompt("expand_outline")},
                             {"role": "user", "content": expand_prompt},
                         ]
                     ) or ""
@@ -377,7 +375,7 @@ class PaperAgentLoop:
                     )
                     sec_body = self.llm.chat(
                         [
-                            {"role": "system", "content": PAPER_AGENT_SYSTEM_PROMPT},
+                            {"role": "system", "content": resolve_paper_prompt("system")},
                             {"role": "user", "content": sec_prompt},
                         ]
                     ) or ""
@@ -437,7 +435,7 @@ class PaperAgentLoop:
         )
 
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": PAPER_AGENT_SYSTEM_PROMPT},
+            {"role": "system", "content": resolve_paper_prompt("system")},
             {"role": "user", "content": initial_user_prompt},
         ]
 

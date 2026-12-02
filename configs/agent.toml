@@ -54,6 +54,7 @@ reasoning_effort = "medium"  # optional: "low" | "medium" | "high" (caps reasoni
 # [llm.hard]
 # model = "gpt-4o"
 
-# (Per-model [pricing.*] is configured in erebor.toml and synced automatically from the daemon)
+# (Per-model [pricing.*], [[agent_types]], [prompts], and [skills] are configured in
+# erebor.toml / orchestrator.toml and synced automatically from the daemon.)
 
 

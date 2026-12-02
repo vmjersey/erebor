@@ -42,21 +42,44 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "load_skill": {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": (
+                "Load the full instructions for an on-demand skill listed in AVAILABLE ON-DEMAND SKILLS. "
+                "Call this when a task matches a skill's domain or checklist."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Exact skill name from the AVAILABLE ON-DEMAND SKILLS catalog.",
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+    },
 }
 
 
-def spec_for(agent_type, tool_configs=None) -> list[dict[str, Any]]:
+def spec_for(agent_type, tool_configs=None, *, include_load_skill: bool = False) -> list[dict[str, Any]]:
     """Return the LLM-facing tool schemas available to a given agent type.
 
-    Considers: the always-available ``search_context`` and ``query_graph``, tools listed on the agent
-    type that resolve to built-ins or config-defined ([tools.<name>]) tools.
+    Considers: the always-available ``search_context`` and ``query_graph``, optional ``load_skill``
+    when on-demand skills are present, and tools listed on the agent type that resolve to built-ins
+    or config-defined ([tools.<name>]) tools.
     """
     from .tools import BUILTIN_TOOLS, config_schema
 
     tool_configs = tool_configs or {}
     tools = getattr(agent_type, "tools", None) or []
-    universal = ("search_context", "query_graph")
-    names = list(universal) + [t for t in tools if t not in universal]
+    universal = ["search_context", "query_graph"]
+    if include_load_skill:
+        universal.append("load_skill")
+    names = universal + [t for t in tools if t not in universal]
     out: list[dict[str, Any]] = []
     for name in names:
         if name in TOOL_SCHEMAS:

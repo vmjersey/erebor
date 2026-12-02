@@ -1,3 +1,8 @@
+---
+name: adversarial_boundary_audit
+description: "Five-point boundary audit (degenerate inputs, base cases/causality, signs/monotonicity, invariants, and term-by-term scaling) to stress-test proofs, bounds, and algorithm specifications before finalizing."
+---
+
 SKILL: Adversarial Boundary Audit
 Before finalizing any proof, bound, or algorithm specification, test all five boundary checks:
 1. Degenerate & extreme inputs: test boundary/constant/zero/max-value inputs (catches clipping, division-by-zero, or slack errors).
