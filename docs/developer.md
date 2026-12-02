@@ -55,22 +55,28 @@ src/erebor/
 ├── agent_loop.py       # Worker harness, native tool loop, lease renewal & MCP artefact staging
 ├── agents.py           # LLM-facing OpenAI tool schema builder (`spec_for`)
 ├── skills/
-│   ├── __init__.py     # Auto-discovers `*.md` built-ins & resolves inline/file-backed skills (`load_skills`)
+│   ├── __init__.py     # Discovers `skills/<name>/SKILL.md` (strict YAML frontmatter) & built-in skills; progressive-disclosure catalog
 │   └── *.md            # Built-in Markdown skill files (proof_sanity_check, prior_context_check, etc.)
 ├── llm.py              # OpenAI-compatible LLM/embedding clients & persistent Budget tracker
 ├── podman_runner.py    # Stateless Podman container runner (`--network=none`)
-├── paper.py            # 4-stage agentic paper author & arXiv/DOI citation auditor
+├── paper/
+│   ├── __init__.py     # Public paper API re-exports
+│   ├── manuscript.py   # PaperManuscript state, Markdown sanitization & reference extraction
+│   ├── tools.py        # PAPER_TOOLS schemas & PaperToolDispatcher
+│   └── loop.py         # 4-stage agentic PaperAgentLoop & write_paper_markdown
 ├── logging.py          # App logger, stderr console tee & JSONL state-transition AuditLog
 ├── prompts/
-│   ├── __init__.py     # Re-exports all centralized prompt constants
-│   ├── agent.py        # Universal worker system prompt & turn/nudge/gate/finalization prompts
-│   ├── orchestrator.py # Director/verifier/rewriter/completion/report system prompts
-│   ├── kg.py           # Knowledge Graph extraction system prompt
-│   ├── paper.py        # Paper Author system & stage prompts
+│   ├── __init__.py     # Re-exports all centralized prompt constants & resolvers
+│   ├── agent.py        # Universal worker system prompt, turn nudges & `prompts/agents/` resolver
+│   ├── orchestrator.py # Director/verifier/rewriter/completion/report prompts & `prompts/orchestrator/` resolver
+│   ├── kg.py           # Knowledge Graph extraction prompt & `prompts/kg/` resolver
+│   ├── paper.py        # Paper Author prompts & `prompts/paper/` resolver
 │   └── skills.py       # Backwards-compatible re-export of `BUILTIN_SKILLS`
 ├── store/
-│   ├── db.py           # SQLite WAL state machine, DAG queries, KG CRUD & ranked OR-search
+│   ├── db.py           # SQLite WAL state machine, DAG queries, skill-usage aggregation & ranked OR-search
 │   ├── kg.py           # Typed Research Knowledge Graph LLM/heuristic extractor & normalizer
+│   ├── kg_store.py     # KnowledgeGraphStore SQLite persistence
+│   ├── schema.py       # SQLite schema & migrations
 │   └── vectors.py      # Embedded ChromaDB vector store with paragraph-aligned chunking
 ├── tools/
 │   ├── __init__.py     # Built-in tool registry (`BUILTIN_TOOLS`) & HTTP schema builder
@@ -81,7 +87,10 @@ src/erebor/
 │   ├── readwrite.py    # Workdir-scoped `read` / `write` with read-only parent mounts
 │   └── http.py         # Config-driven `[tools.<name>]` HTTP tool executor
 └── dashboard/
-    └── app.py          # FastAPI monitoring, DAG/KG visualizers, SSE streams & steering UI
+    ├── app.py          # FastAPI app factory wiring routers
+    ├── context.py      # DashboardContext & thread-safe PaperJobRunner
+    ├── rendering.py    # Shared HTML/Markdown/SVG helpers
+    └── routers/        # Modular route handlers (queue, dag, agents, memory, analytics, reports, tasks)
 ```
 
 ---
@@ -117,8 +126,17 @@ src/erebor/
 Add a `[tools.<name>]` block to `agent.toml` with `type = "http"`, `url`, `method = "GET"`, `headers`, and `params` (`in = "query" | "path" | "header"`), then reference `<name>` in an agent type's `tools = [...]`.
 
 ### Adding a Reusable Skill
-- **File-backed (no code changes):** Create a `.md` file and reference its path in `skills = [...]` on an `[[agent_types]]` entry in `orchestrator.toml`. The orchestrator reads and embeds its contents inline when publishing `agent_types` to the daemon, so remote workers receive it automatically.
-- **Built-in:** Drop a new `<name>.md` file into [`src/erebor/skills/`](../src/erebor/skills/) — it is automatically discovered by filename stem into `BUILTIN_SKILLS` with no Python edits required.
+- **Directory skill (`skills/<name>/SKILL.md`, recommended):** Drop a folder under `[skills] dir` (default `skills/`) containing a `SKILL.md` with **required** YAML frontmatter (`name` and `description`):
+  ```markdown
+  ---
+  name: my-skill
+  description: "When to load this skill and what it enforces."
+  ---
+  ```
+  - **On-demand:** Automatically discovered by the orchestrator, synced to all workers, listed in `AVAILABLE ON-DEMAND SKILLS`, and loadable via `load_skill(name)` (with effectiveness tracked on `/analytics`).
+  - **Wired (always-on):** Add `"my-skill"` to `[[agent_types]] skills = [...]` or `[skills] global_skills = [...]` in `orchestrator.toml`.
+  - **Scaffolding:** Run `erebor skills --export all` to export built-ins into `skills/<name>/SKILL.md` and `erebor prompts --export all` to export all system prompts into `prompts/{agents,orchestrator,paper,kg}/`.
+- **Built-in:** Drop a `<name>.md` file (with YAML frontmatter) into [`src/erebor/skills/`](../src/erebor/skills/).
 
 ---
 

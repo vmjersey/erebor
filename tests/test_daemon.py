@@ -47,10 +47,13 @@ def test_load_problem_skips_when_running(tmp_path, capsys):
 
 
 def test_load_problem_empty_question(tmp_path):
+    import pytest
+
     d = _daemon(tmp_path)
     prob = tmp_path / "problem.toml"
     prob.write_text("[x]\n")
-    assert d.load_problem(str(prob)) is False
+    with pytest.raises(ValueError, match="missing required root-level key 'question'"):
+        d.load_problem(str(prob))
     assert d.store.get_run().question == ""
 
 

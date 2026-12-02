@@ -87,20 +87,23 @@ Sample file: [`configs/orchestrator.toml`](../configs/orchestrator.toml).
 
 ### Sections
 
-- **`[llm]`** — Model used for decomposition, expansion, vetting, verification, rewriting, completion checks, and report synthesis (`api_key`, `base_url`, `model`, `temperature` default `0.2`, `timeout`, `max_retries`, `max_output_tokens`, `reasoning_effort`).
+- **`[llm]`** — Model used for decomposition, expansion, vetting, verification, rewriting, completion checks, and report synthesis (`api_key`, `base_url`, `model`, `temperature` default `0.2`, `timeout`, `max_retries`, `max_output_tokens`, `reasoning_effort`). Validated at startup via a 1-token `ping()` — `erebor orchestrator` exits with an error if `api_key` is missing or the endpoint is unreachable.
 - **`[difficulty]`** — Target percentage mix passed to the LLM during decomposition/expansion: `easy = 55`, `medium = 30`, `hard = 15`. The orchestrator preserves the LLM's assigned difficulties without forcibly downgrading them.
 - **`[logging]`** — `file` (optional, defaults to `orchestrator.log`), `level` (`"INFO"`).
-- **`[[agent_types]]`** — Specialist agent personas (`id`, `name`, `description`, `system_prompt`, `tools`, `skills`). On startup, the orchestrator publishes these to the daemon via `set_agent_types`, so worker agents inherit them automatically without duplicating `[[agent_types]]` in `agent.toml`.
+- **`[prompts]`** — Optional prompt customization (`dir = "prompts"`, `base_system_prompt`, `base_system_prompt_file`, `append_system_prompt`, `append_system_prompt_file`). Drop `.md` files into `prompts/orchestrator/` (`approve.md`, `verify.md`, `decompose.md`, `expand.md`, `rewrite.md`, `decide_complete.md`, `report_intro.md`) to override orchestrator prompts, or into `prompts/agents/` (`base.md`, `append.md`, `<agent_type_id>.md`) to customize worker prompts. Scaffold defaults with `erebor prompts --export all`.
+- **`[skills]`** — Single source of truth for worker skills (`dir = "skills"`, `global_skills = [...]`, `disabled_skills = [...]`). Every custom skill lives in `<dir>/<name>/SKILL.md` with **required** YAML frontmatter (`name` and `description`) — invalid `SKILL.md` files raise a `ValueError` on orchestrator startup.
+- **`[[agent_types]]`** — Specialist agent personas (`id`, `name`, `description`, `system_prompt`, `system_prompt_file`, `replace_base_prompt`, `tools`, `skills`, `disabled_skills`). On startup, the orchestrator resolves and publishes these (including custom prompts and both wired and on-demand skills) to the daemon via `set_agent_types`, so worker agents inherit them automatically.
 
 ---
 
 ## Startup Handshake
 
-When `Orchestrator.run_forever()` connects to the daemon:
+When `Orchestrator.run_forever()` starts:
 
+0. **Verifies LLM & validates skills:** Validates all `<skills_dir>/<name>/SKILL.md` frontmatter (`name` + `description` required) and runs `llm.ping()` to confirm `[llm]` credentials and connectivity — exiting immediately with a clear error if either fails.
 1. **Registers itself** via `register_agent(name="orchestrator", agent_type="orchestrator", ...)`.
 2. **Syncs daemon settings:** Inherits `max_requeues` (if unset locally), global `[budget]` caps, and per-model `[pricing.*]` rates from `erebor.toml`.
-3. **Publishes `[[agent_types]]`:** Calls `set_agent_types` (embedding custom `.md` skill file contents inline for remote workers) so all worker processes receive the latest personas, tool allowlists, and skills.
+3. **Publishes `[[agent_types]]`:** Calls `set_agent_types` (embedding resolved prompt files, wired custom skills, and on-demand `available_skills` inline for remote workers) so all worker processes receive the exact personas, prompts, tool allowlists, and skills.
 4. **Orphan recovery:** Calls `requeue_running_tasks(force=False)` to reclaim only expired `running` leases (leaving live workers undisturbed). Pass `--reset-running` to force-reset all `running` tasks back to `queued`.
 5. **Emits heartbeats:** Sends `orchestrator_heartbeat` throughout every tick so `/orchestrator` shows live status (`active` vs `stuck`) and current action.
 

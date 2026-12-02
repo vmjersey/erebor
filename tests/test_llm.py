@@ -236,4 +236,77 @@ def test_budget_merge_pricing_to_dict_and_thread_local_meta():
     assert c_live.last_from_reasoning is False
 
 
+def test_ca_file_parsed_inherited_and_wired_to_all_llm_clients(tmp_path, monkeypatch):
+    import ssl
+    from types import SimpleNamespace
+    import httpx
+    import erebor.llm as llm_mod
+    from erebor.config import (
+        EmbeddingsConfig,
+        LLMConfig,
+        load_agent_config,
+        load_erebor_config,
+        load_orchestrator_config,
+    )
+
+    # Create a dummy file for path existence; stub ssl.create_default_context to record cafile
+    ca_path = tmp_path / "corp-ca.pem"
+    ca_path.write_text("-----BEGIN CERTIFICATE-----\nDUMMY\n-----END CERTIFICATE-----\n", encoding="utf-8")
+
+    # 1. Config parsing & inheritance across erebor.toml, orchestrator.toml, agent.toml
+    erebor_toml = tmp_path / "erebor.toml"
+    erebor_toml.write_text('[llm]\napi_key = "k"\nca_file = "corp-ca.pem"\n[embeddings]\nmodel_name = "emb"\n', encoding="utf-8")
+    ecfg = load_erebor_config(erebor_toml)
+    assert ecfg.llm.ca_file == str(ca_path.resolve())
+    assert ecfg.embeddings.ca_file == str(ca_path.resolve())
+
+    orch_toml = tmp_path / "orchestrator.toml"
+    orch_toml.write_text('[llm]\napi_key = "k"\nca_file = "corp-ca.pem"\n', encoding="utf-8")
+    ocfg = load_orchestrator_config(orch_toml)
+    assert ocfg.llm.ca_file == str(ca_path.resolve())
+
+    agent_toml = tmp_path / "agent.toml"
+    agent_toml.write_text(
+        '[llm]\napi_key = "k"\nca_file = "corp-ca.pem"\n[llm.hard]\nmodel = "gpt-4o"\n',
+        encoding="utf-8",
+    )
+    acfg = load_agent_config(agent_toml)
+    assert acfg.llm.ca_file == str(ca_path.resolve())
+    assert acfg.llm_for_difficulty("hard").ca_file == str(ca_path.resolve())
+
+    # 2. Missing ca_file fails fast with FileNotFoundError
+    with pytest.raises(FileNotFoundError, match="ca_file not found"):
+        LLMClient(LLMConfig(api_key="k", ca_file=str(tmp_path / "missing.pem")), Budget())
+
+    # 3. Valid ca_file wires ssl.create_default_context(cafile=...) + httpx.Client into LLMClient, ping(), and embeddings_client
+    seen_cafiles: list[str] = []
+    seen_http_clients: list[object] = []
+
+    orig_create_ctx = ssl.create_default_context
+
+    def _fake_ssl_ctx(*, cafile=None):
+        seen_cafiles.append(str(cafile))
+        return orig_create_ctx()
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs):
+            seen_http_clients.append(kwargs.get("http_client"))
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=lambda **_kw: SimpleNamespace(choices=[]))
+            )
+
+    monkeypatch.setattr(llm_mod.ssl, "create_default_context", _fake_ssl_ctx)
+    monkeypatch.setattr(llm_mod, "OpenAI", _FakeOpenAI)
+
+    client = LLMClient(LLMConfig(api_key="k", ca_file=str(ca_path)), Budget())
+    client.ping(timeout=2.0)
+    llm_mod.embeddings_client(EmbeddingsConfig(api_key="k", ca_file=str(ca_path)))
+
+    assert seen_cafiles == [str(ca_path), str(ca_path), str(ca_path)]
+    assert len(seen_http_clients) == 3
+    assert all(isinstance(hc, httpx.Client) for hc in seen_http_clients)
+    for hc in seen_http_clients:
+        hc.close()
+
+
 

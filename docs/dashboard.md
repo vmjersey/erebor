@@ -71,12 +71,12 @@ Two tabs for inspecting verified-only memory:
 </table>
 
 ### 7. Report & Paper (`/report`, `/paper`)
-Switch between **Final Report** (`/report`) and **Research Paper** (`/paper`) via sub-tabs under the **Report** nav item — includes rendered Markdown views, `.md` downloads (`/report/download`, `/paper/download`), and live background paper generation (`/create-paper`, `/paper/api`). (`/run` redirects to `/`.)
+Switch between **Final Report** (`/report`) and **Research Paper** (`/paper`) via sub-tabs under the **Report** nav item — includes rendered Markdown views, `.md` downloads (`/report/download`, `/paper/download`), and live background paper generation (`/create-paper`, `/paper/api`). `POST /create-paper` requires a configured live LLM API key on the daemon (returning `HTTP 503` otherwise) and automatically writes `<artefacts_path>/paper.md` on completion. (`/run` redirects to `/`.)
 
 ### 8. Analytics & Usage (`/analytics`)
 Unified observability and spend page (`/usage` redirects to `/analytics`):
 - **Budget & Usage KPIs:** Total tokens in/out, total tokens and USD spend with `[budget]` cap progress gauges, SVG **Cost Share by Model** donut chart, and **By model** / **By task** spend tables.
-- **Run Efficiency & Diagnostics:** Verification pass rate, 1st-pass verified rate, throughput (`verified/hr`), average task duration, cost per verified task, productive vs. failed spend, SVG **Task State Distribution** and **Cost by Agent Type** donuts, actual vs. target difficulty mix bar, slow/stuck task detector, and recent retries/issues table.
+- **Run Efficiency & Diagnostics:** Verification pass rate, 1st-pass verified rate, throughput (`verified/hr`), average task duration, cost per verified task, productive vs. failed spend, SVG **Task State Distribution** and **Cost by Agent Type** donuts, actual vs. target difficulty mix bar, **Skill Effectiveness (On-Demand `load_skill`)** table (loads, tasks, verify rate, 1st-pass rate, avg requeues, and attributed cost per skill), slow/stuck task detector, and recent retries/issues table.
 
 ![Analytics Dashboard](../assets/analytics_dashboard.png)
 

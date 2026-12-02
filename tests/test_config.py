@@ -168,11 +168,40 @@ def test_load_problem(tmp_path):
     assert prob.question == "Is GNN the right tool for tabular data?"
 
 
-def test_load_problem_empty(tmp_path):
-    p = tmp_path / "problem.toml"
-    p.write_text("[unused]\n")
-    prob = load_problem(p)
-    assert prob.question == ""
+def test_load_problem_validation_errors(tmp_path):
+    # Missing file
+    with pytest.raises(FileNotFoundError, match="Problem file not found"):
+        load_problem(tmp_path / "missing.toml")
+
+    # Invalid TOML syntax (e.g., plain text)
+    bad = tmp_path / "bad.toml"
+    bad.write_text("Just a plain text question without TOML syntax\n")
+    with pytest.raises(ValueError, match="Invalid TOML syntax"):
+        load_problem(bad)
+
+    # Missing question key
+    missing_key = tmp_path / "unused.toml"
+    missing_key.write_text("[unused]\n")
+    with pytest.raises(ValueError, match="missing required root-level key 'question'"):
+        load_problem(missing_key)
+
+    # Question nested inside a section
+    nested = tmp_path / "nested.toml"
+    nested.write_text('[meta]\nquestion = "Nested?"\n')
+    with pytest.raises(ValueError, match="nested inside section"):
+        load_problem(nested)
+
+    # Non-string question
+    non_str = tmp_path / "nonstr.toml"
+    non_str.write_text("question = 123\n")
+    with pytest.raises(ValueError, match="must be a string"):
+        load_problem(non_str)
+
+    # Empty question
+    empty_q = tmp_path / "empty.toml"
+    empty_q.write_text('question = "   "\n')
+    with pytest.raises(ValueError, match="cannot be empty"):
+        load_problem(empty_q)
 
 
 def test_parse_llm_and_embeddings_preserve_defaults(tmp_path):

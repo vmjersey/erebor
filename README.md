@@ -172,6 +172,8 @@ Open the live dashboard at **`http://127.0.0.1:8080`** ([Dashboard & Steering](d
 erebor status          # Run status, spend, state & difficulty counts, task list
 erebor budget          # Global and per-model token usage and cost breakdown
 erebor agents          # Registered orchestrator and worker harnesses
+erebor prompts         # Inspect or export (`--export all`) editable prompts/ templates
+erebor skills          # List or export (`--export all`) skills/<name>/SKILL.md templates
 erebor publish         # Compile the final Markdown report from verified tasks
 erebor paper           # Run the agentic paper author to compile a citation-audited paper
 erebor end             # Gracefully stop the active run

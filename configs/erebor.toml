@@ -35,6 +35,7 @@ model = "gpt-4o-mini"
 temperature = 0.2
 timeout = 60            # per-request timeout (seconds); prevents hangs on unresponsive endpoints
 max_retries = 1
+# ca_file = "/path/to/ca-bundle.pem"  # optional custom PEM CA bundle (also inherited by [embeddings])
 
 [embeddings]
 api_key = ""            # falls back to [llm].api_key when empty

@@ -30,6 +30,7 @@ model = "gpt-4o-mini"
 temperature = 0.2
 timeout = 60            # per-request timeout (seconds); prevents hangs on unresponsive endpoints
 max_retries = 1
+# ca_file = "/path/to/ca-bundle.pem"  # optional custom PEM CA bundle
 # max_output_tokens = 8192
 # reasoning_effort = "medium"  # optional: "low" | "medium" | "high" (caps reasoning-token exhaustion)
 

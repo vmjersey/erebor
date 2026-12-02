@@ -87,6 +87,29 @@ def test_erebor_daemon_problem_arms_run_via_cli(tmp_path, monkeypatch):
     assert store.get_tasks(["proposed"]) == []
 
 
+def test_erebor_daemon_errors_without_valid_problem(tmp_path, capsys):
+    import pytest
+    import erebor.cli as cli
+
+    cfg = tmp_path / "erebor.toml"
+    cfg.write_text('sqlite_path = "stest.db"\n')
+
+    # 1. Missing --problem flag -> exits 1 with clear error
+    with pytest.raises(SystemExit) as exc1:
+        cli.erebor_main(["daemon", "--config", str(cfg)])
+    assert exc1.value.code == 1
+    assert "--problem" in capsys.readouterr().err
+
+    # 2. Bad format problem file -> exits 1 explaining why
+    bad = tmp_path / "bad_problem.toml"
+    bad.write_text("Not valid TOML at all\n")
+    with pytest.raises(SystemExit) as exc2:
+        cli.erebor_main(["daemon", "--config", str(cfg), "--problem", str(bad)])
+    assert exc2.value.code == 1
+    err = capsys.readouterr().err
+    assert "Invalid TOML syntax" in err and 'question = "..."' in err
+
+
 def test_erebor_agent_multi_count_spawns_n_workers(tmp_path, monkeypatch):
     """`erebor agent -n 8 --config ...` spawns 8 worker subprocesses with distinct names and workdirs."""
     import subprocess

@@ -189,9 +189,14 @@ params = [
 
 Supported parameter locations: `in = "query" | "path" | "header"`.
 
-### Built-In Prompt Skills (`src/erebor/skills/*.md`)
+### Prompt Skills: Wired vs. On-Demand (`load_skill`)
 
-Attached to agent types via `skills = [...]` (accepts built-in `.md` filenames without extension, or relative/absolute custom `.md` file paths):
+Workers receive all prompts and skills exclusively from the **orchestrator** (synced via the daemon — workers do not read local `prompts/` or `skills/` directories). Skills work in two complementary modes:
+
+1. **Wired (always-on):** Skills listed in `[[agent_types]] skills = [...]` or `[skills] global_skills = [...]` in `orchestrator.toml` are eagerly injected verbatim into the agent's system prompt on turn 1.
+2. **On-Demand (progressive disclosure via `load_skill`):** Any custom `skills/<name>/SKILL.md` (with required YAML frontmatter `name` and `description`) plus any built-in skills not already wired or disabled are presented in a compact `AVAILABLE ON-DEMAND SKILLS` index in the system prompt. When a task matches a skill's `description`, the agent calls the universal `load_skill(name)` tool to load its full instructions into context. Successful loads are recorded as `stage='skill'` events in `task_activity` and aggregated in the dashboard's **Skill Effectiveness** table on `/analytics`.
+
+**Built-in skills (`src/erebor/skills/*.md`):**
 
 | Skill | What it enforces |
 | --- | --- |
@@ -200,6 +205,8 @@ Attached to agent types via `skills = [...]` (accepts built-in `.md` filenames w
 | `exact_theorem_verification` | Verify verbatim theorem statements, constants, and polarity/sign/normalization conventions via `fetch_arxiv` + `query_graph` |
 | `code_rigor_check` | Stateless Podman `pip list`, `read` parent modules before importing, no consecutive `write`s without `execute`, zero stubbing, compact stdout (`< 2,500` chars), verbatim final code + stdout |
 | `adversarial_boundary_audit` | 5-point pre-submission checklist: degenerate/extreme inputs, base case & causality, sign/direction/monotonicity, domain/normalization invariants, and term-by-term scaling |
+
+To inspect or scaffold editable `SKILL.md` templates, run `erebor skills` or `erebor skills --export all`.
 
 ---
 

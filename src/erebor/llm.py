@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import json
 import logging
+import ssl
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Iterable
 
+import httpx
 import openai
 from openai import OpenAI
 
@@ -287,6 +290,31 @@ def _extract_stream_event(ev: Any) -> tuple[str | None, str | None, str | None, 
     return content_delta, reasoning_delta, finish_reason, usage
 
 
+def _build_openai_client(
+    *,
+    api_key: str,
+    base_url: str,
+    timeout: float,
+    max_retries: int,
+    ca_file: str = "",
+) -> OpenAI:
+    """Create an OpenAI client, wiring an optional custom PEM CA bundle via `httpx.Client`."""
+    kwargs: dict[str, Any] = {
+        "api_key": api_key,
+        "base_url": base_url,
+        "timeout": timeout,
+        "max_retries": max_retries,
+    }
+    ca = (ca_file or "").strip()
+    if ca:
+        ca_path = Path(ca).expanduser()
+        if not ca_path.is_file():
+            raise FileNotFoundError(f"Configured [llm] ca_file not found: {ca_path}")
+        ssl_ctx = ssl.create_default_context(cafile=str(ca_path))
+        kwargs["http_client"] = httpx.Client(verify=ssl_ctx)
+    return OpenAI(**kwargs)
+
+
 class LLMClient:
     def __init__(self, config: LLMConfig, budget: Budget) -> None:
         self.config = config
@@ -294,11 +322,12 @@ class LLMClient:
         self._local = threading.local()
         self._client = None
         if config.api_key:
-            self._client = OpenAI(
+            self._client = _build_openai_client(
                 api_key=config.api_key,
                 base_url=config.base_url,
                 timeout=config.timeout,
                 max_retries=config.max_retries,
+                ca_file=getattr(config, "ca_file", ""),
             )
 
     @property
@@ -359,11 +388,12 @@ class LLMClient:
         """
         if not self.config.api_key:
             return
-        client = OpenAI(
+        client = _build_openai_client(
             api_key=self.config.api_key,
             base_url=self.config.base_url,
             timeout=timeout,
             max_retries=0,
+            ca_file=getattr(self.config, "ca_file", ""),
         )
         try:
             client.chat.completions.create(
@@ -541,7 +571,13 @@ class LLMClient:
 
 def embeddings_client(config: EmbeddingsConfig):
     """Return an object exposing embed_query(text)->list[float] (OpenAI compat)."""
-    client = OpenAI(api_key=config.api_key, base_url=config.base_url, timeout=float(config.timeout or 60.0), max_retries=1)
+    client = _build_openai_client(
+        api_key=config.api_key,
+        base_url=config.base_url,
+        timeout=float(config.timeout or 60.0),
+        max_retries=1,
+        ca_file=getattr(config, "ca_file", ""),
+    )
     model = config.model_name
 
     class _Embed:

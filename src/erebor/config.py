@@ -62,6 +62,7 @@ class LLMConfig:
     max_output_tokens: int = 8192  # max output tokens per completion; a generous cap so providers don't truncate mid-sentence
     temperature: float = 0.2
     reasoning_effort: str = ""  # optional: "low" | "medium" | "high" (for reasoning models)
+    ca_file: str = ""  # optional path to custom PEM CA certificate bundle
 
 
 @dataclass
@@ -70,6 +71,7 @@ class EmbeddingsConfig:
     base_url: str = "https://api.openai.com/v1"
     model_name: str = "text-embedding-3-small"
     timeout: float = 60.0
+    ca_file: str = ""  # optional path to custom PEM CA certificate bundle (falls back to [llm].ca_file)
 
 
 @dataclass
@@ -337,9 +339,26 @@ def _apply_orchestration_fields(cfg: EreborConfig | OrchestratorConfig, data: di
         cfg.difficulty_target = _parse_difficulty_target(data["difficulty"], cfg.difficulty_target)
 
 
+def _resolve_ca_file(raw_path: str, config_dir: Path | None = None) -> str:
+    """Resolve an optional CA bundle path (expands `~`; relative paths check config_dir first, then cwd)."""
+    val = (raw_path or "").strip()
+    if not val:
+        return ""
+    p = Path(val).expanduser()
+    if p.is_absolute():
+        return str(p)
+    if config_dir is not None:
+        cand = (config_dir / p).resolve()
+        if cand.is_file():
+            return str(cand)
+        return str(cand)
+    return str((Path.cwd() / p).resolve())
+
+
 def load_erebor_config(path: str | Path) -> EreborConfig:
     data = tomllib.loads(Path(path).read_text())
     cfg = EreborConfig()
+    cfg_dir = _config_dir(path)
 
     vdb = data.get("vector_db", {}) or {}
     cfg.vector_db_path = _resolve_runtime_path(vdb.get("path", cfg.vector_db_path))
@@ -350,7 +369,7 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
     cfg.artefacts_path = _resolve_runtime_path(data.get("artefacts_path", cfg.artefacts_path))
 
     if "llm" in data:
-        cfg.llm = parse_llm(data["llm"])
+        cfg.llm = parse_llm(data["llm"], config_dir=cfg_dir)
     if "embeddings" in data:
         raw_emb = data["embeddings"]
         cfg.embeddings = EmbeddingsConfig(
@@ -358,9 +377,12 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
             base_url=raw_emb.get("base_url", cfg.embeddings.base_url),
             model_name=raw_emb.get("model_name", cfg.embeddings.model_name),
             timeout=float(raw_emb.get("timeout", cfg.embeddings.timeout)),
+            ca_file=_resolve_ca_file(str(raw_emb.get("ca_file", "") or ""), config_dir=cfg_dir),
         )
     if not cfg.embeddings.api_key and cfg.llm.api_key:
         cfg.embeddings.api_key = cfg.llm.api_key
+    if not cfg.embeddings.ca_file and cfg.llm.ca_file:
+        cfg.embeddings.ca_file = cfg.llm.ca_file
 
     if "podman" in data:
         cfg.podman = parse_podman(data["podman"])
@@ -390,7 +412,7 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
     return cfg
 
 
-def parse_llm(raw: dict[str, Any]) -> LLMConfig:
+def parse_llm(raw: dict[str, Any], *, config_dir: Path | None = None) -> LLMConfig:
     defaults = LLMConfig()
     return LLMConfig(
         api_key=raw.get("api_key", defaults.api_key),
@@ -401,6 +423,7 @@ def parse_llm(raw: dict[str, Any]) -> LLMConfig:
         max_output_tokens=int(raw.get("max_output_tokens", defaults.max_output_tokens)),
         temperature=float(raw.get("temperature", defaults.temperature)),
         reasoning_effort=str(raw.get("reasoning_effort", defaults.reasoning_effort) or "").strip(),
+        ca_file=_resolve_ca_file(str(raw.get("ca_file", defaults.ca_file) or ""), config_dir=config_dir),
     )
 
 
@@ -426,8 +449,42 @@ def parse_pricing(raw: dict[str, Any]) -> dict[str, tuple[float, float]]:
 
 
 def load_problem(path: str | Path) -> Problem:
-    data = tomllib.loads(Path(path).read_text())
-    return Problem(question=data.get("question", ""))
+    """Load and validate `problem.toml`, raising FileNotFoundError or ValueError with a clear reason on failure."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"Problem file not found: {p}")
+    try:
+        raw_text = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Cannot read problem file {p}: {exc}") from exc
+    try:
+        data = tomllib.loads(raw_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(
+            f"Invalid TOML syntax in problem file {p}: {exc}. "
+            'Expected a TOML file with a root-level string key: question = "..."'
+        ) from exc
+
+    if "question" not in data:
+        nested = next((k for k, v in data.items() if isinstance(v, dict) and "question" in v), None)
+        if nested is not None:
+            raise ValueError(
+                f"Invalid problem file {p}: 'question' is nested inside section '[{nested}]'. "
+                'Move `question = "..."` to the root level above any [section] headers.'
+            )
+        raise ValueError(
+            f"Invalid problem file {p}: missing required root-level key 'question' "
+            '(expected: question = "...").'
+        )
+
+    raw_q = data["question"]
+    if not isinstance(raw_q, str):
+        raise ValueError(
+            f"Invalid problem file {p}: 'question' must be a string, got {type(raw_q).__name__}."
+        )
+    if not raw_q.strip():
+        raise ValueError(f"Invalid problem file {p}: 'question' cannot be empty.")
+    return Problem(question=raw_q)
 
 
 def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
@@ -447,7 +504,7 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
     cfg.max_concurrent_judgements = max(1, int(data.get("max_concurrent_judgements", cfg.max_concurrent_judgements)))
 
     if "llm" in data:
-        cfg.llm = parse_llm(data["llm"])
+        cfg.llm = parse_llm(data["llm"], config_dir=_config_dir(path))
     if "pricing" in data:
         cfg.pricing = parse_pricing(data["pricing"])
 
@@ -470,13 +527,14 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     cfg.config_dir = str(_config_dir(path))
 
     if "llm" in data:
+        cfg_dir = _config_dir(path)
         raw_llm = data["llm"]
-        cfg.llm = parse_llm(raw_llm)
+        cfg.llm = parse_llm(raw_llm, config_dir=cfg_dir)
         base_fields = asdict(cfg.llm)
         for diff in TASK_DIFFICULTIES:
             sub = raw_llm.get(diff)
             if isinstance(sub, dict):
-                cfg.llm_by_difficulty[diff] = parse_llm({**base_fields, **sub})
+                cfg.llm_by_difficulty[diff] = parse_llm({**base_fields, **sub}, config_dir=cfg_dir)
 
     if "podman" in data:
         cfg.podman = parse_podman(data["podman"])

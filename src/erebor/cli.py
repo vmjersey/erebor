@@ -18,6 +18,7 @@ from .config import (
     load_agent_config,
     load_erebor_config,
     load_orchestrator_config,
+    load_problem,
     normalize_difficulty,
 )
 from .daemon import Daemon
@@ -82,11 +83,22 @@ def _add_agent_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 
 def _run_daemon(args: argparse.Namespace) -> None:
+    if not getattr(args, "problem", None):
+        print(
+            'erebor daemon: ERROR — --problem <path> is required '
+            '(pass a problem.toml file with a root-level `question = "..."` field).',
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    try:
+        load_problem(args.problem)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"erebor daemon: ERROR — {exc}", file=sys.stderr)
+        sys.exit(1)
     cfg = load_erebor_config(args.config)
     cfg.logging.file = args.log_file or cfg.logging.file or default_log_file("daemon")
     daemon = Daemon(cfg)
-    if args.problem:
-        daemon.load_problem(args.problem)
+    daemon.load_problem(args.problem)
     daemon.run()
 
 

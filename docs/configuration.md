@@ -12,8 +12,8 @@ Erebor uses a **3-file config split** (`erebor.toml`, `orchestrator.toml`, `agen
 ```mermaid
 flowchart LR
     E["erebor.toml<br/>(Daemon)"] -- "syncs [podman], [pricing.*],<br/>[budget], max_requeues" --> O["orchestrator.toml<br/>(Orchestrator)"]
-    O -- "publishes [[agent_types]]<br/>+ inline custom skills" --> E
-    E -- "syncs [podman], [pricing.*],<br/>[[agent_types]]" --> A["agent.toml<br/>(Workers)"]
+    O -- "publishes [[agent_types]],<br/>[prompts], wired & on-demand skills" --> E
+    E -- "syncs [podman], [pricing.*],<br/>[[agent_types]] + skills/prompts" --> A["agent.toml<br/>(Workers)"]
 ```
 
 | Setting | Authoritative File | Synced To | Local Override Allowed? |
@@ -22,7 +22,7 @@ flowchart LR
 | `[pricing.*]` | `erebor.toml` | Orchestrator & Workers | Yes (local pricing wins) |
 | `[podman]` & `[podman.images]` | `erebor.toml` | Workers | Yes (local `agent.toml` wins) |
 | `max_requeues` | `erebor.toml` | Orchestrator | Yes (if set in `orchestrator.toml`) |
-| `[[agent_types]]` & `skills` | `orchestrator.toml` | Daemon → Workers | Yes (local `agent.toml` wins per role ID) |
+| `[[agent_types]]`, `[prompts]`, `[skills]` | `orchestrator.toml` | Daemon → Workers | No (orchestrator is single source of truth) |
 | `[llm.easy]` / `medium` / `hard` | `agent.toml` | Worker-local only | Per worker pool |
 | `[tools.<name>]` | `agent.toml` | Worker-local only | Per worker pool |
 
@@ -61,8 +61,8 @@ Sample: [`configs/erebor.toml`](../configs/erebor.toml).
 | `[vector_db].chunk_chars` | `1500` | Max characters per verified chunk |
 | `[vector_db].chunk_overlap` | `200` | Character overlap between consecutive chunks |
 | `[vector_db].max_distance` | `0.75` | Default cosine distance cutoff for `search_context` |
-| `[llm]` | `gpt-4o-mini` | Powers KG extraction on `verify_task` and agentic paper generation (`/paper`) |
-| `[embeddings]` | `text-embedding-3-small` | Powers ChromaDB indexing & search. **`api_key` automatically falls back to `[llm].api_key` if empty.** |
+| `[llm]` | `gpt-4o-mini` | Powers KG extraction on `verify_task` and agentic paper generation (`/paper`); supports optional `ca_file` (PEM CA bundle) |
+| `[embeddings]` | `text-embedding-3-small` | Powers ChromaDB indexing & search. **`api_key` and `ca_file` automatically fall back to `[llm]` if empty.** |
 | `[podman].timeout` | `120` | Container execution timeout (seconds) |
 | `[podman].run_flags` | `[]` | Extra Podman flags (`--network=none`, `--memory=512m`, `--cpus=1` are added by default unless overridden) |
 | `[podman.images]` | `python:3.12-slim` | Per-role container images (`default`, `code`, `research`, etc.) |
@@ -91,8 +91,10 @@ Sample: [`configs/orchestrator.toml`](../configs/orchestrator.toml).
 | `max_decomposition_depth` | `10` | Max DAG depth from root tasks |
 | `allow_early_stop` | `true` | Allow early stopping once verified findings answer the question |
 | `[difficulty]` | `easy=55, medium=30, hard=15` | Target difficulty mix across the full plan |
-| `[llm]` | `gpt-4o-mini` | Model for decomposition, expansion, vetting, verification, rewriting, and reports |
-| `[[agent_types]]` | *(7 built-in roles)* | Role personas (`id`, `name`, `description`, `system_prompt`, `tools`, `skills`) |
+| `[llm]` | `gpt-4o-mini` | Model for decomposition, expansion, vetting, verification, rewriting, and reports (verified at startup via `ping`; exits with error if missing or unreachable) |
+| `[prompts]` | `dir = "prompts"` | Prompt override directory (`prompts/agents/`, `prompts/orchestrator/`, `prompts/paper/`, `prompts/kg/`) plus `base_system_prompt`, `base_system_prompt_file`, `append_system_prompt`, `append_system_prompt_file` |
+| `[skills]` | `dir = "skills"` | Skill directory (`skills/<name>/SKILL.md` with required YAML `name` + `description` frontmatter), `global_skills = [...]`, `disabled_skills = [...]`. Paths resolve relative to `orchestrator.toml`'s directory (or use an absolute path). |
+| `[[agent_types]]` | *(7 built-in roles)* | Role personas (`id`, `name`, `description`, `system_prompt`, `system_prompt_file`, `replace_base_prompt`, `tools`, `skills`, `disabled_skills`) |
 
 ---
 
