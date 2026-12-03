@@ -247,6 +247,7 @@ class OrchestratorConfig:
     allow_early_stop: bool = True
     difficulty_target: dict[str, int] = field(default_factory=lambda: {"easy": 55, "medium": 30, "hard": 15})
     agent_types: list[AgentType] = field(default_factory=list)
+    tools: dict[str, ToolConfig] = field(default_factory=dict)  # [tools.<name>] published to daemon for workers
     prompts: AgentPromptsConfig = field(default_factory=AgentPromptsConfig)
     skills: AgentSkillsConfig = field(default_factory=AgentSkillsConfig)
     config_dir: str = ""
@@ -522,6 +523,7 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
 
     _apply_orchestration_fields(cfg, data)
     cfg.agent_types = _parse_agent_types(data.get("agent_types", []), path)
+    cfg.tools = parse_tools(data.get("tools", {}) or {}, config_dir=_config_dir(path))
     if "prompts" in data:
         cfg.prompts = _parse_prompts(data["prompts"])
     if "skills" in data:
@@ -619,4 +621,14 @@ def parse_tools(raw: dict[str, Any], *, config_dir: Path | None = None) -> dict[
             tc.include_tools = [str(x).strip() for x in (block.get("include_tools") or []) if str(x).strip()]
             tc.exclude_tools = [str(x).strip() for x in (block.get("exclude_tools") or []) if str(x).strip()]
         out[str(name)] = tc
+    return out
+
+
+def serialize_tools(tools: dict[str, ToolConfig] | None) -> dict[str, dict[str, Any]]:
+    """Serialize `ToolConfig` entries into plain JSON-safe dicts for daemon syncing."""
+    out: dict[str, dict[str, Any]] = {}
+    for name, tc in (tools or {}).items():
+        d = asdict(tc)
+        d.pop("name", None)
+        out[str(name)] = d
     return out

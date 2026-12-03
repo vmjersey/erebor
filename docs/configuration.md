@@ -22,9 +22,8 @@ flowchart LR
 | `[pricing.*]` | `erebor.toml` | Orchestrator & Workers | Yes (local pricing wins) |
 | `[podman]` & `[podman.images]` | `erebor.toml` | Workers | Yes (local `agent.toml` wins) |
 | `max_requeues` | `erebor.toml` | Orchestrator | Yes (if set in `orchestrator.toml`) |
-| `[[agent_types]]`, `[prompts]`, `[skills]` | `orchestrator.toml` | Daemon → Workers | No (orchestrator is single source of truth) |
+| `[[agent_types]]`, `[tools.*]`, `[prompts]`, `[skills]` | `orchestrator.toml` | Daemon → Workers | No (orchestrator is single source of truth) |
 | `[llm.easy]` / `medium` / `hard` | `agent.toml` | Worker-local only | Per worker pool |
-| `[tools.<name>]` | `agent.toml` | Worker-local only | Per worker pool |
 
 ### Path Resolution & Environment Variables
 
@@ -94,6 +93,7 @@ Sample: [`configs/orchestrator.toml`](../configs/orchestrator.toml).
 | `[llm]` | `gpt-4o-mini` | Model for decomposition, expansion, vetting, verification, rewriting, and reports (verified at startup via `ping`; exits with error if missing or unreachable) |
 | `[prompts]` | `dir = "prompts"` | Prompt override directory (`prompts/agents/`, `prompts/orchestrator/`, `prompts/paper/`, `prompts/kg/`) plus `base_system_prompt`, `base_system_prompt_file`, `append_system_prompt`, `append_system_prompt_file` |
 | `[skills]` | `dir = "skills"` | Skill directory (`skills/<name>/SKILL.md` with required YAML `name` + `description` frontmatter), `global_skills = [...]`, `disabled_skills = [...]`. Paths resolve relative to `orchestrator.toml`'s directory (or use an absolute path). |
+| `[tools.<name>]` | *(none)* | Custom tools (`type = "builtin" \| "http" \| "mcp"`), published automatically to the daemon for all workers. For `type = "mcp"`, supports Streamable HTTP (`url`, `headers`, `ca_file`) or stdio (`command`, `args`, `env`), `description`, `allowed_types`, `include_tools`, `exclude_tools`. |
 | `[[agent_types]]` | *(7 built-in roles)* | Role personas (`id`, `name`, `description`, `system_prompt`, `system_prompt_file`, `replace_base_prompt`, `tools`, `skills`, `disabled_skills`) |
 
 ---
@@ -111,8 +111,7 @@ Sample: [`configs/agent.toml`](../configs/agent.toml).
 | `workdir` | `""` *(cwd)* | Explicit worker identity/staging directory |
 | `allowed_types` | `[]` *(all)* | Optional role allowlist (overridden by `--types`) |
 | `allowed_difficulties` | `[]` *(all)* | Optional difficulty allowlist (overridden by `--difficulties`) |
-| `[llm]` / `[llm.easy]` / `[llm.medium]` / `[llm.hard]` | `gpt-4o-mini` | Base LLM and per-difficulty overrides |
-| `[tools.<name>]` | *(none)* | Custom tools (`type = "builtin" \| "http" \| "mcp"`). For `type = "mcp"`, supports Streamable HTTP (`url`, `headers`, `ca_file`) or stdio (`command`, `args`, `env`), `description`, `allowed_types`, `include_tools`, `exclude_tools`; tools auto-discover on startup as `mcp__<name>__<tool>` with a system-prompt usage guide. |
+| `[llm]` / `[llm.easy]` / `[llm.medium]` / `[llm.hard]` | `gpt-4o-mini` | Base LLM and per-difficulty overrides (with optional `ca_file`) |
 
 ---
 

@@ -66,12 +66,57 @@ global_skills = []                # attached to every agent type
 disabled_skills = []              # suppress built-in or inherited skills globally
 
 # ---------------------------------------------------------------------------
+# Tool definitions ([tools.<name>], published automatically to the daemon so
+# worker agents inherit them without duplicating [tools.*] in agent.toml).
+# Three kinds:
+#   type = "builtin" -> built-in Python tool (arxiv_search, fetch_arxiv, web_search, execute, read, write)
+#   type = "http"    -> config-driven HTTP request (url, method, headers, params)
+#   type = "mcp"     -> external MCP server (Streamable HTTP via `url` or stdio via `command`+`args`).
+#                       Workers auto-discover tools as `mcp__<name>__<tool>` and inject an
+#                       AVAILABLE EXTERNAL MCP TOOLS guide into the system prompt.
+# ---------------------------------------------------------------------------
+[tools.arxiv_search]
+type = "builtin"
+description = "Search the arXiv API by query and return papers with abstracts."
+
+[tools.crossref_search]
+type = "http"
+description = "Search CrossRef for scholarly works."
+url = "https://api.crossref.org/works"
+params = [
+  { name = "query", in = "query", required = true },
+  { name = "rows", in = "query", default = 5 },
+]
+
+# Example Streamable HTTP MCP server tool:
+# [tools.docs]
+# type = "mcp"
+# transport = "http"                         # auto-detected from url/command if omitted
+# url = "http://127.0.0.1:9000/mcp"
+# description = "Internal documentation and dataset search"
+# headers = { Authorization = "Bearer ..." }
+# ca_file = ""                               # optional PEM CA bundle for HTTPS
+# timeout = 30.0
+# allowed_types = []                         # empty = all types (unless referenced in [[agent_types]] tools)
+# include_tools = []                         # optional allowlist of remote tool names
+# exclude_tools = []                         # optional blocklist of remote tool names
+#
+# Example stdio MCP server tool:
+# [tools.local_helper]
+# type = "mcp"
+# transport = "stdio"
+# command = "python"
+# args = ["-m", "my_mcp_server"]
+# env = {}
+# allowed_types = ["code", "planner"]
+
+# ---------------------------------------------------------------------------
 # Agent-type definitions (published automatically to the daemon so worker
 # agents inherit them without duplicating [[agent_types]] in agent.toml).
 # Optional per-type keys: system_prompt_file, replace_base_prompt = true,
 # disabled_skills = [...].
 # Tools available: web_search, arxiv_search, fetch_arxiv, read, write,
-# execute, plus any configured under [tools.*] in agent.toml.
+# execute, plus any configured under [tools.*] above.
 # search_context and query_graph are universal and always available.
 # Built-in skills: proof_sanity_check, prior_context_check,
 # exact_theorem_verification, code_rigor_check, adversarial_boundary_audit

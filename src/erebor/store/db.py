@@ -299,6 +299,32 @@ class TaskStore:
         except Exception:  # noqa: BLE001
             return []
 
+    def set_tool_configs(self, tools: dict[str, dict[str, Any]]) -> None:
+        """Persist orchestrator-defined [tools.*] JSON in run_state for workers to inherit."""
+        import json
+
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO run_state(key,value) VALUES('tool_configs',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(tools or {}),),
+            )
+            self._conn.commit()
+
+    def get_tool_configs(self) -> dict[str, dict[str, Any]]:
+        """Return persisted [tools.*] definitions published by the orchestrator (or {})."""
+        import json
+
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM run_state WHERE key='tool_configs'").fetchone()
+        if not row or not row["value"]:
+            return {}
+        try:
+            data = json.loads(row["value"])
+            return data if isinstance(data, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
     def start_run(self, question: str, if_not_running: bool = False) -> tuple[bool, RunState]:
         """Arm or start a run with `question`. Returns (started, run_state)."""
         with self._lock:

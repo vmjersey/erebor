@@ -202,6 +202,7 @@ class EreborServer:
                     "resume_context": task.resume_context or "",
                     "parent_results": parent_results,
                     "agent_types": self.store.get_agent_types(),
+                    "tools": self.store.get_tool_configs(),
                 }
             )
 
@@ -330,6 +331,7 @@ class EreborServer:
                         for m, (ip, op) in (self.budget.pricing or {}).items()
                     },
                     "agent_types": self.store.get_agent_types(),
+                    "tools": self.store.get_tool_configs(),
                 }
             )
 
@@ -439,6 +441,11 @@ class EreborServer:
         def set_agent_types(agent_types: list[dict[str, Any]]) -> str:
             self.store.set_agent_types(agent_types)
             return json.dumps({"ok": True, "count": len(agent_types)})
+
+        @s.tool(name="set_tool_configs", description="Orchestrator: publish [tools.*] definitions (builtin, http, mcp) to the daemon so worker agents inherit them automatically.")
+        def set_tool_configs(tools: dict[str, dict[str, Any]]) -> str:
+            self.store.set_tool_configs(tools)
+            return json.dumps({"ok": True, "count": len(tools)})
 
         @s.tool(name="orchestrator_heartbeat", description="Orchestrator: report liveness and the action it is currently performing.")
         def orchestrator_heartbeat(uid: str, status: str, message: str, detail: str = "") -> str:

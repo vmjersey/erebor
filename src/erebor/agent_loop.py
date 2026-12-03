@@ -306,6 +306,8 @@ class AgentHarness:
             return False
         if claimed.get("agent_types"):
             self._merge_daemon_agent_types(claimed["agent_types"])
+        if claimed.get("tools"):
+            await self._merge_daemon_tools(claimed["tools"])
         task = claimed["task"]
         tid = task["id"]
         diff = normalize_difficulty(task.get("difficulty"))
@@ -953,6 +955,32 @@ class AgentHarness:
                 available_skills=list(raw.get("available_skills") or []),
             )
 
+    async def _merge_daemon_tools(self, raw_tools: dict[str, dict] | None) -> None:
+        """Inherit [tools.*] (builtin, http, mcp) published by the orchestrator via the daemon.
+
+        Orchestrator-defined tools are authoritative; any new/changed `type = "mcp"` servers
+        automatically run tool discovery.
+        """
+        if not isinstance(raw_tools, dict) or not raw_tools:
+            return
+        from .config import parse_tools
+        from .tools.mcp_client import ExternalMCPManager
+
+        remote_tools = parse_tools(raw_tools)
+        prev_mcp = {k: v for k, v in self._mcp_tools.servers.items()}
+        merged = {**self.cfg.tools, **remote_tools}
+        self.cfg.tools = merged
+        new_mcp = {k: v for k, v in merged.items() if getattr(v, "type", "") == "mcp"}
+        if new_mcp != prev_mcp:
+            self._mcp_tools = ExternalMCPManager(merged)
+            if self._mcp_tools.servers:
+                counts = await self._mcp_tools.discover_all()
+                total = sum(counts.values())
+                console(
+                    f"erebor-agent {self.name}: discovered {total} external MCP tool(s) "
+                    f"across {len(counts)} server(s) ({counts})"
+                )
+
     def _merge_daemon_podman(self, daemon_podman: dict | None) -> None:
         """Inherit [podman] images/run_flags/timeout from the daemon (erebor.toml), with local agent.toml taking precedence."""
         if not isinstance(daemon_podman, dict):
@@ -1000,6 +1028,8 @@ class AgentHarness:
                 self.budget.merge_pricing(reg["pricing"])
             if reg and reg.get("agent_types"):
                 self._merge_daemon_agent_types(reg["agent_types"])
+            if reg and reg.get("tools"):
+                await self._merge_daemon_tools(reg["tools"])
             console(
                 f"erebor-agent {self.name}: connected to daemon at {self.url} "
                 f"[uid={self.agent_uid[:8]} id={self._agent_id} workdir={self.workdir}]"

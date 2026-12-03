@@ -166,6 +166,65 @@ exclude_tools = ["secret_tool"]
             )
         )
         assert out == "42"
+
+        # Verify orchestrator.toml [tools.*] -> daemon store -> worker _merge_daemon_tools auto-discovery
+        from erebor.config import load_orchestrator_config, serialize_tools
+        from erebor.store.db import TaskStore
+
+        orch_toml = tmp_path / "orchestrator.toml"
+        orch_toml.write_text(
+            f"""
+daemon_endpoint = "http://127.0.0.1:8000/mcp"
+
+[tools.math_srv]
+type = "mcp"
+transport = "http"
+url = "http://127.0.0.1:{port}/mcp"
+description = "Synced from orchestrator"
+exclude_tools = ["secret_tool"]
+
+[tools.crossref]
+type = "http"
+url = "https://api.crossref.org/works"
+params = [{{ name = "query", in = "query", required = true }}]
+
+[[agent_types]]
+id = "code"
+name = "Code"
+description = "Coding"
+system_prompt = "Code role"
+tools = ["read", "math_srv", "crossref"]
+""".strip(),
+            encoding="utf-8",
+        )
+        ocfg = load_orchestrator_config(orch_toml)
+        assert set(ocfg.tools) == {"math_srv", "crossref"}
+
+        store = TaskStore(tmp_path / "sync.db")
+        store.set_tool_configs(serialize_tools(ocfg.tools))
+        persisted = store.get_tool_configs()
+        assert "math_srv" in persisted and "crossref" in persisted
+
+        # Bare worker with NO [tools.*] in agent.toml inherits both tools and auto-discovers MCP tools!
+        bare_agent_toml = tmp_path / "bare_agent.toml"
+        bare_agent_toml.write_text('daemon_endpoint = "http://127.0.0.1:8000/mcp"\n', encoding="utf-8")
+        bare_harness = AgentHarness(load_agent_config(bare_agent_toml), name="bare-w", workdir=str(tmp_path))
+        bare_harness._merge_daemon_agent_types(
+            [{"id": "code", "name": "Code", "description": "Coding", "system_prompt": "Code role", "tools": ["read", "math_srv", "crossref"]}]
+        )
+        asyncio.run(bare_harness._merge_daemon_tools(persisted))
+        assert bare_harness._mcp_tools.has_tool(qname)
+        assert "crossref" in bare_harness.cfg.tools
+        out2 = asyncio.run(
+            bare_harness._run_llm_tool(
+                None,  # type: ignore[arg-type]
+                2,
+                {"title": "Compute", "description": "Add", "required_agent_type": "code"},
+                qname,
+                {"a": 100, "b": 23},
+            )
+        )
+        assert out2 == "123"
     finally:
         server.should_exit = True
         thread.join(timeout=3.0)
