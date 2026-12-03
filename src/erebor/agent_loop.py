@@ -132,6 +132,9 @@ class AgentHarness:
         self._current_workdir: str | None = None
         self._current_parent_workdirs: dict[str, str] = {}
         self._current_on_demand_skills: dict[str, dict[str, str]] = {}
+        from .tools.mcp_client import ExternalMCPManager
+
+        self._mcp_tools = ExternalMCPManager(getattr(cfg, "tools", None))
         self._stager = WorkspaceStager(self.workdir)
         self._dedup = ToolDedupGuard()
         self._last_ok_exec_log: str = ""
@@ -398,6 +401,21 @@ class AgentHarness:
             base_dir=self.cfg.config_dir or self.workdir,
             on_demand_catalog=self._current_on_demand_skills,
         )
+        atype_id = task.get("required_agent_type") or (atype_cfg.id if atype_cfg else None)
+        atype_tools = list(getattr(atype_cfg, "tools", None) or []) if atype_cfg is not None else []
+        referenced_servers = {
+            tname
+            for at in self.agent_types_by_id.values()
+            for tname in (getattr(at, "tools", None) or [])
+            if tname in self._mcp_tools.servers
+        }
+        mcp_guide = self._mcp_tools.prompt_guide_for(
+            atype_id,
+            agent_type_tools=atype_tools,
+            referenced_servers=referenced_servers,
+        )
+        if mcp_guide:
+            system = f"{system}\n\n{mcp_guide}"
         messages: list[dict] = [
             {"role": "system", "content": system},
             {
@@ -415,6 +433,13 @@ class AgentHarness:
             if atype_cfg
             else []
         )
+        mcp_schemas = self._mcp_tools.schemas_for(
+            atype_id,
+            agent_type_tools=atype_tools,
+            referenced_servers=referenced_servers,
+        )
+        if mcp_schemas:
+            tools = list(tools) + mcp_schemas
         return messages, tools
 
     async def _execute_tool_calls(
@@ -775,6 +800,8 @@ class AgentHarness:
             return blocked
         if name == "load_skill":
             return self._call_load_skill(args)
+        if self._mcp_tools.has_tool(name):
+            return await self._mcp_tools.call_tool(name, args)
         if name == "query_graph":
             return await self._call_query_graph(c, args)
         if name == "search_context":
@@ -947,6 +974,13 @@ class AgentHarness:
     async def run_forever(self) -> None:
         self._install_signal_handlers()
         self._ping_llm()
+        if self._mcp_tools.servers:
+            counts = await self._mcp_tools.discover_all()
+            total = sum(counts.values())
+            console(
+                f"erebor-agent {self.name}: discovered {total} external MCP tool(s) "
+                f"across {len(counts)} server(s) ({counts})"
+            )
         async with EreborClient(self.url).connect() as c:
             reg = _loads(await c.tool(
                 "register_agent",

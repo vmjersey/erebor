@@ -112,7 +112,7 @@ Sample: [`configs/agent.toml`](../configs/agent.toml).
 | `allowed_types` | `[]` *(all)* | Optional role allowlist (overridden by `--types`) |
 | `allowed_difficulties` | `[]` *(all)* | Optional difficulty allowlist (overridden by `--difficulties`) |
 | `[llm]` / `[llm.easy]` / `[llm.medium]` / `[llm.hard]` | `gpt-4o-mini` | Base LLM and per-difficulty overrides |
-| `[tools.<name>]` | *(none)* | Custom HTTP tools (`type = "http"`, `url`, `method`, `headers`, `params`) |
+| `[tools.<name>]` | *(none)* | Custom tools (`type = "builtin" \| "http" \| "mcp"`). For `type = "mcp"`, supports Streamable HTTP (`url`, `headers`, `ca_file`) or stdio (`command`, `args`, `env`), `description`, `allowed_types`, `include_tools`, `exclude_tools`; tools auto-discover on startup as `mcp__<name>__<tool>` with a system-prompt usage guide. |
 
 ---
 

@@ -142,18 +142,30 @@ class ToolParam:
 class ToolConfig:
     """A tool defined in agent.toml under [tools.<name>].
 
-    type="builtin" resolves `name` against the built-in registry (arxiv_search,
-    web_search, execute, ...). type="http" defines a config-driven request the
-    harness executes directly (e.g. a repository search API).
+    - type="builtin": resolves `name` against the built-in registry (arxiv_search, web_search, execute, ...).
+    - type="http": defines a config-driven HTTP request the harness executes directly.
+    - type="mcp": connects to an external MCP server (Streamable HTTP via `url` or stdio via `command`+`args`),
+      auto-discovers its tools on startup, and exposes them as `mcp__<name>__<tool>`.
     """
 
     name: str
     description: str = ""
-    type: str = "builtin"  # builtin | http
+    type: str = "builtin"  # builtin | http | mcp
     method: str = "GET"
     url: str = ""
     params: list[ToolParam] = field(default_factory=list)
     headers: dict[str, str] = field(default_factory=dict)
+    # Optional fields for type = "mcp"
+    transport: str = ""  # http | stdio (auto-detected from url / command if empty)
+    ca_file: str = ""
+    command: str = ""
+    args: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    cwd: str = ""
+    timeout: float = 30.0
+    allowed_types: list[str] = field(default_factory=list)
+    include_tools: list[str] = field(default_factory=list)
+    exclude_tools: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -201,7 +213,7 @@ class AgentConfig:
     max_loop_iterations: int = 5
     max_tool_turns: int = 0  # 0 = auto max(3, max_loop_iterations * 3)
     stream_transcript: bool = True
-    tools: dict[str, ToolConfig] = field(default_factory=dict)  # name -> tool definition
+    tools: dict[str, ToolConfig] = field(default_factory=dict)  # name -> tool definition (builtin | http | mcp)
     daemon_endpoint: str = "http://127.0.0.1:8000/mcp"
     workdir: str = ""  # optional explicit run directory (defaults to the process cwd)
     config_dir: str = ""  # directory containing agent.toml
@@ -544,7 +556,7 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     cfg.max_loop_iterations = int(data.get("max_loop_iterations", cfg.max_loop_iterations))
     cfg.max_tool_turns = int(data.get("max_tool_turns", cfg.max_tool_turns))
     cfg.stream_transcript = bool(data.get("stream_transcript", cfg.stream_transcript))
-    cfg.tools = parse_tools(data.get("tools", {}) or {})
+    cfg.tools = parse_tools(data.get("tools", {}) or {}, config_dir=_config_dir(path))
     cfg.daemon_endpoint = data.get("daemon_endpoint", cfg.daemon_endpoint)
     cfg.workdir = data.get("workdir", cfg.workdir)
     cfg.allowed_types = [str(x).strip().lower() for x in (data.get("allowed_types") or []) if str(x).strip()]
@@ -558,17 +570,19 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     return cfg
 
 
-def parse_tools(raw: dict[str, Any]) -> dict[str, ToolConfig]:
-    """Parse the `[tools.<name>]` section of agent.toml into ToolConfig objects."""
+def parse_tools(raw: dict[str, Any], *, config_dir: Path | None = None) -> dict[str, ToolConfig]:
+    """Parse the `[tools.<name>]` section of agent.toml into ToolConfig objects (`builtin`, `http`, or `mcp`)."""
     out: dict[str, ToolConfig] = {}
+    if not isinstance(raw, dict):
+        return out
     for name, block in raw.items():
         if not isinstance(block, dict):
             continue
         tc = ToolConfig(name=str(name))
-        tc.type = str(block.get("type", "builtin"))
-        tc.description = str(block.get("description", ""))
+        tc.type = str(block.get("type", "builtin") or "builtin").strip().lower()
+        tc.description = str(block.get("description", "") or "").strip()
         tc.method = str(block.get("method", "GET")).upper()
-        tc.url = str(block.get("url", ""))
+        tc.url = str(block.get("url", "") or "").strip()
         tc.headers = {str(k): str(v) for k, v in (block.get("headers") or {}).items()}
         for p in block.get("params") or []:
             if isinstance(p, str):
@@ -582,5 +596,27 @@ def parse_tools(raw: dict[str, Any]) -> dict[str, ToolConfig]:
                         default=p.get("default"),
                     )
                 )
-        out[name] = tc
+        if tc.type == "mcp":
+            tc.command = str(block.get("command", "") or "").strip()
+            raw_transport = str(block.get("transport", "") or "").strip().lower()
+            if not raw_transport:
+                raw_transport = "stdio" if (tc.command and not tc.url) else "http"
+            if raw_transport not in ("http", "stdio"):
+                raise ValueError(
+                    f"[tools.{name}]: unsupported MCP transport {raw_transport!r} (expected 'http' or 'stdio')"
+                )
+            if raw_transport == "http" and not tc.url:
+                raise ValueError(f"[tools.{name}]: type='mcp' with transport='http' requires a non-empty 'url'")
+            if raw_transport == "stdio" and not tc.command:
+                raise ValueError(f"[tools.{name}]: type='mcp' with transport='stdio' requires a non-empty 'command'")
+            tc.transport = raw_transport
+            tc.ca_file = _resolve_ca_file(str(block.get("ca_file", "") or ""), config_dir=config_dir)
+            tc.args = [str(a) for a in (block.get("args") or [])]
+            tc.env = {str(k): str(v) for k, v in (block.get("env") or {}).items()}
+            tc.cwd = str(block.get("cwd", "") or "").strip()
+            tc.timeout = float(block.get("timeout", 30.0))
+            tc.allowed_types = [str(x).strip().lower() for x in (block.get("allowed_types") or []) if str(x).strip()]
+            tc.include_tools = [str(x).strip() for x in (block.get("include_tools") or []) if str(x).strip()]
+            tc.exclude_tools = [str(x).strip() for x in (block.get("exclude_tools") or []) if str(x).strip()]
+        out[str(name)] = tc
     return out

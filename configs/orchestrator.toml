@@ -23,16 +23,15 @@ max_decomposition_per_call = 15
 max_decomposition_depth = 10
 allow_early_stop = true
 
+
 [llm]
-api_key = ""            # set your API key
-base_url = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
-temperature = 0.2
-timeout = 60            # per-request timeout (seconds); prevents hangs on unresponsive endpoints
-max_retries = 1
-# ca_file = "/path/to/ca-bundle.pem"  # optional custom PEM CA bundle
-# max_output_tokens = 8192
-# reasoning_effort = "medium"  # optional: "low" | "medium" | "high" (caps reasoning-token exhaustion)
+api_key = ""
+base_url = "https://openrouter.ai/api/v1"
+model = "~deepseek/deepseek-flash-latest"
+temperator = 0.7
+timeout = 390
+max_retries = 1 
+max_output_tokens = 32768
 
 # Target percentage mix for task difficulties assigned by the orchestrator (easy / medium / hard).
 [difficulty]
@@ -61,10 +60,10 @@ level = "INFO"
 # append_system_prompt = ""         # extra instructions appended to every agent
 # append_system_prompt_file = ""    # or path to a .md file
 #
-# [skills]
-# dir = "skills"
-# global_skills = []                # attached to every agent type
-# disabled_skills = []              # suppress built-in or inherited skills globally
+[skills]
+dir = "/home/james/research/new/skills"
+global_skills = []                # attached to every agent type
+disabled_skills = []              # suppress built-in or inherited skills globally
 
 # ---------------------------------------------------------------------------
 # Agent-type definitions (published automatically to the daemon so worker

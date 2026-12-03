@@ -12,9 +12,11 @@ _DEPENDS_ON_RE = re.compile(r"depends_on\s*:\s*#?(?:[0-9][0-9#,\s\-–—]*|k\b)
 _CODE_EXEC_RE = re.compile(
     r"\b(?:"
     r"unit[- ]?tests?|pytest|sympy|numpy|scipy|pandas|matplotlib|scikit-learn|"
-    r"simulat(?:e|ion|ed|ing|or)|benchmark(?:s|ing)?|grid[- ]?sweep|monte[- ]?carlo|"
+    r"grid[- ]?sweep|monte[- ]?carlo|"
     r"numerical\s+verif\w*|empirical\s+verif\w*|ks[- ]?test|p[- ]?value|"
-    r"python\s+script|execute\s+the\s+script|run\s+the\s+(?:script|simulation|experiment|test)"
+    r"python\s+script|execute\s+the\s+script|"
+    r"(?:run|execute|implement|write)\s+(?:a\s+|an\s+|the\s+)?(?:python\s+)?(?:script|simulation|experiment|benchmark|test)s?|"
+    r"benchmark\s+(?:against|the|our|each|all|proposed|methods?)"
     r")\b|\b[A-Za-z0-9_]+\.py\b",
     re.IGNORECASE,
 )

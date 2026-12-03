@@ -189,6 +189,21 @@ params = [
 
 Supported parameter locations: `in = "query" | "path" | "header"`.
 
+### External MCP Server Tools (`[tools.<name>]` with `type = "mcp"` in `agent.toml`)
+
+Workers can connect to any external Streamable HTTP or stdio MCP server defined under `[tools.<name>]` with `type = "mcp"` in `agent.toml`:
+
+```toml
+[tools.docs]
+type = "mcp"
+transport = "http"
+url = "http://127.0.0.1:9000/mcp"
+description = "Internal research database"
+# Optional: restrict via allowed_types = ["research"] or by adding "docs" to [[agent_types]] tools = [...]
+```
+
+On startup, `ExternalMCPManager.discover_all()` ([`src/erebor/tools/mcp_client.py`](../src/erebor/tools/mcp_client.py)) queries `list_tools()` on each `type = "mcp"` tool entry, exposes filtered tools as `mcp__<name>__<tool>` in the agent's OpenAI tool schemas, and injects an **`AVAILABLE EXTERNAL MCP TOOLS`** usage guide (server description, tool names, required/optional arguments, and descriptions) into the agent's system prompt so agents know exactly when and how to call them.
+
 ### Prompt Skills: Wired vs. On-Demand (`load_skill`)
 
 Workers receive all prompts and skills exclusively from the **orchestrator** (synced via the daemon — workers do not read local `prompts/` or `skills/` directories). Skills work in two complementary modes:

@@ -87,7 +87,9 @@ def spec_for(agent_type, tool_configs=None, *, include_load_skill: bool = False)
         elif name in BUILTIN_TOOLS:
             out.append(BUILTIN_TOOLS[name][0])
         elif name in tool_configs:
-            out.append(config_schema(tool_configs[name]))
+            tc = tool_configs[name]
+            if getattr(tc, "type", "") != "mcp":
+                out.append(config_schema(tc))
     return out
 
 

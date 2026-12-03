@@ -12,13 +12,16 @@ daemon_endpoint = "http://127.0.0.1:8000/mcp"
 # allowed_difficulties = ["easy", "medium"]
 
 # ---------------------------------------------------------------------------
-# Tools available to agents. Each agent type picks from these via its
-# `tools = [...]` list. Two kinds:
+# Tools available to agents. Three kinds under [tools.<name>]:
 #   type = "builtin"   -> one of the built-ins (arxiv_search, web_search,
 #                          execute, read, write). Schema is defined in code.
 #   type = "http"      -> a config-driven request; the harness calls it directly.
 #                         params: name, in = "query"|"path"|"header",
 #                                 required = true|false, default = value.
+#   type = "mcp"       -> an external MCP server (Streamable HTTP via `url` or
+#                         stdio via `command`+`args`). Workers auto-discover its
+#                         tools on startup as `mcp__<name>__<tool>` and inject an
+#                         AVAILABLE EXTERNAL MCP TOOLS guide into the system prompt.
 # ---------------------------------------------------------------------------
 [tools.arxiv_search]
 type = "builtin"
@@ -32,6 +35,28 @@ params = [
   { name = "query", in = "query", required = true },
   { name = "rows", in = "query", default = 5 },
 ]
+
+# Example Streamable HTTP MCP server tool:
+# [tools.docs]
+# type = "mcp"
+# transport = "http"                         # auto-detected from url/command if omitted
+# url = "http://127.0.0.1:9000/mcp"
+# description = "Internal documentation and dataset search"
+# headers = { Authorization = "Bearer ..." }
+# ca_file = ""                               # optional PEM CA bundle for HTTPS
+# timeout = 30.0
+# allowed_types = []                         # empty = all types (unless referenced in [[agent_types]] tools)
+# include_tools = []                         # optional allowlist of remote tool names
+# exclude_tools = []                         # optional blocklist of remote tool names
+#
+# Example stdio MCP server tool:
+# [tools.local_helper]
+# type = "mcp"
+# transport = "stdio"
+# command = "python"
+# args = ["-m", "my_mcp_server"]
+# env = {}
+# allowed_types = ["code", "planner"]
 
 [llm]
 api_key = ""            # set your API key
