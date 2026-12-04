@@ -738,6 +738,191 @@ def test_completion_gate_accepts_non_no_chatter(tmp_path):
         h.shutdown()
 
 
+def test_podman_image_failure_immediately_marks_task_failed(tmp_path, monkeypatch):
+    import subprocess
+    from erebor.config import AgentType, PodmanConfig
+    from erebor.llm import ChatResult, ChatToolCall
+
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"),
+        podman=PodmanConfig(images={"default": "bad-image:missing"}),
+        agent_types=[AgentType(id="code", name="Code", description="d", system_prompt="p", tools=["execute"])],
+    )
+    h = AgentHarness(cfg, name="w-img", workdir=str(tmp_path / "w-img"))
+    llm_turns = 0
+
+    class FakeLLM:
+        last_finish_reason = "stop"
+        last_from_reasoning = False
+
+        def chat_tools(self, messages, tools, **_kw):
+            nonlocal llm_turns
+            llm_turns += 1
+            return ChatResult(
+                content="",
+                tool_calls=[ChatToolCall(id="c1", name="execute", arguments={"code": "print(1)"})],
+            )
+
+        def chat(self, messages, **_kw):
+            return "YES"
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 125, "", 'Error: short-name "bad-image:missing" did not resolve to an alias'
+        ),
+    )
+
+    class CodeClient(_FakeClient):
+        async def tool(self, name: str, **kwargs: object) -> str:
+            if name == "claim_task":
+                self.calls.append((name, kwargs))
+                return json.dumps(
+                    {
+                        "claimed": True,
+                        "task": {"id": 11, "title": "Run code", "description": "d", "required_agent_type": "code"},
+                        "workdir": str(tmp_path / "t11"),
+                        "lease_ttl": 240000.0,
+                    }
+                )
+            return await super().tool(name, **kwargs)
+
+    h.llm = FakeLLM()  # type: ignore[assignment]
+    client = CodeClient()
+    try:
+        asyncio.run(h._run_once(client))
+        assert llm_turns == 1  # failed immediately; LLM never got a turn to write podman error into result
+        assert _bool("mark_failed", client.calls)
+        assert not _bool("submit_result", client.calls)
+        assert not _bool("release_task", client.calls)
+        fail_detail = next(kw["detail"] for n, kw in client.calls if n == "mark_failed")
+        assert "Podman image failure" in str(fail_detail)
+    finally:
+        h.shutdown()
+
+
+def test_podman_script_nonzero_allows_retry_and_succeeds_when_fixed(tmp_path, monkeypatch):
+    import subprocess
+    from erebor.config import AgentType
+    from erebor.llm import ChatResult, ChatToolCall
+
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"),
+        agent_types=[AgentType(id="code", name="Code", description="d", system_prompt="p", tools=["execute"])],
+    )
+    h = AgentHarness(cfg, name="w-retry", workdir=str(tmp_path / "w-retry"))
+
+    exec_outcomes = iter([
+        subprocess.CompletedProcess(["podman"], 1, "", "Traceback (most recent call last):\nNameError: x\n"),
+        subprocess.CompletedProcess(["podman"], 0, "42\n", ""),
+    ])
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: next(exec_outcomes))
+
+    class RetryLLM:
+        last_finish_reason = "stop"
+        last_from_reasoning = False
+
+        def __init__(self) -> None:
+            self.turns = 0
+
+        def chat_tools(self, messages, tools, **_kw):
+            self.turns += 1
+            if self.turns == 1:
+                return ChatResult(content="", tool_calls=[ChatToolCall(id="e1", name="execute", arguments={"code": "print(x)"})])
+            if self.turns == 2:
+                return ChatResult(content="", tool_calls=[ChatToolCall(id="e2", name="execute", arguments={"code": "print(42)"})])
+            return ChatResult(content="Verified output: 42", tool_calls=[])
+
+        def chat(self, messages, **_kw):
+            return "YES"
+
+    class CodeClient(_FakeClient):
+        async def tool(self, name: str, **kwargs: object) -> str:
+            if name == "claim_task":
+                self.calls.append((name, kwargs))
+                return json.dumps(
+                    {
+                        "claimed": True,
+                        "task": {"id": 12, "title": "Fix script", "description": "d", "required_agent_type": "code"},
+                        "workdir": str(tmp_path / "t12"),
+                        "lease_ttl": 240000.0,
+                    }
+                )
+            return await super().tool(name, **kwargs)
+
+    h.llm = RetryLLM()  # type: ignore[assignment]
+    client = CodeClient()
+    try:
+        asyncio.run(h._run_once(client))
+        assert _bool("submit_result", client.calls)
+        assert not _bool("mark_failed", client.calls)
+    finally:
+        h.shutdown()
+
+
+def test_podman_unrecovered_nonzero_exit_marks_task_failed(tmp_path, monkeypatch):
+    import subprocess
+    from erebor.config import AgentType
+    from erebor.llm import ChatResult, ChatToolCall
+
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"),
+        agent_types=[AgentType(id="code", name="Code", description="d", system_prompt="p", tools=["execute"])],
+    )
+    h = AgentHarness(cfg, name="w-fail", workdir=str(tmp_path / "w-fail"))
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 1, "", "Traceback (most recent call last):\nValueError: bad input\n"
+        ),
+    )
+
+    class GiveUpLLM:
+        last_finish_reason = "stop"
+        last_from_reasoning = False
+
+        def __init__(self) -> None:
+            self.turns = 0
+
+        def chat_tools(self, messages, tools, **_kw):
+            self.turns += 1
+            if self.turns == 1:
+                return ChatResult(content="", tool_calls=[ChatToolCall(id="e1", name="execute", arguments={"code": "raise ValueError('bad input')"})])
+            # Tries to submit result despite non-zero exit code (both before and after nudge)
+            return ChatResult(content="Execution failed with ValueError, here is my summary anyway.", tool_calls=[])
+
+        def chat(self, messages, **_kw):
+            return "YES"
+
+    class CodeClient(_FakeClient):
+        async def tool(self, name: str, **kwargs: object) -> str:
+            if name == "claim_task":
+                self.calls.append((name, kwargs))
+                return json.dumps(
+                    {
+                        "claimed": True,
+                        "task": {"id": 13, "title": "Broken script", "description": "d", "required_agent_type": "code"},
+                        "workdir": str(tmp_path / "t13"),
+                        "lease_ttl": 240000.0,
+                    }
+                )
+            return await super().tool(name, **kwargs)
+
+    h.llm = GiveUpLLM()  # type: ignore[assignment]
+    client = CodeClient()
+    try:
+        asyncio.run(h._run_once(client))
+        assert _bool("mark_failed", client.calls)
+        assert not _bool("submit_result", client.calls)
+        assert not _bool("release_task", client.calls)
+        fail_detail = next(kw["detail"] for n, kw in client.calls if n == "mark_failed")
+        assert "exit_code=1" in str(fail_detail)
+    finally:
+        h.shutdown()
+
+
 
 
 

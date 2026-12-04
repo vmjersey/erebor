@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..config import PodmanConfig, ToolConfig
+from ..podman_runner import PodmanError
 from ._http import MAX_TOOL_OUTPUT_CHARS
 from .arxiv import run_arxiv_search, run_fetch_arxiv
 from .execute import run_execute
@@ -196,6 +197,8 @@ def run_tool(tc: ToolConfig, ctx: ToolContext, args: dict[str, Any]) -> str:
         else:
             out = f"ERROR: tool '{tc.name}' is not a known builtin (available: {sorted(BUILTIN_TOOLS)}) and not type='http'."
         return _fmt(out)
+    except PodmanError:
+        raise
     except Exception as exc:  # noqa: BLE001 - surface any tool failure to the model
         return f"ERROR ({tc.name}): {type(exc).__name__}: {exc}"
 

@@ -249,4 +249,122 @@ def test_execute_head_tail_preserves_end_summary():
     assert "showing head and tail" in out
 
 
+def test_podman_image_failure_detection():
+    from erebor.podman_runner import is_image_failure, is_podman_failure
+
+    image_errors = [
+        (125, 'Error: short-name "erebor-sandbox:latest" did not resolve to an alias'),
+        (125, "Error: initializing source docker://bad/img:latest: pinging container registry"),
+        (125, "Error: unable to copy from source docker://x/y: manifest unknown"),
+        (1, "Error: custom-img:latest: image not known"),
+        (1, "Error: no such image: foo:bar"),
+        (125, "Trying to pull docker.io/library/nope:latest...\nError: pull access denied"),
+        (125, "Error: invalid reference format"),
+        (125, "Error: repository does not exist"),
+        (127, 'Error: crun: executable file `python` not found in $PATH'),
+        (127, ""),
+    ]
+    for code, stderr in image_errors:
+        assert is_image_failure(code, stderr), f"expected image failure for ({code}, {stderr!r})"
+        assert is_podman_failure(code, stderr), f"expected podman failure for ({code}, {stderr!r})"
+
+    # Exit 0 is never a failure
+    assert not is_image_failure(0, "Error: manifest unknown")
+    assert not is_podman_failure(0, "Error: crun: something")
+
+    # Normal Python script traceback is NOT an image or podman infrastructure failure
+    py_tb = "Traceback (most recent call last):\n  File '/tmp/script.py', line 1\nZeroDivisionError: division by zero\n"
+    assert not is_image_failure(1, py_tb)
+    assert not is_podman_failure(1, py_tb)
+
+
+def test_podman_runner_raises_on_image_and_podman_failures(tmp_path, monkeypatch):
+    import subprocess
+    import pytest
+    from erebor.config import PodmanConfig, ToolConfig
+    from erebor.podman_runner import PodmanError, PodmanImageError, PodmanRunner
+    from erebor.tools import ToolContext, run_tool
+
+    runner = PodmanRunner(PodmanConfig(images={"default": "missing-img:latest"}))
+
+    # 1. Image failure raises PodmanImageError and escapes run_tool
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 125, "", 'Error: short-name "missing-img:latest" did not resolve to an alias'
+        ),
+    )
+    with pytest.raises(PodmanImageError) as exc_info:
+        runner.run_script("print(1)", workdir=str(tmp_path))
+    assert exc_info.value.exit_code == 125
+    assert exc_info.value.is_image_error is True
+
+    with pytest.raises(PodmanImageError):
+        run_tool(
+            ToolConfig(name="execute"),
+            ToolContext(runner=runner, workdir=str(tmp_path)),
+            {"code": "print(1)"},
+        )
+
+    # 2. Podman runtime error (non-image exit 125 / crun error) raises PodmanError
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 125, "", "Error: crun: permission denied"),
+    )
+    with pytest.raises(PodmanError) as exc_info2:
+        runner.run_script("print(1)", workdir=str(tmp_path))
+    assert not isinstance(exc_info2.value, PodmanImageError)
+
+    # 3. Missing podman binary raises PodmanError
+    def _no_podman(cmd, **kw):
+        raise FileNotFoundError("podman")
+
+    monkeypatch.setattr(subprocess, "run", _no_podman)
+    with pytest.raises(PodmanError) as exc_info3:
+        runner.run_script("print(1)", workdir=str(tmp_path))
+    assert exc_info3.value.exit_code == -2
+
+    # 4. Script-level non-zero exit returns RunResult with failed=True so agent can debug in-loop
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 1, "", "Traceback (most recent call last):\nNameError: name 'x' is not defined\n"
+        ),
+    )
+    res = runner.run_script("print(x)", workdir=str(tmp_path))
+    assert res.exit_code == 1
+    assert res.failed is True
+    assert res.ok is False
+
+
+def test_podman_available_and_check_image_treat_nonzero_as_failure(monkeypatch):
+    import subprocess
+    import pytest
+    from erebor.config import PodmanConfig
+    from erebor.podman_runner import PodmanImageError, PodmanRunner
+
+    runner = PodmanRunner(PodmanConfig(images={"default": "erebor-sandbox:latest"}))
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 125, "", "Cannot connect to Podman"),
+    )
+    assert runner.available() is False
+    with pytest.raises(PodmanImageError):
+        runner.check_image()
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+    assert runner.available() is True
+    runner.check_image()
+
+
+
 

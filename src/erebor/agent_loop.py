@@ -31,7 +31,7 @@ from .client import (
 from .config import RESUME_CONTEXT_CHARS, AgentConfig, AgentType, PodmanConfig, normalize_difficulty
 from .llm import Budget, LLMClient, LLMConnectionError
 from .logging import console, get_logger
-from .podman_runner import PodmanRunner
+from .podman_runner import PodmanError, PodmanRunner
 from .prompts import (
     AGENT_COMPLETION_GATE_NO_EXEC_NOTE,
     AGENT_COMPLETION_GATE_PROMPT,
@@ -138,6 +138,8 @@ class AgentHarness:
         self._stager = WorkspaceStager(self.workdir)
         self._dedup = ToolDedupGuard()
         self._last_ok_exec_log: str = ""
+        self._last_exec_exit_code: int | None = None
+        self._last_exec_output: str = ""
         self._lease_thread: threading.Thread | None = None
         self._agent_id: int | None = None
         self._llm_error_streak: int = 0
@@ -487,6 +489,8 @@ class AgentHarness:
         run = await asyncio.to_thread(
             self.podman.run_script, code, task.get("required_agent_type"), self._current_workdir or self.workdir
         )
+        self._last_exec_exit_code = run.exit_code
+        self._last_exec_output = f"exit_code: {run.exit_code}\n{run.stderr or run.stdout}"
         await self._save(c, tid, "exec_stdout.txt", run.stdout or "(no stdout)", "log")
         await self._save(c, tid, "exec_stderr.txt", run.stderr or "(no stderr)", "log")
         await self._act(c, tid, "exec", f"code exit={run.exit_code}", "")
@@ -526,6 +530,8 @@ class AgentHarness:
         )
         self._dedup.reset()
         self._last_ok_exec_log = ""
+        self._last_exec_exit_code = None
+        self._last_exec_output = ""
         messages, tools = self._build_initial_messages(task, context, resume)
         use_tools = bool(tools)
         has_exec_tool = any(s.get("function", {}).get("name") == "execute" for s in tools)
@@ -651,11 +657,21 @@ class AgentHarness:
                 messages.append({"role": "user", "content": nudge})
                 continue
 
-            if has_exec_tool and ran_exec and not fail_nudged and _exec_log_has_failure(self._last_ok_exec_log):
+            exec_nonzero = self._last_exec_exit_code is not None and self._last_exec_exit_code != 0
+            if has_exec_tool and ran_exec and not fail_nudged and (exec_nonzero or _exec_log_has_failure(self._last_ok_exec_log)):
                 fail_nudged = True
-                await self._act(c, tid, "nudge", "nudging agent to reconcile failing assertion/False in last execute log")
+                if exec_nonzero:
+                    await self._act(c, tid, "nudge", f"nudging agent to fix non-zero execute exit_code={self._last_exec_exit_code}")
+                    nudge_msg = (
+                        f"Your last `execute` call failed with non-zero exit_code={self._last_exec_exit_code}. "
+                        "Do NOT submit a result with failing execution or Podman errors — fix the code and re-run `execute` "
+                        "until it exits with exit_code: 0."
+                    )
+                else:
+                    await self._act(c, tid, "nudge", "nudging agent to reconcile failing assertion/False in last execute log")
+                    nudge_msg = AGENT_EXEC_RECONCILE_NUDGE
                 messages.append({"role": "assistant", "content": result})
-                messages.append({"role": "user", "content": AGENT_EXEC_RECONCILE_NUDGE})
+                messages.append({"role": "user", "content": nudge_msg})
                 continue
 
             iters += 1
@@ -695,6 +711,13 @@ class AgentHarness:
         if self._stop:
             # Shutdown observed: return partial work now; _run_once releases the task.
             return result or ""
+        if self._last_exec_exit_code is not None and self._last_exec_exit_code != 0:
+            snippet = " ".join((self._last_exec_output or "").strip().split())[:400]
+            raise PodmanError(
+                f"Container execution failed with non-zero exit_code={self._last_exec_exit_code}: {snippet}",
+                exit_code=self._last_exec_exit_code,
+                stderr=self._last_exec_output,
+            )
         if result.strip():
             # Agent already produced a complete non-tool-call deliverable; skip redundant finalization call.
             return result
@@ -767,6 +790,10 @@ class AgentHarness:
         code_src = str(args.get("code", ""))
         if code_src.strip():
             await self._save(c, tid, "last_execute.py", code_src, "code")
+        m_exit = re.match(r"^exit_code:\s*(-?\d+)\b", out or "")
+        if m_exit:
+            self._last_exec_exit_code = int(m_exit.group(1))
+            self._last_exec_output = out
         is_ok = out.startswith("exit_code: 0")
         if is_ok and (
             not self._last_ok_exec_log
@@ -820,6 +847,8 @@ class AgentHarness:
         )
         try:
             out = await asyncio.to_thread(run_tool, tc, ctx, args)
+        except PodmanError:
+            raise
         except Exception as exc:  # noqa: BLE001
             return f"ERROR ({name}): {type(exc).__name__}: {exc}"
         if name == "execute":

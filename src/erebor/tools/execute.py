@@ -20,7 +20,14 @@ def run_execute(ctx, args: dict) -> str:
     if not code.strip():
         return "ERROR: execute requires a 'code' argument."
     from ..config import PodmanConfig
-    from ..podman_runner import PodmanRunner
+    from ..podman_runner import (
+        PodmanError,
+        PodmanImageError,
+        PodmanRunner,
+        _format_podman_error,
+        is_image_failure,
+        is_podman_failure,
+    )
 
     if ctx.runner is None:
         ctx.podman = ctx.podman or PodmanConfig()
@@ -32,6 +39,24 @@ def run_execute(ctx, args: dict) -> str:
         workdir=ctx.workdir or None,
         parent_workdirs=ctx.parent_workdirs or None,
     )
+    if res.exit_code != 0:
+        image = getattr(res, "image", "") or ""
+        if is_image_failure(res.exit_code, res.stderr):
+            raise PodmanImageError(
+                _format_podman_error("Podman image failure", image, res.exit_code, res.stderr),
+                exit_code=res.exit_code,
+                image=image,
+                stdout=res.stdout,
+                stderr=res.stderr,
+            )
+        if is_podman_failure(res.exit_code, res.stderr):
+            raise PodmanError(
+                _format_podman_error("Podman execution failure", image, res.exit_code, res.stderr),
+                exit_code=res.exit_code,
+                image=image,
+                stdout=res.stdout,
+                stderr=res.stderr,
+            )
     parts = [f"exit_code: {res.exit_code}"]
     if res.stdout.strip():
         parts.append(f"stdout:\n{_head_tail(res.stdout, MAX_TOOL_OUTPUT_CHARS)}")
