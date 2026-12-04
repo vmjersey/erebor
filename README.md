@@ -125,7 +125,7 @@ Erebor is designed for deep, multi-step discovery where **ideas must be formulat
 
 ## Quick Start
 
-Requires **Python 3.11+** and (for `code`/`planner` sandboxed execution) **Podman**.
+Officially supported on **Linux** with **Python 3.11+** and **Podman** (Docker is untested/community-supported). Designed to run autonomously end-to-end with optional human-in-the-loop steering from the dashboard whenever needed.
 
 ### 1. Install
 
@@ -133,10 +133,11 @@ Requires **Python 3.11+** and (for `code`/`planner` sandboxed execution) **Podma
 git clone https://github.com/<your-org>/erebor.git
 cd erebor
 python -m venv .venv && . .venv/bin/activate
-pip install -e '.[dev]'
+pip install .
+# Or with uv: uv venv && . .venv/bin/activate && uv pip install .
 ```
 
-*(Optional: build the scientific Python sandbox image with `podman build -t erebor-sandbox:latest -f Containerfile.sandbox .` — see [Worker Guide](docs/workers.md) and [Configuration & Recipes](docs/configuration.md).)*
+*(For development or editable installs, see [Developer Guide](docs/developer.md). Optional: build the scientific Python sandbox image with `podman build -t localhost/erebor-sandbox:latest -f Containerfile.sandbox .` — always use fully-qualified image names like `docker.io/library/python:3.12-slim` or `localhost/erebor-sandbox:latest` in `erebor.toml`; see [Worker Guide](docs/workers.md).)*
 
 ### 2. Initialize a Run Directory
 
@@ -146,7 +147,7 @@ cp configs/erebor.toml configs/orchestrator.toml configs/agent.toml my_run/confi
 printf 'question = "Your open research question here"\n' > my_run/configs/problem.toml
 ```
 
-Edit `my_run/configs/*.toml` with your OpenAI-compatible `base_url`, `model`, and `api_key` (see [Configuration & Recipes](docs/configuration.md) for OpenAI, OpenRouter, vLLM, Ollama, and per-difficulty routing).
+Edit `my_run/configs/*.toml` with your OpenAI-compatible `base_url`, `model`, and `api_key`. For multi-run setups with a shared `prompts/` & `skills/` library, external MCP servers (recommended primary literature workflow, e.g. `arxiv-mcp-server`), custom `ca_file` bundles, and recommended model tiers, see [Configuration & Recipes](docs/configuration.md).
 
 ### 3. Launch the Three Processes
 
@@ -175,7 +176,7 @@ erebor agents          # Registered orchestrator and worker harnesses
 erebor prompts         # Inspect or export (`--export all`) editable prompts/ templates
 erebor skills          # List or export (`--export all`) skills/<name>/SKILL.md templates
 erebor publish         # Compile the final Markdown report from verified tasks
-erebor paper           # Run the agentic paper author to compile a citation-audited paper
+erebor paper           # Run the agentic paper author to compile a structured, citation-audited research draft
 erebor end             # Gracefully stop the active run
 ```
 
@@ -185,6 +186,7 @@ erebor end             # Gracefully stop the active run
 
 | Guide | What It Covers |
 | --- | --- |
+| **[Worked Walkthrough](docs/walkthrough.md)** | End-to-end synthetic example tracing `problem.toml` → DAG decomposition → on-demand skills & Podman execution → verification & KG → `paper.md`. |
 | **[Daemon Guide](docs/daemon.md)** | `erebor.toml` architecture, run directory layout, SQLite state machine, crash recovery, and CLI control commands. |
 | **[Task Queue & Scheduling](docs/queue.md)** | Priority DAG queue, task state machine, dependency gating, lease TTL & crash recovery, soft-pause lifecycle, and requeue/escalation semantics. |
 | **[Orchestrator Guide](docs/orchestrator.md)** | Research-lead philosophy, `orchestrator.toml` & `[[agent_types]]`, grounded DAG expansion & depth caps, KG-grounded verification, failure rewrites, `--reset-running`, and human-in-the-loop steering. |
@@ -196,3 +198,12 @@ erebor end             # Gracefully stop the active run
 | **[Multi-Machine Deployment](docs/deployment.md)** | Zero-shared-disk remote worker pools over LAN/VPN/Tailscale, recursive MCP artefact staging, inline skill syncing, and safe restarts. |
 | **[MCP Protocol Reference](docs/mcp-api.md)** | Complete reference for all Streamable HTTP MCP tools, `erebor://*` resources, and Python client usage. |
 | **[Developer Guide](docs/developer.md)** | Development setup, running `pytest`, codebase layout, state-machine & TOML conventions, and extending Erebor with custom tools and skills. |
+
+---
+
+## Status, Contributing & License
+
+- **Why Erebor?** Combines **verified-only DAG + Knowledge Graph memory**, **Podman-enforced sandboxed execution**, and a **multi-machine MCP swarm architecture** so autonomous runs produce reproducible, citation-checked results.
+- **Status:** Active pre-1.0 development (`v0.2.4`), Linux-first, with a self-contained `pytest` suite (`269` tests) requiring no external APIs or Podman.
+- **Contributing:** Issues and pull requests are welcome! See the **[Developer Guide](docs/developer.md)** for editable setup (`pip install -e '.[dev]'`), architecture conventions, and running `pytest`.
+- **License:** [MIT License](LICENSE).

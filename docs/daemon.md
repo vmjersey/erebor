@@ -56,8 +56,8 @@ Erebor resolves runtime state paths (`sqlite_path`, `artefacts_path`, `[vector_d
 my_run/
 ├── configs/
 │   ├── erebor.toml          # Daemon config (DB, vector store, budget, pricing, Podman, paper LLM)
-│   ├── orchestrator.toml    # Orchestrator config (planning/verification LLM, [[agent_types]])
-│   ├── agent.toml           # Worker config (per-difficulty LLMs, HTTP tools)
+│   ├── orchestrator.toml    # Orchestrator config (planning/verification LLM, [prompts], [skills], [tools.*], [[agent_types]])
+│   ├── agent.toml           # Worker config (per-difficulty LLMs, loop/role filters)
 │   └── problem.toml         # Research question (`question = "..."`)
 ├── queue/                   # Launch `erebor daemon` from here (owns erebor.db, vector_store/, artefacts/, daemon.log)
 └── agents/
@@ -74,9 +74,6 @@ my_run/
 cd my_run/queue
 erebor daemon --config ../configs/erebor.toml --problem ../configs/problem.toml
 
-# Resume an existing database without re-arming
-erebor daemon --config ../configs/erebor.toml
-
 # Override log file path
 erebor daemon --config ../configs/erebor.toml --problem ../configs/problem.toml --log-file /path/to/daemon.log
 ```
@@ -86,7 +83,7 @@ erebor daemon --config ../configs/erebor.toml --problem ../configs/problem.toml 
 | Option / Env | Default | Purpose |
 | --- | --- | --- |
 | `--config PATH` | `$EREBOR_CONFIG` or `erebor.toml` | Path to daemon TOML configuration |
-| `--problem PATH` | *(none)* | `problem.toml` (`question = "..."`) to arm the run on startup (ignored if a run is already `running`) |
+| `--problem PATH` | *(required)* | `problem.toml` with a root-level non-empty `question = "..."` string. `erebor daemon` validates the file before starting and exits with a clear error if missing or malformed (ignored if a run is already `running`). |
 | `--log-file PATH` | `[logging].file` or `daemon.log` | Per-process log file (resolved relative to `cwd`) |
 
 ### Monitoring & Control CLI Subcommands
@@ -99,8 +96,18 @@ All control commands connect to the daemon's MCP endpoint (derived from `--daemo
 | `erebor budget` | Prints global and per-model token counts and USD spend |
 | `erebor agents` | Lists registered orchestrator and worker harnesses with status and workdirs |
 | `erebor publish` | Builds the final Markdown report from all `verified` tasks and marks the run `answered` |
-| `erebor paper` | Runs the 4-stage agentic paper author (`paper.py`) and saves the paper to SQLite |
+| `erebor paper` | Runs the 4-stage agentic paper author (`src/erebor/paper/`) and writes both SQLite and `<artefacts_path>/paper.md` |
 | `erebor end [--reason TEXT]` | Marks the active run `ended` (or `budget_exhausted`) |
+
+### Safely Stopping, Upgrading & Resuming a Run
+
+1. **Stop workers first** (`Ctrl-C` once): each worker finishes or cleanly releases its active task back to `queued` with `partial_result.md` saved.
+2. **Stop the orchestrator, then the daemon** (`Ctrl-C`). SQLite WAL (`erebor.db`) and ChromaDB (`vector_store/`) preserve all state.
+3. **Upgrade code or configs** (e.g. `pip install .`, update `orchestrator.toml`, or edit `prompts/` / `skills/`).
+4. **Restart in order:**
+   - Start `erebor daemon --config ../configs/erebor.toml --problem ../configs/problem.toml` from `queue/` (when the run is already `running`, `--problem` is validated and skipped without resetting state).
+   - Start `erebor orchestrator` (re-publishes updated `[[agent_types]]`, `[prompts]`, `[skills]`, and `[tools.*]`; by default only reclaims **expired** `running` leases — pass `--reset-running` if you want to immediately reset all `running` tasks back to `queued`).
+   - Start `erebor agent -n N` (workers inherit the latest synced config automatically).
 
 ---
 

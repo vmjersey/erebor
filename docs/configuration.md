@@ -43,6 +43,11 @@ Passed to `erebor daemon --problem path/to/problem.toml` to arm a new run (ignor
 question = "Design a sub-quadratic streaming algorithm for approximate graph triangle counting under edge deletions, and benchmark its variance against reservoir sampling."
 ```
 
+**Tips for effective `problem.toml` questions:**
+- **Name concrete metrics and baselines** (e.g. relative error vs. Count-Min Sketch, node expansions vs. BFS oracle) so `code` and `reviewer` agents have an objective target.
+- **Specify scope and constraints** (e.g. deterministic Python function signature, memory budget, asymptotic complexity target) instead of open-ended "solve X" prompts.
+- **Keep `question = "..."` at the root level** above any `[section]` headers — `erebor daemon` validates this strictly before starting.
+
 ---
 
 ## 2. `erebor.toml` (Daemon)
@@ -176,3 +181,148 @@ When setting a large `max_decomposition_per_call` (e.g., `100`–`150`) in `orch
 1. `max_decomposition_per_call` is above all `[section]` headers.
 2. `max_decomposition_tasks` is `>= max_decomposition_per_call` (or `0` for unlimited).
 3. `[llm].max_output_tokens` is generous (e.g. `16384`–`32768`) so the model doesn't truncate mid-plan.
+
+---
+
+## Operational Recipes
+
+### 1. Shared `prompts/` & `skills/` Library Across Multiple Runs
+
+The repo-root [`prompts/`](../prompts/) and [`skills/`](../skills/) directories serve as Erebor's **official shared starter library** — you can point runs directly at them (or fork/customize them as needed) while keeping per-run state isolated under `runs/<run_id>/`:
+
+```text
+erebor/                           # Official shared starter library
+├── prompts/{agents,orchestrator,paper,kg}/*.md
+└── skills/<skill-name>/SKILL.md  # 10 on-demand domain skills (5 core built-ins stay wired per role)
+
+runs/08/                          # Per-run isolated workspace
+├── configs/{erebor,orchestrator,agent,problem}.toml
+├── queue/                        # erebor daemon cwd (erebor.db, artefacts/, vector_store/)
+└── agents/
+    ├── orchestrator/             # erebor orchestrator cwd
+    └── workers/                  # erebor agent cwd
+```
+
+Point `runs/08/configs/orchestrator.toml` at your shared library using absolute paths (or paths relative to `orchestrator.toml`):
+
+```toml
+# runs/08/configs/orchestrator.toml
+[prompts]
+dir = "/path/to/erebor/prompts"
+
+[skills]
+dir = "/path/to/erebor/skills"
+global_skills = []
+disabled_skills = []
+```
+
+Because the orchestrator resolves and publishes prompts and skills to the daemon on startup, all local and remote workers automatically receive them without copying `prompts/` or `skills/` into each run folder. Keep the 5 built-in skills wired per role via `[[agent_types]] skills = [...]` and let the 10 domain skills in `skills/` load on demand via `load_skill`.
+
+### 2. External MCP Servers (Primary Literature & Tooling Workflow)
+
+For production research runs, configure external MCP servers under `[tools.<name>]` (`type = "mcp"`) in `orchestrator.toml` as your primary literature and domain-tooling workflow. The orchestrator publishes `[tools.*]` to the daemon via `set_tool_configs`; workers auto-discover every remote tool as `mcp__<name>__<tool>` and receive an `AVAILABLE EXTERNAL MCP TOOLS` guide in their system prompt.
+
+#### arXiv MCP Server (Streamable HTTP — Primary Literature Workflow)
+```toml
+[tools.arxiv]
+type = "mcp"
+transport = "http"                         # auto-detected from url; follows HTTP 307/308 redirects
+url = "http://127.0.0.1:8120/mcp"
+description = "arXiv search, full-text/LaTeX section reader, and citation graph"
+timeout = 30.0
+# Optional filtering & role gating:
+# include_tools = ["search_papers", "download_paper", "read_paper", "get_abstract", "citation_graph"]
+# exclude_tools = ["watch_topic", "check_alerts"]
+# allowed_types = ["research", "reviewer", "planner"]
+
+[[agent_types]]
+id = "research"
+...
+tools = ["web_search", "arxiv", "read", "write"]   # replaces built-in arxiv_search/fetch_arxiv
+```
+
+#### Semantic Scholar MCP Server (Streamable HTTP)
+```toml
+[tools.semantic_scholar]
+type = "mcp"
+transport = "http"
+url = "http://127.0.0.1:8121/mcp"
+headers = { "x-api-key" = "..." }          # optional API key header
+description = "Semantic Scholar paper search, citation counts, and reference graphs"
+timeout = 30.0
+allowed_types = ["research", "reviewer", "extraction"]
+```
+
+#### GitHub MCP Server (stdio)
+```toml
+[tools.github]
+type = "mcp"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "ghp_..." }
+description = "Search repositories, read reference implementations, and inspect issues/PRs"
+allowed_types = ["research", "code", "reviewer"]
+```
+
+#### Read-Only Local Dataset / Filesystem MCP Server (stdio)
+```toml
+[tools.datasets]
+type = "mcp"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/data/benchmarks"]
+description = "Inspect local benchmark datasets and ground-truth reference files"
+allowed_types = ["code", "extraction"]
+```
+
+### 3. Private / Enterprise Endpoints & Custom CA Bundles (`ca_file`)
+
+When calling private OpenAI-compatible gateways, corporate TLS-inspecting proxies, or HTTPS MCP servers signed by an internal CA, set `ca_file` to your PEM CA bundle:
+
+```toml
+# erebor.toml (daemon)
+[llm]
+api_key = "..."
+base_url = "https://llm.internal.corp/v1"
+model = "gpt-4o-mini"
+ca_file = "/etc/pki/tls/certs/corp-ca-bundle.pem"  # automatically inherited by [embeddings]
+
+# orchestrator.toml
+[llm]
+api_key = "..."
+base_url = "https://llm.internal.corp/v1"
+model = "gpt-4o"
+ca_file = "/etc/pki/tls/certs/corp-ca-bundle.pem"
+
+[tools.internal_docs]
+type = "mcp"
+url = "https://mcp.internal.corp/mcp"
+headers = { Authorization = "Bearer ..." }
+ca_file = "/etc/pki/tls/certs/corp-ca-bundle.pem"
+
+# agent.toml
+[llm]
+api_key = "..."
+base_url = "https://llm.internal.corp/v1"
+model = "gpt-4o-mini"
+ca_file = "/etc/pki/tls/certs/corp-ca-bundle.pem"  # inherited by [llm.easy|medium|hard]
+```
+
+Relative `ca_file` paths resolve relative to the `.toml` file's directory, and `~` is expanded. Erebor validates that the file exists at client construction time so misconfigured paths fail fast.
+
+### 4. Recommended Model Tiers & Cost / Runtime Expectations
+
+A typical **30–60 task** research run balances speed, cost, and reasoning depth by assigning different models to each role and difficulty tier:
+
+| Process / Tier | Recommended Profile | Typical Role in the Run |
+| --- | --- | --- |
+| **Orchestrator (`orchestrator.toml`)** | Fast, strong instruction-following model (`temperature = 0.2`) | Decomposes the DAG, audits citations & container logs, judges `VERIFY` / `REQUEUE` / `FAIL`. |
+| **Worker `[llm.easy]`** | Fast low-cost model (`reasoning_effort = "low"`, `max_output_tokens = 16384+`) | Literature gathering, extraction, baseline setup (~55–65% of tasks). |
+| **Worker `[llm.medium]`** | Mid-tier coding/reasoning model (`reasoning_effort = "low"` or `"medium"`) | Algorithm implementations, benchmarks, and requeued `easy` tasks (~25–30% of tasks). |
+| **Worker `[llm.hard]`** | Frontier reasoning model (`max_output_tokens = 32768+`, `timeout = 360+`) | Novel proofs, counterexample analysis, and hard theoretical synthesis (~5–15% of tasks). |
+| **Daemon `[llm]` (KG & Paper Author)** | Strong long-context tool-calling model | Extracts Knowledge Graph triples on verification and drives `/paper` multi-turn paper authoring. |
+
+**Ballpark cost & runtime (30–60 tasks, 4–8 parallel workers):**
+- **Runtime:** ~20–60 minutes depending on container benchmark duration and provider latency.
+- **Spend:** ~$0.15–$2.00 with flash/open-weight models (e.g. OpenRouter Qwen/DeepSeek/GLM tiers), or ~$3–$15 with frontier proprietary models on `hard` + paper authoring. Use `[budget] max_money` in `erebor.toml` to enforce a hard spend ceiling.

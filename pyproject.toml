@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "erebor"
 version = "0.2.4"
 description = "Erebor Automated Research Platform - a long-running MCP-server research daemon with an agent swarm."
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.3.0,<3",

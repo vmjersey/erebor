@@ -49,7 +49,8 @@ All tool responses are JSON-encoded strings.
 
 | Tool | Parameters | Description |
 | --- | --- | --- |
-| `set_agent_types` | `agent_types: list[dict]` | Publishes `[[agent_types]]` definitions (including inline custom skill contents) to `run_state`. |
+| `set_agent_types` | `agent_types: list[dict]` | Publishes `[[agent_types]]` definitions (including resolved prompts, wired custom skills, and on-demand `available_skills`) to `run_state`. |
+| `set_tool_configs` | `tools: dict[str, dict]` | Publishes `[tools.*]` definitions (`builtin`, `http`, `mcp`) to `run_state` so workers inherit them on `register_agent` and `claim_task`. |
 | `orchestrator_heartbeat` | `uid`, `status`, `message`, `detail=""` | Updates orchestrator `last_seen` and appends deduplicated activity lines. |
 | `create_task` | `title`, `description`, `required_agent_type=""`, `priority=0`, `followup_of=None`, `difficulty="medium"` | Creates a task directly in `queued` state. |
 | `propose_task` | `title`, `description`, `required_agent_type=""`, `priority=0`, `created_by=""`, `difficulty="medium"` | Places a new task into `proposed` state for orchestrator vetting. |

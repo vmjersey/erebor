@@ -189,20 +189,21 @@ params = [
 
 Supported parameter locations: `in = "query" | "path" | "header"`.
 
-### External MCP Server Tools (`[tools.<name>]` with `type = "mcp"` in `agent.toml`)
+### External MCP Server Tools (Primary Literature & Domain Workflow)
 
-Workers can connect to any external Streamable HTTP or stdio MCP server defined under `[tools.<name>]` with `type = "mcp"` in `agent.toml`:
+For production research runs, **external MCP servers (`[tools.<name>]` with `type = "mcp"` in `orchestrator.toml`) are the recommended primary workflow** for literature search and domain tooling (for example, running `arxiv-mcp-server` for full-text/LaTeX section reading, citation graphs, and BibTeX export, with built-in `arxiv_search` / `fetch_arxiv` serving as the zero-setup fallback):
 
 ```toml
-[tools.docs]
+# orchestrator.toml
+[tools.arxiv]
 type = "mcp"
 transport = "http"
-url = "http://127.0.0.1:9000/mcp"
-description = "Internal research database"
-# Optional: restrict via allowed_types = ["research"] or by adding "docs" to [[agent_types]] tools = [...]
+url = "http://127.0.0.1:8120/mcp"
+description = "arXiv search, full-text/LaTeX reader, and citation graph"
+# Optional: restrict via allowed_types = ["research", "reviewer"] or by adding "arxiv" to [[agent_types]] tools = [...]
 ```
 
-On startup, `ExternalMCPManager.discover_all()` ([`src/erebor/tools/mcp_client.py`](../src/erebor/tools/mcp_client.py)) queries `list_tools()` on each `type = "mcp"` tool entry, exposes filtered tools as `mcp__<name>__<tool>` in the agent's OpenAI tool schemas, and injects an **`AVAILABLE EXTERNAL MCP TOOLS`** usage guide (server description, tool names, required/optional arguments, and descriptions) into the agent's system prompt so agents know exactly when and how to call them.
+When synced on `register_agent` / `claim_task`, `ExternalMCPManager.discover_all()` ([`src/erebor/tools/mcp_client.py`](../src/erebor/tools/mcp_client.py)) queries `list_tools()` on each `type = "mcp"` tool entry (following HTTP redirects and supporting optional `headers` and `ca_file`), exposes filtered tools as `mcp__<name>__<tool>` in the agent's OpenAI tool schemas, and injects an **`AVAILABLE EXTERNAL MCP TOOLS`** usage guide (server description, tool names, required/optional arguments, and descriptions) into the agent's system prompt so agents know exactly when and how to call them.
 
 ### Prompt Skills: Wired vs. On-Demand (`load_skill`)
 
@@ -234,7 +235,26 @@ LLM-generated Python code is **never** executed on the host. Every `execute` too
 - **Mounts:**
   - Task artefact workdir (`artefacts/task-<id>/`) bind-mounted read-write at `/work` (`-w /work`).
   - Each verified parent dependency's artefact directory mounted **read-only** at `/work/parents/task-<pid>` so downstream `code` tasks can import parent modules or load datasets directly.
-- **Optional scientific Python image:** Build [`Containerfile.sandbox`](../Containerfile.sandbox) (`numpy`, `scipy`, `sympy`, `pandas`, `networkx`, `scikit-learn`, `matplotlib`) and set `[podman.images] code = "erebor-sandbox:latest"` in `erebor.toml`.
+- **Optional scientific Python image:** Build [`Containerfile.sandbox`](../Containerfile.sandbox) (`numpy`, `scipy`, `sympy`, `pandas`, `networkx`, `scikit-learn`, `matplotlib`):
+  ```bash
+  podman build -t localhost/erebor-sandbox:latest -f Containerfile.sandbox .
+  ```
+  and configure `[podman.images]` in `erebor.toml` with **fully-qualified image names**:
+  ```toml
+  [podman.images]
+  default = "docker.io/library/python:3.12-slim"
+  code    = "localhost/erebor-sandbox:latest"
+  planner = "localhost/erebor-sandbox:latest"
+  ```
+- **Important — always use fully-qualified image names:** On Linux distros with Podman `short-name-mode = "enforcing"` (Fedora/RHEL/etc.), short names like `"python:3.12-slim"` or `"erebor-sandbox:latest"` fail inside non-interactive worker subprocesses with `exit_code 125 ("short-name resolution enforced but cannot prompt without a TTY")`. Prefix registry images with `docker.io/library/...` and locally built images with `localhost/...`.
+- **Custom resources, packages & GPU passthrough:** Override `[podman]` in `erebor.toml` (synced to all workers) or locally in `agent.toml` (for a GPU worker pool):
+  ```toml
+  [podman]
+  timeout = 300
+  # Higher memory/CPU limits and optional NVIDIA CDI GPU passthrough:
+  run_flags = ["--network=none", "--memory=8g", "--cpus=4", "--device=nvidia.com/gpu=all"]
+  ```
+  To add domain Python packages (e.g. `torch`, `cvxpy`, `z3-solver`), append them to [`Containerfile.sandbox`](../Containerfile.sandbox) and rebuild `localhost/erebor-sandbox:latest`. *(Note: Podman is officially supported on Linux; Docker is untested/community-supported.)*
 
 ---
 

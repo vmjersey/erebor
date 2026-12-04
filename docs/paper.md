@@ -3,7 +3,7 @@
 Erebor produces two distinct publication artifacts from verified research findings:
 
 1. **Final Report (`/report` or `erebor publish`):** A structured Markdown compilation of an executive synthesis plus all `verified` task deliverables ordered by priority.
-2. **Research Paper (`/paper` or `erebor paper`):** A cohesive, publication-grade academic manuscript authored by a multi-turn, tool-using agent (`src/erebor/paper.py`) that outlines, drafts section-by-section, queries the Knowledge Graph and ChromaDB, verifies citations against arXiv/DOI/web sources, and self-audits before finalizing.
+2. **Research Paper (`/paper` or `erebor paper`):** A structured, citation-audited research draft for human review and refinement, authored by a multi-turn, tool-using agent ([`src/erebor/paper/`](../src/erebor/paper/)) that outlines, drafts section-by-section, queries the Knowledge Graph and ChromaDB, verifies citations against arXiv/DOI/web sources, self-audits before finalizing, and writes `<artefacts_path>/paper.md` automatically. *(Requires a configured live `[llm] api_key` on the daemon; `POST /create-paper` returns `HTTP 503` otherwise.)*
 
 ---
 

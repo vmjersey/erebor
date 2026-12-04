@@ -85,7 +85,8 @@ src/erebor/
 │   ├── web_search.py   # DuckDuckGo HTML + Bing fallback (`web_search`)
 │   ├── execute.py      # Podman Python execution wrapper (`execute`)
 │   ├── readwrite.py    # Workdir-scoped `read` / `write` with read-only parent mounts
-│   └── http.py         # Config-driven `[tools.<name>]` HTTP tool executor
+│   ├── http.py         # Config-driven `[tools.<name>]` HTTP tool executor
+│   └── mcp_client.py   # External MCP server manager (`[tools.<name>]` with `type = "mcp"`)
 └── dashboard/
     ├── app.py          # FastAPI app factory wiring routers
     ├── context.py      # DashboardContext & thread-safe PaperJobRunner
@@ -122,19 +123,43 @@ src/erebor/
 3. Add `<name>` to the `tools = [...]` list of any `[[agent_types]]` entry in `configs/orchestrator.toml`.
 4. Add unit tests in `tests/test_tools.py`.
 
-### Adding a Zero-Code HTTP Tool
-Add a `[tools.<name>]` block to `agent.toml` with `type = "http"`, `url`, `method = "GET"`, `headers`, and `params` (`in = "query" | "path" | "header"`), then reference `<name>` in an agent type's `tools = [...]`.
+### Adding a Zero-Code HTTP or External MCP Tool
+Add a `[tools.<name>]` block to `orchestrator.toml` with either:
+- `type = "http"` (`url`, `method`, `headers`, `params` with `in = "query" | "path" | "header"`), or
+- `type = "mcp"` (`transport = "http" | "stdio"`, `url` or `command` + `args`, optional `headers`, `ca_file`, `include_tools`, `exclude_tools`, `allowed_types`).
+
+The orchestrator publishes `[tools.*]` to the daemon via `set_tool_configs` so all workers inherit them automatically; reference `<name>` in specific `[[agent_types]]` `tools = [...]` lists to restrict which roles receive it.
+
+### Role (`[[agent_types]]`) vs. Skill (`SKILL.md`) — Rule of Thumb
+- **Create a new Role (`[[agent_types]]`)** when tasks need a **different tool allowlist** (e.g. `execute` vs. web-only) or a **different Podman container image** (e.g. a GPU or domain-specific image).
+- **Create a new Skill (`skills/<name>/SKILL.md`)** when you want **reusable domain rigor, workflows, or verification checklists** that any compatible role can load on demand via `load_skill` (or wire eagerly via `skills = [...]`).
 
 ### Adding a Reusable Skill
-- **Directory skill (`skills/<name>/SKILL.md`, recommended):** Drop a folder under `[skills] dir` (default `skills/`) containing a `SKILL.md` with **required** YAML frontmatter (`name` and `description`):
+- **Directory skill (`skills/<name>/SKILL.md`, recommended):** Drop a folder under `[skills] dir` (default `skills/`) containing a `SKILL.md` with **required** YAML frontmatter (`name` and `description`). The recommended body structure uses `<mandates>`, `<workflow>`, and `<verification_gate>` blocks so agents follow crisp, auditable steps:
+
   ```markdown
   ---
-  name: my-skill
-  description: "When to load this skill and what it enforces."
+  name: my-domain-skill
+  description: "Concise trigger-oriented summary: what this skill enforces and when an agent should load it."
   ---
+
+  <mandates>
+  - Non-negotiable constraints the agent must follow when this skill is active.
+  </mandates>
+
+  <workflow>
+  1. **Step 1**: Concrete action to take first.
+  2. **Step 2**: Concrete analysis, tool call, or artifact write.
+  </workflow>
+
+  <verification_gate>
+  Explicit exit condition the agent must verify before finishing the task.
+  </verification_gate>
   ```
-  - **On-demand:** Automatically discovered by the orchestrator, synced to all workers, listed in `AVAILABLE ON-DEMAND SKILLS`, and loadable via `load_skill(name)` (with effectiveness tracked on `/analytics`).
-  - **Wired (always-on):** Add `"my-skill"` to `[[agent_types]] skills = [...]` or `[skills] global_skills = [...]` in `orchestrator.toml`.
+
+  - **Strict validation:** `Orchestrator` validates every `skills/<name>/SKILL.md` at startup and raises `ValueError` if frontmatter, `name`, `description`, or body is missing.
+  - **On-demand:** Automatically discovered by the orchestrator, synced to all workers, listed in `AVAILABLE ON-DEMAND SKILLS`, and loadable via `load_skill(name)` (logged as `stage='skill'` and aggregated on `/analytics`). Write trigger-oriented `description`s ("Load when...") so the LLM picks them reliably.
+  - **Wired (always-on):** Add `"my-domain-skill"` to `[[agent_types]] skills = [...]` or `[skills] global_skills = [...]` in `orchestrator.toml`.
   - **Scaffolding:** Run `erebor skills --export all` to export built-ins into `skills/<name>/SKILL.md` and `erebor prompts --export all` to export all system prompts into `prompts/{agents,orchestrator,paper,kg}/`.
 - **Built-in:** Drop a `<name>.md` file (with YAML frontmatter) into [`src/erebor/skills/`](../src/erebor/skills/).
 
