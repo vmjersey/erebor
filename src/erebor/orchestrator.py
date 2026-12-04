@@ -86,6 +86,7 @@ class Orchestrator:
         self._seen_completed: set[int] = set()
         self._seen_proposed: set[int] = set()
         self._given_up: set[int] = set()
+        self._in_flight_verifications: dict[int, asyncio.Task[None]] = {}
         self._decomposed_question = ""
         self.question = ""
         self._warned_no_agents = False
@@ -435,45 +436,82 @@ class Orchestrator:
                 console(f"vet: rejected #{t['id']} '{t['title']}'")
                 log.info("rejected task %s", t["id"])
 
-    async def _verify_completed_tasks(self, c: EreborClient, tasks: list) -> None:
-        candidates = [t for t in tasks if t["state"] == "completed" and t["id"] not in self._seen_completed]
-        if not candidates:
-            return
-        full_tasks: list[tuple[dict, str]] = []
-        for t in candidates:
-            tf = await self._full(c, t["id"]) or t  # lean list -> full result/description for judging
+    def _reap_finished_verifications(self) -> None:
+        """Drop finished background verification tasks from `_in_flight_verifications`."""
+        done_ids = [tid for tid, fut in self._in_flight_verifications.items() if fut.done()]
+        for tid in done_ids:
+            fut = self._in_flight_verifications.pop(tid, None)
+            if fut is not None and not fut.cancelled():
+                exc = fut.exception()
+                if exc is not None:
+                    log.warning("background verify task #%s raised unexpectedly: %s", tid, exc)
+
+    async def _cancel_in_flight_verifications(self) -> None:
+        """Cancel and await any background verification tasks on shutdown."""
+        tasks = list(self._in_flight_verifications.values())
+        self._in_flight_verifications.clear()
+        for fut in tasks:
+            fut.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _verify_one_task(self, c: EreborClient, t: dict) -> None:
+        """Fetch full context, verify one completed task, and immediately apply its verdict."""
+        tid = t["id"]
+        try:
+            tf = await self._full(c, tid) or t  # lean list -> full result/description for judging
             kg_ctx = await self._kg_context_for(c, query=tf.get("title") or "", limit=10)
-            full_tasks.append((tf, kg_ctx))
             await self._hb(c, "verifying", f"verifying task #{tf['id']}", tf["title"])
             await self._act(
-                c, tf["id"], "verify_start",
+                c,
+                tf["id"],
+                "verify_start",
                 f"verifying via {self.cfg.llm.model} (timeout {self._judge_timeout():.0f}s; can take minutes)",
             )
-
-        async def _run_one(tf: dict, kg_ctx: str) -> tuple[dict, tuple[str, str] | None, Exception | None, float]:
             t0 = time.time()
             try:
                 res = await self._call_compat(self._verify, tf, kg_ctx)
-                return tf, res, None, time.time() - t0
             except Exception as exc:  # noqa: BLE001
-                return tf, None, exc, time.time() - t0
-
-        outcomes = await asyncio.gather(*(_run_one(tf, kg_ctx) for tf, kg_ctx in full_tasks))
-
-        for t, res, err, elapsed in outcomes:
-            if err is not None or res is None:
-                console(f"verify #{t['id']}: error {type(err).__name__}: {err} (retrying next tick)")
-                await self._hb(c, "error", f"verify error on task #{t['id']}: {type(err).__name__}", str(err)[:200])
-                log.warning("verify error on task %s: %s (will retry)", t["id"], err)
-                continue
+                console(f"verify #{tf['id']}: error {type(exc).__name__}: {exc} (retrying next tick)")
+                await self._hb(c, "error", f"verify error on task #{tf['id']}: {type(exc).__name__}", str(exc)[:200])
+                log.warning("verify error on task %s: %s (will retry)", tf["id"], exc)
+                return
+            elapsed = time.time() - t0
             verdict, note = res
             await self._act(
-                c, t["id"], "verify_done",
+                c,
+                tf["id"],
+                "verify_done",
                 f"judged {verdict} in {elapsed:.1f}s: {note[:180]}",
             )
-            console(f"verify #{t['id']}: {verdict} ({note})")
-            self._seen_completed.add(t["id"])  # only mark handled after a successful judgement
-            await self._apply_verification_verdict(c, t, verdict, note)
+            console(f"verify #{tf['id']}: {verdict} ({note})")
+            self._seen_completed.add(tid)  # only mark handled after a successful judgement
+            await self._apply_verification_verdict(c, tf, verdict, note)
+        finally:
+            self._in_flight_verifications.pop(tid, None)
+
+    async def _verify_completed_tasks(
+        self, c: EreborClient, tasks: list, *, background: bool = False
+    ) -> None:
+        self._reap_finished_verifications()
+        candidates = [
+            t
+            for t in tasks
+            if t["state"] == "completed"
+            and t["id"] not in self._seen_completed
+            and t["id"] not in self._in_flight_verifications
+        ]
+        if not candidates:
+            return
+        spawned: list[asyncio.Task[None]] = []
+        for t in candidates:
+            tid = t["id"]
+            fut = asyncio.create_task(self._verify_one_task(c, t), name=f"verify-task-{tid}")
+            self._in_flight_verifications[tid] = fut
+            spawned.append(fut)
+        if not background:
+            await asyncio.gather(*spawned, return_exceptions=True)
+            self._reap_finished_verifications()
 
     async def _apply_verification_verdict(self, c: EreborClient, t: dict, verdict: str, note: str) -> None:
         if verdict == "verified":
@@ -565,6 +603,8 @@ class Orchestrator:
         return detailed, "\n\n".join(blocks)
 
     async def _check_completion(self, c: EreborClient, run: dict, tasks: list) -> None:
+        if self._in_flight_verifications:
+            return
         terminal = bool(tasks) and all(self._effectively_done(t) for t in tasks)
         states = {t["state"] for t in tasks}
         if not terminal:
@@ -627,7 +667,7 @@ class Orchestrator:
         except Exception as exc:  # noqa: BLE001
             log.debug("expired-lease reclaim skipped: %s", exc)
 
-    async def _tick(self, c: EreborClient) -> None:
+    async def _tick(self, c: EreborClient, *, background_verify: bool = False) -> None:
         tasks = _loads(await c.resource("erebor://tasks")) or []
         run = _loads(await c.resource("erebor://run")) or {}
         self.question = run.get("question", self.question)
@@ -646,7 +686,7 @@ class Orchestrator:
 
         if run.get("status") == "paused":
             self._paused = True
-            await self._verify_completed_tasks(c, tasks)
+            await self._verify_completed_tasks(c, tasks, background=background_verify)
             await self._hb(c, "paused", "run is paused (verifying completed tasks)")
             return
         self._paused = False
@@ -658,7 +698,7 @@ class Orchestrator:
         await self._vet_proposed_tasks(c, tasks)
 
         # 2. Verify completed
-        await self._verify_completed_tasks(c, tasks)
+        await self._verify_completed_tasks(c, tasks, background=background_verify)
 
         # 3. Failure handling
         await self._handle_failed_tasks(c, tasks)
@@ -1353,13 +1393,16 @@ class Orchestrator:
                 console(f"fresh start ({mode}): pushed {pushed} running task(s) back to queued")
                 log.info("fresh start (%s): pushed %s running task(s) back to queued", mode, pushed)
             await self._hb(c, "connected", "orchestrator connected")
-            while not self._stop:
-                try:
-                    await self._tick(c)
-                    if not getattr(self, "_paused", False):
-                        await self._hb(c, "active", "orchestrator running")  # liveness pulse (deduped in the store)
-                except Exception as exc:  # noqa: BLE001
-                    console(f"tick error: {type(exc).__name__}: {exc}")
-                    await self._hb(c, "error", f"tick error: {type(exc).__name__}", str(exc)[:300])
-                    log.warning("orchestrator tick error: %s", exc)
-                await asyncio.sleep(self.poll)
+            try:
+                while not self._stop:
+                    try:
+                        await self._tick(c, background_verify=True)
+                        if not getattr(self, "_paused", False):
+                            await self._hb(c, "active", "orchestrator running")  # liveness pulse (deduped in the store)
+                    except Exception as exc:  # noqa: BLE001
+                        console(f"tick error: {type(exc).__name__}: {exc}")
+                        await self._hb(c, "error", f"tick error: {type(exc).__name__}", str(exc)[:300])
+                        log.warning("orchestrator tick error: %s", exc)
+                    await asyncio.sleep(self.poll)
+            finally:
+                await self._cancel_in_flight_verifications()

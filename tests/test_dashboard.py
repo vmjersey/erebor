@@ -658,6 +658,8 @@ def test_memory_explorer_search_and_api(tmp_path):
     )
     rg = tc.get("/memory?tab=graph")
     assert rg.status_code == 200
+    assert ">Knowledge Graph</a>" in rg.text
+    assert "Knowledge Graph (" not in rg.text
     assert "Canonical Entities" in rg.text
     assert "Gauss-Manin" in rg.text
     assert "USES_SYMBOL" in rg.text

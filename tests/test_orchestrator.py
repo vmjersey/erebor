@@ -1502,6 +1502,80 @@ def test_orchestrator_fails_fast_when_llm_missing_or_unreachable(tmp_path):
     orch_ok._verify_llm_or_raise()
 
 
+def test_background_verifier_runs_staggered_tasks_in_parallel_without_blocking_tick(server_env):
+    """Completed tasks arriving on different ticks verify concurrently without blocking the tick loop,
+    and faster tasks are marked verified immediately without waiting for slower in-flight tasks."""
+    url = f"http://127.0.0.1:{server_env['port']}/mcp"
+    store = server_env["store"]
+    _arm_running(store, question="How does X work?")
+    t1 = store.add_task("Slow verify task", "Detailed derivation 1", "research", 10, "queued", "o")
+    t2 = store.add_task("Fast verify task", "Detailed derivation 2", "research", 10, "queued", "o")
+    # Only t1 is completed on tick 1
+    store.claim_next("a1")
+    store.submit_result(t1.id, "Detailed result for task 1 " * 10)
+
+    orch = Orchestrator(EreborConfig(), max_concurrent_judgements=4)
+    orch.url = url
+    orch._decomposed_question = "How does X work?"
+
+    async def _go():
+        gate_t1 = asyncio.Event()
+        started_t1 = asyncio.Event()
+        active = 0
+        max_active = 0
+        calls_per_task: dict[int, int] = {}
+
+        async def _verify(task, kg_ctx=""):
+            nonlocal active, max_active
+            tid = task["id"]
+            calls_per_task[tid] = calls_per_task.get(tid, 0) + 1
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                if tid == t1.id:
+                    started_t1.set()
+                    await gate_t1.wait()
+                return ("verified", f"ok #{tid}")
+            finally:
+                active -= 1
+
+        orch._verify = _verify  # type: ignore[method-assign]
+
+        async with EreborClient(url).connect() as c:
+            # Tick 1: spawns t1 verification in background and returns immediately without blocking
+            await orch._tick(c, background_verify=True)
+            await asyncio.wait_for(started_t1.wait(), timeout=2.0)
+            assert t1.id in orch._in_flight_verifications
+
+            # While t1 is still verifying, t2 completes and tick 2 starts verifying t2 in parallel
+            store.claim_next("a2")
+            store.submit_result(t2.id, "Detailed result for task 2 " * 10)
+            await orch._tick(c, background_verify=True)
+
+            # Wait briefly for fast t2 to finish while slow t1 is still blocked on gate_t1
+            for _ in range(50):
+                if store.get_task(t2.id).state == "verified":
+                    break
+                await asyncio.sleep(0.02)
+
+            assert store.get_task(t2.id).state == "verified"
+            assert store.get_task(t1.id).state == "completed"  # t1 is still verifying
+            assert max_active == 2  # both verified concurrently
+            assert calls_per_task[t1.id] == 1  # tick 2 did NOT duplicate t1 verification
+
+            # Release t1 and wait for it to finish
+            gate_t1.set()
+            for _ in range(50):
+                if store.get_task(t1.id).state == "verified" and not orch._in_flight_verifications:
+                    break
+                await asyncio.sleep(0.02)
+            assert store.get_task(t1.id).state == "verified"
+            assert not orch._in_flight_verifications
+
+    asyncio.run(_go())
+
+
+
 
 
 

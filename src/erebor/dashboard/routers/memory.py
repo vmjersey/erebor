@@ -639,16 +639,15 @@ def build_memory_router(ctx: DashboardContext) -> APIRouter:
         kind: str = "",
     ) -> str:
         active_tab = "graph" if (tab or "").strip().lower() == "graph" else "semantic"
-        kg_st = store.kg_stats()
         tab_bar = (
             f"<div class='sw-fields'>"
             f"<a href='/memory' class='sw-btn{' sw-btn-primary' if active_tab == 'semantic' else ''}'>Semantic Search</a>"
             f"<a href='/memory?tab=graph' class='sw-btn{' sw-btn-primary' if active_tab == 'graph' else ''}'>"
-            f"Knowledge Graph ({kg_st['nodes']} nodes &middot; {kg_st['edges']} edges)</a>"
+            f"Knowledge Graph</a>"
             f"</div>"
         )
         if active_tab == "graph":
-            return _render_kg_tab(q, kind, kg_st, tab_bar)
+            return _render_kg_tab(q, kind, store.kg_stats(), tab_bar)
         return _render_semantic_tab(q, k, agent_type, max_distance, tab_bar)
 
     return router
