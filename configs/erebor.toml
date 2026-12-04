@@ -35,6 +35,8 @@ model = "gpt-4o-mini"
 temperature = 0.2
 timeout = 60            # per-request timeout (seconds); prevents hangs on unresponsive endpoints
 max_retries = 1
+# max_input_tokens = 128000  # cap input tokens per request (0 = unlimited; context_length = max_input_tokens + max_output_tokens)
+# max_output_tokens = 8192   # cap output tokens per completion (default 8192)
 # ca_file = "/path/to/ca-bundle.pem"  # optional custom PEM CA bundle (also inherited by [embeddings])
 
 [embeddings]

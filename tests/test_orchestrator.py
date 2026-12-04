@@ -883,6 +883,25 @@ def test_judge_enforces_deadline_returns_requeue():
     assert verdict == "requeue"
     assert "timed out" in note
 
+
+def test_judge_timeout_respects_orchestrator_llm_timeout(tmp_path):
+    from erebor.config import load_orchestrator_config
+
+    p = tmp_path / "orchestrator.toml"
+    p.write_text('[llm]\ntimeout = 390\n')
+    orch = Orchestrator(load_orchestrator_config(p))
+    assert orch._judge_timeout() == 390.0
+
+    p_small = tmp_path / "orchestrator_small.toml"
+    p_small.write_text('[llm]\ntimeout = 45\n')
+    orch_small = Orchestrator(load_orchestrator_config(p_small))
+    assert orch_small._judge_timeout() == 45.0
+
+    p_zero = tmp_path / "orchestrator_zero.toml"
+    p_zero.write_text('[llm]\ntimeout = 0\n')
+    orch_zero = Orchestrator(load_orchestrator_config(p_zero))
+    assert orch_zero._judge_timeout() == 300.0
+
 def test_decompose_prompt_types_strict_and_valid():
     from erebor.prompts.orchestrator import (
         AGENT_CAPABILITIES,

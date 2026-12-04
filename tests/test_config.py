@@ -293,5 +293,41 @@ def test_agent_types_missing_id_raises_contextual_value_error(tmp_path):
         load_orchestrator_config(p)
 
 
+def test_llm_max_input_tokens_and_context_length(tmp_path):
+    from erebor.config import LLMConfig, load_orchestrator_config
+
+    # Default context_length is max_input_tokens + max_output_tokens
+    default_cfg = LLMConfig()
+    assert default_cfg.max_input_tokens == 128000
+    assert default_cfg.max_output_tokens == 8192
+    assert default_cfg.context_length == 128000 + 8192
+
+    # Explicit max_input_tokens + max_output_tokens in orchestrator.toml
+    o = tmp_path / "orchestrator.toml"
+    o.write_text("[llm]\nmax_input_tokens = 100000\nmax_output_tokens = 32768\n")
+    ocfg = load_orchestrator_config(o)
+    assert ocfg.llm.max_input_tokens == 100000
+    assert ocfg.llm.max_output_tokens == 32768
+    assert ocfg.llm.context_length == 132768
+
+    # Agent config with per-difficulty overrides (inheriting & overriding)
+    a = tmp_path / "agent.toml"
+    a.write_text(
+        "[llm]\nmax_input_tokens = 64000\nmax_output_tokens = 8192\n\n"
+        "[llm.easy]\nmax_input_tokens = 24000\nmax_output_tokens = 4096\n\n"
+        "[llm.hard]\nmax_output_tokens = 16384\n\n"
+        "[llm.medium]\ncontext_length = 40000\n"
+    )
+    acfg = load_agent_config(a)
+    assert acfg.llm.context_length == 72192
+    assert acfg.llm_for_difficulty("easy").max_input_tokens == 24000
+    assert acfg.llm_for_difficulty("easy").context_length == 28096
+    assert acfg.llm_for_difficulty("hard").max_input_tokens == 64000
+    assert acfg.llm_for_difficulty("hard").context_length == 64000 + 16384
+    assert acfg.llm_for_difficulty("medium").max_input_tokens == 40000 - 8192
+    assert acfg.llm_for_difficulty("medium").context_length == 40000
+
+
+
 
 

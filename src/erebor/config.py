@@ -59,10 +59,16 @@ class LLMConfig:
     model: str = "gpt-4o-mini"
     timeout: float = 60.0  # per-request timeout (seconds); end of hang on unresponsive endpoints
     max_retries: int = 1
+    max_input_tokens: int = 128000  # max input/prompt tokens per request (0 = unlimited)
     max_output_tokens: int = 8192  # max output tokens per completion; a generous cap so providers don't truncate mid-sentence
     temperature: float = 0.2
     reasoning_effort: str = ""  # optional: "low" | "medium" | "high" (for reasoning models)
     ca_file: str = ""  # optional path to custom PEM CA certificate bundle
+
+    @property
+    def context_length(self) -> int:
+        """Total context window length (`max_input_tokens + max_output_tokens`)."""
+        return int(self.max_input_tokens) + int(self.max_output_tokens)
 
 
 @dataclass
@@ -427,13 +433,21 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
 
 def parse_llm(raw: dict[str, Any], *, config_dir: Path | None = None) -> LLMConfig:
     defaults = LLMConfig()
+    max_output = int(raw.get("max_output_tokens", defaults.max_output_tokens))
+    if "max_input_tokens" in raw:
+        max_input = int(raw["max_input_tokens"])
+    elif "context_length" in raw and int(raw["context_length"]) > 0:
+        max_input = max(0, int(raw["context_length"]) - max_output)
+    else:
+        max_input = defaults.max_input_tokens
     return LLMConfig(
         api_key=raw.get("api_key", defaults.api_key),
         base_url=raw.get("base_url", defaults.base_url),
         model=raw.get("model", defaults.model),
         timeout=float(raw.get("timeout", defaults.timeout)),
         max_retries=int(raw.get("max_retries", defaults.max_retries)),
-        max_output_tokens=int(raw.get("max_output_tokens", defaults.max_output_tokens)),
+        max_input_tokens=max_input,
+        max_output_tokens=max_output,
         temperature=float(raw.get("temperature", defaults.temperature)),
         reasoning_effort=str(raw.get("reasoning_effort", defaults.reasoning_effort) or "").strip(),
         ca_file=_resolve_ca_file(str(raw.get("ca_file", defaults.ca_file) or ""), config_dir=config_dir),
@@ -548,7 +562,10 @@ def load_agent_config(path: str | Path) -> AgentConfig:
         for diff in TASK_DIFFICULTIES:
             sub = raw_llm.get(diff)
             if isinstance(sub, dict):
-                cfg.llm_by_difficulty[diff] = parse_llm({**base_fields, **sub}, config_dir=cfg_dir)
+                merged = {**base_fields, **sub}
+                if "context_length" in sub and "max_input_tokens" not in sub:
+                    merged.pop("max_input_tokens", None)
+                cfg.llm_by_difficulty[diff] = parse_llm(merged, config_dir=cfg_dir)
 
     if "podman" in data:
         cfg.podman = parse_podman(data["podman"])

@@ -309,4 +309,30 @@ def test_ca_file_parsed_inherited_and_wired_to_all_llm_clients(tmp_path, monkeyp
         hc.close()
 
 
+def test_request_kwargs_trims_messages_to_max_input_tokens():
+    cfg = LLMConfig(api_key="x", model="gpt-4o-mini", max_input_tokens=500, max_output_tokens=200)
+    assert cfg.context_length == 700
+    client = LLMClient(cfg, Budget())
+
+    big_tool = "OUTPUT_LINE " * 1000  # ~12000 chars (~3000 tokens)
+    msgs = [
+        {"role": "system", "content": "You are a researcher."},
+        {"role": "user", "content": "Analyze the data."},
+        {"role": "tool", "tool_call_id": "t1", "content": big_tool},
+        {"role": "user", "content": "Summarize now."},
+    ]
+    kw = client._request_kwargs(msgs, None)
+    assert len(kw["messages"]) <= len(msgs)
+    assert "trimmed to fit max_input_tokens" in kw["messages"][2]["content"]
+    # Original list was not mutated in place
+    assert msgs[2]["content"] == big_tool
+
+    # When max_input_tokens=0 (unlimited), messages are untouched
+    cfg_unlim = LLMConfig(api_key="x", model="gpt-4o-mini", max_input_tokens=0, max_output_tokens=200)
+    assert cfg_unlim.context_length == 200
+    kw_unlim = LLMClient(cfg_unlim, Budget())._request_kwargs(msgs, None)
+    assert kw_unlim["messages"] is msgs
+
+
+
 

@@ -315,6 +315,75 @@ def _build_openai_client(
     return OpenAI(**kwargs)
 
 
+def _estimate_message_tokens(msg: dict[str, Any]) -> int:
+    """Rough token estimate (~4 chars/token) for a single chat message."""
+    chars = len(str(msg.get("content") or ""))
+    tcs = msg.get("tool_calls")
+    if tcs:
+        try:
+            chars += len(json.dumps(tcs, default=str))
+        except Exception:  # noqa: BLE001
+            chars += len(str(tcs))
+    return max(1, chars // 4) + 4
+
+
+def _trim_messages_to_input_budget(
+    messages: list[dict[str, Any]],
+    max_input_tokens: int,
+    *,
+    context_length: int = 0,
+) -> list[dict[str, Any]]:
+    """Trim bulky tool/middle messages so estimated prompt tokens stay within `max_input_tokens`."""
+    if max_input_tokens <= 0 or not messages:
+        return messages
+    est = sum(_estimate_message_tokens(m) for m in messages)
+    if est <= max_input_tokens:
+        return messages
+
+    orig_est = est
+    trimmed = [dict(m) for m in messages]
+
+    # 1. Shrink oversized tool outputs first (oldest to newest), preserving head/tail.
+    for m in trimmed:
+        if est <= max_input_tokens:
+            break
+        if m.get("role") == "tool":
+            content = str(m.get("content") or "")
+            if len(content) > 1200:
+                m["content"] = content[:500] + "\n...[trimmed to fit max_input_tokens]...\n" + content[-500:]
+                est = sum(_estimate_message_tokens(x) for x in trimmed)
+
+    # 2. Drop oldest middle turns if still over budget (keep system + initial user + most recent message).
+    head_keep = 2 if len(trimmed) > 3 and trimmed[0].get("role") == "system" else 1
+    while est > max_input_tokens and len(trimmed) > head_keep + 1:
+        trimmed.pop(head_keep)
+        est = sum(_estimate_message_tokens(x) for x in trimmed)
+
+    # 3. If a single message is still larger than the budget, truncate the largest non-system message.
+    if est > max_input_tokens:
+        budget_chars = max(256, max_input_tokens * 4)
+        candidates = [i for i, m in enumerate(trimmed) if m.get("role") != "system"] or list(range(len(trimmed)))
+        largest = max(candidates, key=lambda i: len(str(trimmed[i].get("content") or "")))
+        content = str(trimmed[largest].get("content") or "")
+        other_chars = sum(len(str(m.get("content") or "")) for i, m in enumerate(trimmed) if i != largest)
+        allowed = max(256, budget_chars - other_chars)
+        if len(content) > allowed:
+            half = allowed // 2
+            trimmed[largest]["content"] = (
+                content[:half] + "\n...[trimmed to fit max_input_tokens]...\n" + content[-(allowed - half) :]
+            )
+            est = sum(_estimate_message_tokens(x) for x in trimmed)
+
+    _log.warning(
+        "llm input trimmed from ~%d to ~%d est tokens (max_input_tokens=%d context_length=%d)",
+        orig_est,
+        est,
+        max_input_tokens,
+        context_length,
+    )
+    return trimmed
+
+
 class LLMClient:
     def __init__(self, config: LLMConfig, budget: Budget) -> None:
         self.config = config
@@ -365,9 +434,16 @@ class LLMClient:
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
+        max_input = int(getattr(self.config, "max_input_tokens", 0) or 0)
+        ctx_len = int(getattr(self.config, "context_length", 0) or 0)
+        eff_messages = (
+            _trim_messages_to_input_budget(messages, max_input, context_length=ctx_len)
+            if max_input > 0
+            else messages
+        )
         kwargs: dict[str, Any] = {
             "model": self.config.model,
-            "messages": messages,
+            "messages": eff_messages,
             "temperature": self.config.temperature if temperature is None else temperature,
         }
         if tools:

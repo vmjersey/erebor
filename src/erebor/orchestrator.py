@@ -184,12 +184,10 @@ class Orchestrator:
     def _judge_timeout(self) -> float:
         """Hard deadline for a single orchestrator LLM judgement call.
 
-        Keeps a slow/hung model from wedging the whole (single-threaded) tick loop for the
-        full configured timeout + retries; a judgement that exceeds this fails fast and is
-        retried through the normal paths instead of blocking every other task for minutes.
+        Respects `[llm].timeout` from `orchestrator.toml` (falling back to 300s if unset/non-positive).
         """
-        configured = float(self.cfg.llm.timeout or 300.0)
-        return min(configured, 120.0)
+        configured = float(self.cfg.llm.timeout or 0.0)
+        return configured if configured > 0 else 300.0
 
     async def _judge(self, fn: Callable[[], Any]) -> Any:
         """Run a sync LLM judgement `fn` on a worker thread under a hard deadline and concurrency cap.
