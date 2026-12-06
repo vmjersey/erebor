@@ -32,12 +32,13 @@ flowchart LR
 
 ### 1. Configure the Daemon Host (`erebor.toml`)
 
-Bind the MCP server (and optionally the dashboard) to `0.0.0.0`:
+Bind the MCP server (and optionally the dashboard) to `0.0.0.0`, and set an API key under `[mcp]` (generate one with `openssl rand -base64 32 | tr -d '=+/' | head -c 43; echo`):
 
 ```toml
 [mcp]
 host = "0.0.0.0"
 port = 8000
+api_key = "your-generated-key"   # optional; enforces Bearer / X-API-Key on /mcp (or set EREBOR_MCP_API_KEY)
 
 [dashboard]
 host = "0.0.0.0"
@@ -50,7 +51,7 @@ cd my_run/queue
 erebor daemon --config ../configs/erebor.toml --problem ../configs/problem.toml
 ```
 
-> **Security Note:** Currently Erebor does not require bearer-token authentication on `/mcp` or `:8080`. Always bind `0.0.0.0` only on a private LAN, WireGuard VPN, or Tailscale tailnet — never expose port `8000` or `8080` directly to the public internet.
+> **Security Note:** Enable `[mcp].api_key` (or `EREBOR_MCP_API_KEY`) whenever binding `/mcp` to `0.0.0.0`. The web dashboard on `:8080` does not have built-in authentication — always bind `0.0.0.0` only on a private LAN, WireGuard VPN, or Tailscale tailnet and never expose `:8080` directly to the public internet.
 
 ### 2. Launch the Orchestrator
 
@@ -59,6 +60,7 @@ The orchestrator can run on the daemon host or on any machine that can reach `ht
 ```toml
 # orchestrator.toml
 daemon_endpoint = "http://10.0.0.10:8000/mcp"
+daemon_api_key = "your-generated-key"   # must match [mcp].api_key (or set EREBOR_MCP_API_KEY)
 ```
 
 ```bash
@@ -77,6 +79,7 @@ On each remote worker host:
 3. Point `agent.toml` at the daemon:
    ```toml
    daemon_endpoint = "http://10.0.0.10:8000/mcp"
+   daemon_api_key = "your-generated-key"   # must match [mcp].api_key (or set EREBOR_MCP_API_KEY)
    ```
 4. Launch workers with a distinct `--name` per host and optional `--types` / `--difficulties` specialization:
    ```bash

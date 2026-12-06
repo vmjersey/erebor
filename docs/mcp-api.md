@@ -6,6 +6,40 @@ All tool responses are JSON-encoded strings.
 
 ---
 
+## Authentication (Optional API Key)
+
+The MCP endpoint accepts optional API-key authentication. When unset/empty, the server remains open for local development.
+
+1. **Generate a random API key (Linux):**
+   ```bash
+   # URL-safe base64 (256-bit, recommended)
+   openssl rand -base64 32 | tr -d '=+/' | head -c 43; echo
+
+   # Or 64-char hex
+   openssl rand -hex 32
+
+   # Or with Python (prefixed)
+   python3 -c 'import secrets; print("erb_" + secrets.token_urlsafe(32))'
+   ```
+2. **Enable on the daemon** (`erebor.toml` under `[mcp]`, or via `EREBOR_MCP_API_KEY`):
+   ```toml
+   [mcp]
+   host = "127.0.0.1"
+   port = 8000
+   api_key = "your-generated-key"
+   ```
+3. **Configure Erebor clients** (`orchestrator.toml` and `agent.toml`, above any `[section]` header, or via `EREBOR_MCP_API_KEY`):
+   ```toml
+   daemon_endpoint = "http://127.0.0.1:8000/mcp"
+   daemon_api_key = "your-generated-key"
+   ```
+   CLI control commands (`erebor status`, `budget`, `agents`, `publish`, `paper`, `end`) automatically send `[mcp].api_key` from `erebor.toml` (or `EREBOR_MCP_API_KEY`).
+4. **Custom external MCP clients** must send either header on every HTTP request (otherwise the server responds `401 Unauthorized` with `WWW-Authenticate: Bearer`):
+   - `Authorization: Bearer <api_key>`
+   - `X-API-Key: <api_key>`
+
+---
+
 ## Resources
 
 | URI | MIME Type | Description |

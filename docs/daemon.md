@@ -139,7 +139,7 @@ Sample file: [`configs/erebor.toml`](../configs/erebor.toml).
 - **`[pricing."<model>"]`** — Per-model fallback pricing in USD per 1M tokens (`input`, `output`), used when an API does not return `total_cost`. Synced automatically to both the orchestrator and worker agents on `register_agent`.
 - **`[logging]`** — `file` (`"daemon.log"`), `level` (`"INFO"`), `audit_path` (`"audit.jsonl"`).
 - **`[dashboard]`** — `host` (`"127.0.0.1"`), `port` (`8080`). Set `host = "0.0.0.0"` to view the dashboard from another machine on your LAN/VPN.
-- **`[mcp]`** — `host` (`"127.0.0.1"`), `port` (`8000`). Set `host = "0.0.0.0"` when running workers or the orchestrator on remote machines.
+- **`[mcp]`** — `host` (`"127.0.0.1"`), `port` (`8000`), and optional `api_key` (enforces `Authorization: Bearer` / `X-API-Key` on incoming MCP requests; falls back to `EREBOR_MCP_API_KEY`). Set `host = "0.0.0.0"` when running workers or the orchestrator on remote machines.
 
 ### Multi-Machine & Isolation Principles
 

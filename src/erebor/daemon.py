@@ -52,6 +52,7 @@ class Daemon:
             llm=self.llm,
             podman=cfg.podman,
             max_requeues=cfg.max_requeues,
+            api_key=cfg.mcp.api_key,
         )
 
     def load_problem(self, problem_path: str) -> bool:
@@ -72,8 +73,9 @@ class Daemon:
         return True
 
     def _run_mcp(self) -> None:
-        console(f"erebor-daemon: MCP server on http://{self.cfg.mcp.host}:{self.cfg.mcp.port}/mcp")
-        log.info("MCP streamable HTTP on %s:%s", self.cfg.mcp.host, self.cfg.mcp.port)
+        auth_note = " (api-key auth enabled)" if self.cfg.mcp.api_key else ""
+        console(f"erebor-daemon: MCP server on http://{self.cfg.mcp.host}:{self.cfg.mcp.port}/mcp{auth_note}")
+        log.info("MCP streamable HTTP on %s:%s%s", self.cfg.mcp.host, self.cfg.mcp.port, auth_note)
 
         def _serve() -> None:
             import asyncio
@@ -81,7 +83,7 @@ class Daemon:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             loop.run_until_complete(
-                self.server.server.run_streamable_http_async(
+                self.server.run_streamable_http_async(
                     host=self.cfg.mcp.host, port=self.cfg.mcp.port, streamable_http_path="/mcp"
                 )
             )

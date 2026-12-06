@@ -328,6 +328,41 @@ def test_llm_max_input_tokens_and_context_length(tmp_path):
     assert acfg.llm_for_difficulty("medium").context_length == 40000
 
 
+def test_mcp_api_key_config_and_env_fallback(tmp_path, monkeypatch):
+    from erebor.config import load_orchestrator_config
+
+    monkeypatch.delenv("EREBOR_MCP_API_KEY", raising=False)
+
+    # 1. Explicit api_key in erebor.toml [mcp] and daemon_api_key in orchestrator.toml / agent.toml
+    e = tmp_path / "erebor.toml"
+    e.write_text('[mcp]\nhost = "127.0.0.1"\nport = 8000\napi_key = "secret-daemon"\n')
+    ecfg = load_erebor_config(e)
+    assert ecfg.mcp.api_key == "secret-daemon"
+    # Legacy erebor.toml loaded by orchestrator inherits [mcp].api_key
+    assert load_orchestrator_config(e).daemon_api_key == "secret-daemon"
+
+    o = tmp_path / "orchestrator.toml"
+    o.write_text('daemon_endpoint = "http://127.0.0.1:8000/mcp"\ndaemon_api_key = "secret-orch"\n')
+    assert load_orchestrator_config(o).daemon_api_key == "secret-orch"
+
+    a = tmp_path / "agent.toml"
+    a.write_text('daemon_endpoint = "http://127.0.0.1:8000/mcp"\ndaemon_api_key = "secret-agent"\n')
+    assert load_agent_config(a).daemon_api_key == "secret-agent"
+
+    # 2. EREBOR_MCP_API_KEY env var fallback when omitted from TOML
+    monkeypatch.setenv("EREBOR_MCP_API_KEY", "env-secret")
+    e2 = tmp_path / "erebor2.toml"
+    e2.write_text('[mcp]\nport = 8000\n')
+    o2 = tmp_path / "orch2.toml"
+    o2.write_text('daemon_endpoint = "http://127.0.0.1:8000/mcp"\n')
+    a2 = tmp_path / "agent2.toml"
+    a2.write_text('daemon_endpoint = "http://127.0.0.1:8000/mcp"\n')
+    assert load_erebor_config(e2).mcp.api_key == "env-secret"
+    assert load_orchestrator_config(o2).daemon_api_key == "env-secret"
+    assert load_agent_config(a2).daemon_api_key == "env-secret"
+
+
+
 
 
 

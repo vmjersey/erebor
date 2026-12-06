@@ -61,8 +61,8 @@ erebor-agent -n 4 --config ../../configs/agent.toml --name worker
 
 Erebor is designed for **zero shared disk** between the daemon, orchestrator, and workers — all coordination happens over HTTP MCP:
 
-1. On the daemon machine (`erebor.toml`), set `[mcp].host = "0.0.0.0"` (currently protected via private LAN/VPN/Tailscale; bearer-token auth is planned).
-2. On each remote worker machine (`agent.toml`), set `daemon_endpoint = "http://<daemon-host>:8000/mcp"` and give each machine a distinct `--name` (e.g., `--name gpu-box` or `--name laptop`) so worker names don't collide in `/agents`.
+1. On the daemon machine (`erebor.toml`), set `[mcp].host = "0.0.0.0"` and optionally `[mcp].api_key = "..."` (or `EREBOR_MCP_API_KEY`) to require `Authorization: Bearer` / `X-API-Key` authentication on `/mcp`.
+2. On each remote worker machine (`agent.toml`), set `daemon_endpoint = "http://<daemon-host>:8000/mcp"` (plus `daemon_api_key = "..."` if MCP auth is enabled) and give each machine a distinct `--name` (e.g., `--name gpu-box` or `--name laptop`) so worker names don't collide in `/agents`.
 3. **Specialize by machine capability:** Use `--types` / `allowed_types` and `--difficulties` / `allowed_difficulties` so machines without Podman claim only `research,reviewer` tasks, or a local GPU/vLLM box claims only `easy` tasks while cloud-API workers handle `medium,hard`.
 4. **Scientific sandbox image:** Make sure `podman` is installed on each remote worker host running `code`/`planner` tasks and build `Containerfile.sandbox` (`podman build -t erebor-sandbox:latest -f Containerfile.sandbox .`) if `[podman.images]` uses `erebor-sandbox:latest`.
 5. **Automatic MCP artefact staging (retained locally):** On `claim_task`, each worker stages prior task artefacts and parent dependency artefacts locally under `<workdir>/staged/task-<id>/` over MCP (`get_artefact`), mounts them into Podman at `/work` and `/work/parents/task-<pid>`, and recursively uploads newly created/modified text or binary artefacts (including files in subdirectories) back to the daemon via `save_artefact` — no NFS/SSHFS or shared disk is ever required. Staged task folders are kept on disk after `submit_result` for local debugging.
@@ -98,6 +98,7 @@ Sample file: [`configs/agent.toml`](../configs/agent.toml).
 | Key | Default | Description |
 | --- | --- | --- |
 | `daemon_endpoint` | `"http://127.0.0.1:8000/mcp"` | Daemon Streamable HTTP MCP endpoint |
+| `daemon_api_key` | `""` *(or `EREBOR_MCP_API_KEY`)* | Optional API key matching `[mcp].api_key` in `erebor.toml` |
 | `max_loop_iterations` | `5` *(sample: `10`)* | Max outer completion-check iterations per task |
 | `max_tool_turns` | `0` *(auto: `max(3, max_loop_iterations * 3)`)* | Hard cap on tool-calling turns per task (`30` in sample config) |
 | `stream_transcript` | `true` | Stream raw LLM deltas to `report_transcript` on non-tool turns |

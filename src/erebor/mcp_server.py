@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hmac
 import json
 import os
 from typing import Any
@@ -56,6 +57,50 @@ def _agent_dict(a: Agent) -> dict[str, Any]:
     return a.to_dict()
 
 
+class _APIKeyMiddleware:
+    """ASGI middleware enforcing Bearer / X-API-Key authentication on the Erebor MCP server."""
+
+    def __init__(self, app: Any, api_key: str) -> None:
+        self.app = app
+        self._api_key = (api_key or "").strip()
+
+    @staticmethod
+    def _extract_key(headers: list[tuple[bytes, bytes]]) -> str:
+        auth = ""
+        x_key = ""
+        for k, v in headers:
+            kl = k.lower()
+            if kl == b"authorization":
+                auth = v.decode("latin-1").strip()
+            elif kl == b"x-api-key":
+                x_key = v.decode("latin-1").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        return x_key
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if not self._api_key or scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        provided = self._extract_key(scope.get("headers") or [])
+        if provided and hmac.compare_digest(provided, self._api_key):
+            await self.app(scope, receive, send)
+            return
+        body = b'{"error":"Unauthorized: invalid or missing MCP API key"}'
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                    (b"www-authenticate", b"Bearer"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
 class EreborServer:
     def __init__(
         self,
@@ -68,6 +113,7 @@ class EreborServer:
         llm: Any = None,
         podman: PodmanConfig | None = None,
         max_requeues: int = 3,
+        api_key: str = "",
     ) -> None:
         del agent_types  # retained for signature compatibility; agent_types are stored in SQLite
         self.store = store
@@ -78,9 +124,44 @@ class EreborServer:
         self.llm = llm
         self.podman = podman or PodmanConfig()
         self.max_requeues = int(max_requeues)
+        self.api_key = (api_key or "").strip()
         self.server = MCPServer("erebor", instructions="Erebor Automated Research Platform MCP interface.")
         self._register_tools()
         self._register_resources()
+
+    def build_http_app(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        streamable_http_path: str = "/mcp",
+        **kwargs: Any,
+    ) -> Any:
+        """Build the Starlette ASGI app for Streamable HTTP, wrapped with API-key auth if configured."""
+        app = self.server.streamable_http_app(
+            streamable_http_path=streamable_http_path,
+            host=host,
+            **kwargs,
+        )
+        if self.api_key:
+            return _APIKeyMiddleware(app, self.api_key)
+        return app
+
+    async def run_streamable_http_async(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8000,
+        streamable_http_path: str = "/mcp",
+        **kwargs: Any,
+    ) -> None:
+        """Serve the MCP Streamable HTTP endpoint (enforcing API-key auth when `self.api_key` is set)."""
+        import uvicorn
+
+        app = self.build_http_app(host=host, streamable_http_path=streamable_http_path, **kwargs)
+        log_level = str(getattr(getattr(self.server, "settings", None), "log_level", "info")).lower()
+        config = uvicorn.Config(app, host=host, port=port, log_level=log_level)
+        server = uvicorn.Server(config)
+        await server.serve()
 
     # ---------------------------------------------------------- helpers
     def _task_json(self, states: list[str] | None = None, limit: int | None = None, lean: bool = False) -> str:

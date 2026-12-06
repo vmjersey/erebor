@@ -156,6 +156,11 @@ def _endpoint(cfg_path: str) -> str:
     return f"http://{cfg.mcp.host}:{cfg.mcp.port}/mcp"
 
 
+def _endpoint_and_key(cfg_path: str) -> tuple[str, str]:
+    cfg = load_erebor_config(cfg_path)
+    return f"http://{cfg.mcp.host}:{cfg.mcp.port}/mcp", cfg.mcp.api_key
+
+
 def _print_usage(usage: dict, prefix: str = "", indent: str = "  ") -> None:
     total_cost = float(usage.get("cost") or 0.0)
     print(f"{prefix}tokens_in={usage.get('tokens_in')} tokens_out={usage.get('tokens_out')} cost={total_cost:.4f}")
@@ -165,10 +170,10 @@ def _print_usage(usage: dict, prefix: str = "", indent: str = "  ") -> None:
 
 
 def ctl_status(args) -> None:
-    ep = _endpoint(args.daemon_config)
-    tasks = _loads(read_resource_sync(ep, "erebor://tasks")) or []
-    run = _loads(read_resource_sync(ep, "erebor://run")) or {}
-    usage = _loads(read_resource_sync(ep, "erebor://usage")) or {}
+    ep, key = _endpoint_and_key(args.daemon_config)
+    tasks = _loads(read_resource_sync(ep, "erebor://tasks", api_key=key)) or []
+    run = _loads(read_resource_sync(ep, "erebor://run", api_key=key)) or {}
+    usage = _loads(read_resource_sync(ep, "erebor://usage", api_key=key)) or {}
     print(f"Run: status={run.get('status')} question={run.get('question')!r}")
     _print_usage(usage, prefix="Usage: ", indent="    ")
     print(f"Tasks: {len(tasks)}")
@@ -190,33 +195,33 @@ def ctl_status(args) -> None:
 
 
 def ctl_budget(args) -> None:
-    ep = _endpoint(args.daemon_config)
-    usage = _loads(read_resource_sync(ep, "erebor://usage")) or {}
+    ep, key = _endpoint_and_key(args.daemon_config)
+    usage = _loads(read_resource_sync(ep, "erebor://usage", api_key=key)) or {}
     _print_usage(usage, prefix="", indent="  ")
 
 
 def ctl_agents(args) -> None:
-    ep = _endpoint(args.daemon_config)
-    agents = _loads(read_resource_sync(ep, "erebor://agents")) or []
+    ep, key = _endpoint_and_key(args.daemon_config)
+    agents = _loads(read_resource_sync(ep, "erebor://agents", api_key=key)) or []
     for a in agents:
         print(f"  #{a['id']} {a['name']} ({a['agent_type']}) status={a['status']} workdir={a.get('workdir') or '-'}")
 
 
 def ctl_end(args) -> None:
-    ep = _endpoint(args.daemon_config)
-    call_tool_sync(ep, "end_erebor", reason=args.reason or "ended")
+    ep, key = _endpoint_and_key(args.daemon_config)
+    call_tool_sync(ep, "end_erebor", api_key=key, reason=args.reason or "ended")
     print("erebor ended")
 
 
 def ctl_publish(args) -> None:
-    ep = _endpoint(args.daemon_config)
-    res = _loads(call_tool_sync(ep, "finalize_report")) or {}
+    ep, key = _endpoint_and_key(args.daemon_config)
+    res = _loads(call_tool_sync(ep, "finalize_report", api_key=key)) or {}
     print(f"run status: {res.get('status')} (tasks_verified: {res.get('tasks_verified')})")
 
 
 def ctl_paper(args) -> None:
-    ep = _endpoint(args.daemon_config)
-    res = _loads(call_tool_sync(ep, "create_paper")) or {}
+    ep, key = _endpoint_and_key(args.daemon_config)
+    res = _loads(call_tool_sync(ep, "create_paper", api_key=key)) or {}
     if res.get("ok"):
         print(f"Research paper generated (length: {res.get('paper_length')} chars). View at /paper on the dashboard.")
     else:

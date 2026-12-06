@@ -75,3 +75,4 @@ port = 8080
 [mcp]
 host = "127.0.0.1"
 port = 8000
+# api_key = ""          # optional API key required on incoming MCP requests (Bearer / X-API-Key; or set EREBOR_MCP_API_KEY)

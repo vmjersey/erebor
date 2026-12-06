@@ -5,6 +5,7 @@
 
 # MCP endpoint of the running Erebor daemon
 daemon_endpoint = "http://127.0.0.1:8000/mcp"
+# daemon_api_key = ""   # optional API key matching [mcp].api_key in erebor.toml (or set EREBOR_MCP_API_KEY)
 
 # Polling interval (seconds) and max concurrent LLM verification/vetting calls
 poll_interval = 1.0

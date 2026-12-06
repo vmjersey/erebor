@@ -75,6 +75,7 @@ Sample file: [`configs/orchestrator.toml`](../configs/orchestrator.toml).
 | Key | Default | Description |
 | --- | --- | --- |
 | `daemon_endpoint` | `"http://127.0.0.1:8000/mcp"` | MCP URL of the running daemon (set to `http://<daemon-host>:8000/mcp` when running on a separate machine) |
+| `daemon_api_key` | `""` *(or `EREBOR_MCP_API_KEY`)* | Optional API key matching `[mcp].api_key` in `erebor.toml` |
 | `poll_interval` | `1.0` | Seconds between queue-management ticks |
 | `max_concurrent_judgements` | `4` | Max concurrent LLM vetting/verification calls per tick (`asyncio.Semaphore`) |
 | `max_followup_depth` | `5` | Max rewrite/follow-up chain depth for a single failed task |

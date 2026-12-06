@@ -116,7 +116,8 @@ class AgentHarness:
         self.workdir = normalize_workdir(workdir)
         self.agent_uid = self._load_or_create_identity()
         self.budget = Budget(pricing=self.cfg.pricing)
-        self.usage = UsageReporter(cfg.daemon_endpoint)
+        self.api_key = str(getattr(cfg, "daemon_api_key", "") or "").strip()
+        self.usage = UsageReporter(cfg.daemon_endpoint, api_key=self.api_key)
         self.budget.on_record = lambda inp, out, cost, model: self.usage.push(inp, out, cost, model, self._current_tid)
         self.llm = LLMClient(cfg.llm, self.budget)
         self._llm_by_difficulty: dict[str, LLMClient] = {
@@ -211,7 +212,7 @@ class AgentHarness:
         def _loop() -> None:
             while not self._stop and self._current_tid == tid:
                 try:
-                    call_tool_sync(self.url, "renew_lease", task_id=tid, agent_id=self.agent_uid)
+                    call_tool_sync(self.url, "renew_lease", api_key=self.api_key, task_id=tid, agent_id=self.agent_uid)
                 except Exception as exc:  # noqa: BLE001
                     log.debug("renew_lease failed for task #%s: %s", tid, exc)
                 time.sleep(interval)
@@ -1038,7 +1039,7 @@ class AgentHarness:
                 f"erebor-agent {self.name}: discovered {total} external MCP tool(s) "
                 f"across {len(counts)} server(s) ({counts})"
             )
-        async with EreborClient(self.url).connect() as c:
+        async with EreborClient(self.url, api_key=self.api_key).connect() as c:
             reg = _loads(await c.tool(
                 "register_agent",
                 agent_type="generic",

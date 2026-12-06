@@ -32,6 +32,7 @@ flowchart LR
   - `EREBOR_CONFIG` — default `--config` for `erebor daemon` and CLI control commands (`status`, `budget`, `agents`, `publish`, `paper`, `end`).
   - `EREBOR_ORCHESTRATOR_CONFIG` — default `--config` for `erebor orchestrator` (falls back to `./orchestrator.toml`, then `EREBOR_CONFIG`).
   - `EREBOR_AGENT_CONFIG` — default `--config` for `erebor agent`.
+  - `EREBOR_MCP_API_KEY` — optional fallback API key for `[mcp].api_key` (daemon) and `daemon_api_key` (orchestrator/workers) when omitted from TOML.
 
 ---
 
@@ -73,7 +74,7 @@ Sample: [`configs/erebor.toml`](../configs/erebor.toml).
 | `[budget].max_tokens` | `0` | Global input+output token cap (`0` = unlimited) |
 | `[budget].max_money` | `0.0` | Global USD spend cap (`0.0` = unlimited) |
 | `[pricing."<model>"]` | *(built-in fallback)* | `input` and `output` USD per 1M tokens when API omits `total_cost` |
-| `[mcp]` | `127.0.0.1:8000` | Streamable HTTP MCP bind host & port (`0.0.0.0` for remote workers) |
+| `[mcp]` | `127.0.0.1:8000` | Streamable HTTP MCP bind `host`, `port` (`0.0.0.0` for remote workers), and optional `api_key` (enforces `Authorization: Bearer` / `X-API-Key`; falls back to `EREBOR_MCP_API_KEY`) |
 | `[dashboard]` | `127.0.0.1:8080` | FastAPI web dashboard bind host & port |
 
 ---
@@ -85,6 +86,7 @@ Sample: [`configs/orchestrator.toml`](../configs/orchestrator.toml).
 | Key | Default | Description |
 | --- | --- | --- |
 | `daemon_endpoint` | `"http://127.0.0.1:8000/mcp"` | Daemon MCP URL |
+| `daemon_api_key` | `""` *(or `EREBOR_MCP_API_KEY`)* | Optional API key matching `[mcp].api_key` in `erebor.toml` |
 | `poll_interval` | `1.0` | Seconds between queue-management ticks |
 | `max_concurrent_judgements` | `4` | Max concurrent LLM vetting/verification calls |
 | `max_followup_depth` | `5` | Max rewrite chain depth for a failed task |
@@ -110,13 +112,14 @@ Sample: [`configs/agent.toml`](../configs/agent.toml).
 | Key | Default | Description |
 | --- | --- | --- |
 | `daemon_endpoint` | `"http://127.0.0.1:8000/mcp"` | Daemon MCP URL |
+| `daemon_api_key` | `""` *(or `EREBOR_MCP_API_KEY`)* | Optional API key matching `[mcp].api_key` in `erebor.toml` |
 | `max_loop_iterations` | `5` *(sample: `10`)* | Max outer completion-gate iterations per task |
 | `max_tool_turns` | `0` *(auto `max(3, iters * 3)`)* | Hard cap on tool-calling turns per task |
 | `stream_transcript` | `true` | Stream deltas to `/task/{id}` on non-tool turns |
 | `workdir` | `""` *(cwd)* | Explicit worker identity/staging directory |
 | `allowed_types` | `[]` *(all)* | Optional role allowlist (overridden by `--types`) |
 | `allowed_difficulties` | `[]` *(all)* | Optional difficulty allowlist (overridden by `--difficulties`) |
-| `[llm]` / `[llm.easy]` / `[llm.medium]` / `[llm.hard]` | `gpt-4o-mini` | Base LLM and per-difficulty overrides (with optional `ca_file`) |
+| `[llm]` / `[llm.easy]` / `[llm.medium]` / `[llm.hard]` | `gpt-4o-mini` | Base LLM and per-difficulty overrides (`max_input_tokens` default `128000`, `max_output_tokens` default `8192`, `context_length = max_input_tokens + max_output_tokens`, optional `ca_file`) |
 
 ---
 

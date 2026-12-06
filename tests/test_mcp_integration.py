@@ -535,3 +535,67 @@ def test_claim_task_injects_verified_parent_results(erebor_env):
     assert "Paper A (2024) and Paper B (2025) establish X." in hint
 
 
+def test_mcp_server_api_key_authentication(tmp_path):
+    import httpx
+    from erebor.client import call_tool_sync, read_resource_sync
+    from erebor.store.db import RunState
+
+    store = TaskStore(tmp_path / "auth.db")
+    store.set_run(RunState(question="Protected Q?", status="running"))
+    vectors = VectorStore(tmp_path / "vs", embedder=FakeEmbed())
+    budget = Budget()
+    secret = "erebor-secret-key-42"
+    server = EreborServer(store, vectors, budget, api_key=secret)
+    port = _free_port()
+    url = f"http://127.0.0.1:{port}/mcp"
+
+    def _serve():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(
+            server.run_streamable_http_async(
+                host="127.0.0.1", port=port, streamable_http_path="/mcp", stateless_http=True
+            )
+        )
+
+    threading.Thread(target=_serve, daemon=True).start()
+    for _ in range(50):
+        try:
+            r = httpx.post(url, json={}, timeout=1.0)
+            if r.status_code == 401:
+                break
+        except Exception:
+            time.sleep(0.1)
+
+    # 1. Missing or invalid key rejected with 401 Unauthorized
+    r_no_key = httpx.post(url, json={}, timeout=5.0)
+    assert r_no_key.status_code == 401
+    assert r_no_key.headers.get("www-authenticate") == "Bearer"
+
+    r_bad_bearer = httpx.post(url, json={}, headers={"Authorization": "Bearer wrong-key"}, timeout=5.0)
+    assert r_bad_bearer.status_code == 401
+
+    r_bad_xkey = httpx.post(url, json={}, headers={"X-API-Key": "wrong-key"}, timeout=5.0)
+    assert r_bad_xkey.status_code == 401
+
+    # 2. X-API-Key header alone passes auth middleware (reaches MCP layer, not 401)
+    r_good_xkey = httpx.post(url, json={}, headers={"X-API-Key": secret}, timeout=5.0)
+    assert r_good_xkey.status_code != 401
+
+    # 3. Unauthenticated EreborClient fails to connect
+    async def _bad_client():
+        async with EreborClient(url).connect() as c:
+            await c.resource("erebor://run")
+
+    with pytest.raises(Exception):
+        asyncio.run(_bad_client())
+
+    # 4. Authenticated EreborClient, read_resource_sync, and call_tool_sync succeed
+    run = _loads(read_resource_sync(url, "erebor://run", api_key=secret))
+    assert run["question"] == "Protected Q?"
+
+    reg = _loads(call_tool_sync(url, "register_agent", api_key=secret, agent_type="generic", name="auth-agent"))
+    assert reg["agent"]["name"] == "auth-agent"
+
+
+

@@ -73,13 +73,16 @@ class Orchestrator:
         self.agent_types = agent_types or []
         ep = getattr(cfg, "daemon_endpoint", "") or ""
         self.url = ep if ep else f"http://{cfg.mcp.host}:{cfg.mcp.port}/mcp"
+        self.api_key = str(
+            getattr(cfg, "daemon_api_key", "") or getattr(getattr(cfg, "mcp", None), "api_key", "") or ""
+        ).strip()
         self.poll = float(poll_interval if poll_interval is not None else getattr(cfg, "poll_interval", 1.0))
         conc = max_concurrent_judgements if max_concurrent_judgements is not None else getattr(cfg, "max_concurrent_judgements", 4)
         self.max_concurrent_judgements = max(1, int(conc))
         self._judge_sem = asyncio.Semaphore(self.max_concurrent_judgements)
         caps = getattr(cfg, "budget", None) or BudgetConfig()
         self.budget = Budget(caps=caps, pricing=cfg.pricing)
-        self.usage = UsageReporter(self.url)
+        self.usage = UsageReporter(self.url, api_key=self.api_key)
         self.budget.on_record = self.usage.push
         self.llm = LLMClient(cfg.llm, self.budget) if (cfg.llm.api_key or "").strip() else None
         self._stop = False
@@ -1350,7 +1353,7 @@ class Orchestrator:
         self._verify_llm_or_raise()
         console(f"erebor-orchestrator connecting to daemon at {self.url}")
         console("if this hangs here, the daemon isn't reachable or your endpoints don't match.")
-        async with EreborClient(self.url).connect() as c:
+        async with EreborClient(self.url, api_key=self.api_key).connect() as c:
             reg = _loads(
                 await c.tool(
                     "register_agent",

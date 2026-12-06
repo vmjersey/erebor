@@ -1,6 +1,7 @@
 """Configuration models and TOML loaders for erebor.toml (daemon) and agent.toml."""
 from __future__ import annotations
 
+import os
 import tomllib
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
@@ -104,6 +105,7 @@ class LoggingConfig:
 class ServerEndpoint:
     host: str = "127.0.0.1"
     port: int = 8000
+    api_key: str = ""  # optional API key required on incoming MCP requests when set
 
 
 @dataclass
@@ -221,6 +223,7 @@ class AgentConfig:
     stream_transcript: bool = True
     tools: dict[str, ToolConfig] = field(default_factory=dict)  # name -> tool definition (builtin | http | mcp)
     daemon_endpoint: str = "http://127.0.0.1:8000/mcp"
+    daemon_api_key: str = ""  # optional API key for authenticating against the Erebor daemon MCP server
     workdir: str = ""  # optional explicit run directory (defaults to the process cwd)
     config_dir: str = ""  # directory containing agent.toml
     pricing: dict[str, tuple[float, float]] = field(default_factory=dict)  # model -> (in,out) per 1M tokens
@@ -240,6 +243,7 @@ class OrchestratorConfig:
     """
 
     daemon_endpoint: str = "http://127.0.0.1:8000/mcp"
+    daemon_api_key: str = ""  # optional API key for authenticating against the Erebor daemon MCP server
     poll_interval: float = 1.0
     max_concurrent_judgements: int = 4
     llm: LLMConfig = field(default_factory=LLMConfig)
@@ -269,7 +273,11 @@ class Problem:
 def _server(raw: dict[str, Any] | None, default: ServerEndpoint) -> ServerEndpoint:
     if not raw:
         return default
-    return ServerEndpoint(host=raw.get("host", default.host), port=raw.get("port", default.port))
+    return ServerEndpoint(
+        host=raw.get("host", default.host),
+        port=int(raw.get("port", default.port)),
+        api_key=str(raw.get("api_key", default.api_key) or "").strip(),
+    )
 
 
 def _config_dir(path: str | Path) -> Path:
@@ -427,6 +435,8 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
         cfg.dashboard = _server(data["dashboard"], cfg.dashboard)
     if "mcp" in data:
         cfg.mcp = _server(data["mcp"], cfg.mcp)
+    if not cfg.mcp.api_key:
+        cfg.mcp.api_key = os.environ.get("EREBOR_MCP_API_KEY", "").strip()
 
     return cfg
 
@@ -526,6 +536,11 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
         cfg.daemon_endpoint = str(data["daemon_endpoint"])
     elif "mcp" in data:
         cfg.daemon_endpoint = f"http://{cfg.mcp.host}:{cfg.mcp.port}/mcp"
+    cfg.daemon_api_key = (
+        str(data.get("daemon_api_key") or "").strip()
+        or cfg.mcp.api_key
+        or os.environ.get("EREBOR_MCP_API_KEY", "").strip()
+    )
 
     cfg.poll_interval = float(data.get("poll_interval", cfg.poll_interval))
     cfg.max_concurrent_judgements = max(1, int(data.get("max_concurrent_judgements", cfg.max_concurrent_judgements)))
@@ -577,6 +592,10 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     cfg.stream_transcript = bool(data.get("stream_transcript", cfg.stream_transcript))
     cfg.tools = parse_tools(data.get("tools", {}) or {}, config_dir=_config_dir(path))
     cfg.daemon_endpoint = data.get("daemon_endpoint", cfg.daemon_endpoint)
+    cfg.daemon_api_key = (
+        str(data.get("daemon_api_key") or "").strip()
+        or os.environ.get("EREBOR_MCP_API_KEY", "").strip()
+    )
     cfg.workdir = data.get("workdir", cfg.workdir)
     cfg.allowed_types = [str(x).strip().lower() for x in (data.get("allowed_types") or []) if str(x).strip()]
     cfg.allowed_difficulties = [
