@@ -738,7 +738,7 @@ def test_completion_gate_accepts_non_no_chatter(tmp_path):
         h.shutdown()
 
 
-def test_podman_image_failure_immediately_marks_task_failed(tmp_path, monkeypatch):
+def test_podman_image_failure_releases_task_without_marking_failed(tmp_path, monkeypatch):
     import subprocess
     from erebor.config import AgentType, PodmanConfig
     from erebor.llm import ChatResult, ChatToolCall
@@ -791,13 +791,13 @@ def test_podman_image_failure_immediately_marks_task_failed(tmp_path, monkeypatc
     h.llm = FakeLLM()  # type: ignore[assignment]
     client = CodeClient()
     try:
-        asyncio.run(h._run_once(client))
-        assert llm_turns == 1  # failed immediately; LLM never got a turn to write podman error into result
-        assert _bool("mark_failed", client.calls)
+        handled = asyncio.run(h._run_once(client))
+        assert handled is False
+        assert llm_turns == 1  # aborted immediately; LLM never got a turn to write podman error into result
+        assert _bool("release_task", client.calls)  # returned to queue, NOT marked failed
+        assert not _bool("mark_failed", client.calls)
         assert not _bool("submit_result", client.calls)
-        assert not _bool("release_task", client.calls)
-        fail_detail = next(kw["detail"] for n, kw in client.calls if n == "mark_failed")
-        assert "Podman image failure" in str(fail_detail)
+        assert h._llm_backoff_until > 0
     finally:
         h.shutdown()
 

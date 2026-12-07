@@ -366,6 +366,32 @@ class AgentHarness:
         except LLMConnectionError as exc:
             await self._handle_llm_connection_error(c, tid, exc)
             llm_failed = True
+        except PodmanError as exc:
+            if exc.is_image_error or exc.is_infra_error:
+                # Worker/host Podman image or runtime error: release the task back to queued
+                # instead of poisoning the task as failed, and back off this worker.
+                self._llm_error_streak += 1
+                backoff = min(120.0, 10.0 * (2 ** (self._llm_error_streak - 1)))
+                self._llm_backoff_until = time.time() + backoff
+                console(
+                    f"erebor-agent {self.name}: PODMAN INFRA/IMAGE ERROR on #{tid} — "
+                    f"releasing task (not marking failed) and backing off {backoff:.0f}s: {exc}"
+                )
+                log.warning(
+                    "agent %s hit podman infra/image error on task %s (releasing, backoff=%.0fs): %s",
+                    self.name,
+                    tid,
+                    backoff,
+                    exc,
+                )
+                await self._act(c, tid, "error", f"{type(exc).__name__}: {exc}")
+                llm_failed = True
+            else:
+                console(f"erebor-agent {self.name}: FAILED #{tid}: {type(exc).__name__}: {exc}")
+                log.warning("agent %s failed task %s: %s", self.name, tid, exc)
+                await self._act(c, tid, "error", f"{type(exc).__name__}: {exc}")
+                await c.tool("mark_failed", task_id=tid, detail=str(exc)[:500])
+                failed = True
         except Exception as exc:  # noqa: BLE001
             console(f"erebor-agent {self.name}: FAILED #{tid}: {type(exc).__name__}: {exc}")
             log.warning("agent %s failed task %s: %s", self.name, tid, exc)
@@ -1015,10 +1041,11 @@ class AgentHarness:
         """Inherit [podman] images/run_flags/timeout from the daemon (erebor.toml), with local agent.toml taking precedence."""
         if not isinstance(daemon_podman, dict):
             return
-        d_images = daemon_podman.get("images") or {}
-        d_flags = daemon_podman.get("run_flags") or []
+        d_images = {str(k).strip(): str(v).strip() for k, v in (daemon_podman.get("images") or {}).items() if str(v or "").strip()}
+        d_flags = [str(f).strip() for f in (daemon_podman.get("run_flags") or []) if str(f or "").strip()]
         d_timeout = int(daemon_podman.get("timeout") or 120)
-        merged_images = {**d_images, **(self.cfg.podman.images or {})}
+        local_images = {str(k).strip(): str(v).strip() for k, v in (self.cfg.podman.images or {}).items() if str(v or "").strip()}
+        merged_images = {**d_images, **local_images}
         merged_flags = list(self.cfg.podman.run_flags) if self.cfg.podman.run_flags else list(d_flags)
         merged_timeout = self.cfg.podman.timeout if self.cfg.podman.timeout != 120 else d_timeout
         if (

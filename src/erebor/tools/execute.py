@@ -56,6 +56,7 @@ def run_execute(ctx, args: dict) -> str:
                 image=image,
                 stdout=res.stdout,
                 stderr=res.stderr,
+                is_infra_error=True,
             )
     parts = [f"exit_code: {res.exit_code}"]
     if res.stdout.strip():

@@ -90,6 +90,7 @@ class PodmanError(RuntimeError):
         stdout: str = "",
         stderr: str = "",
         is_image_error: bool = False,
+        is_infra_error: bool = False,
     ) -> None:
         super().__init__(message)
         self.exit_code = exit_code
@@ -97,6 +98,7 @@ class PodmanError(RuntimeError):
         self.stdout = stdout
         self.stderr = stderr
         self.is_image_error = is_image_error
+        self.is_infra_error = is_infra_error or is_image_error
 
 
 class PodmanImageError(PodmanError):
@@ -118,6 +120,7 @@ class PodmanImageError(PodmanError):
             stdout=stdout,
             stderr=stderr,
             is_image_error=True,
+            is_infra_error=True,
         )
 
 
@@ -180,7 +183,8 @@ class PodmanRunner:
     def _image_for(self, agent_type: str | None) -> str:
         if not self.config.images:
             return "python:3.12-slim"
-        return self.config.images.get(agent_type or "", self.config.images.get("default", "python:3.12-slim"))
+        img = self.config.images.get(agent_type or "", self.config.images.get("default", "python:3.12-slim"))
+        return str(img or "").strip() or "python:3.12-slim"
 
     def _effective_flags(self) -> list[str]:
         flags = list(self.config.run_flags or [])
@@ -203,7 +207,14 @@ class PodmanRunner:
                 msg = _format_podman_error("Podman execution failure", image, exit_code, stderr)
                 log.error(msg)
                 console(f"  -> {msg}", to_log=False)
-                raise PodmanError(msg, exit_code=exit_code, image=image, stdout=stdout, stderr=stderr)
+                raise PodmanError(
+                    msg,
+                    exit_code=exit_code,
+                    image=image,
+                    stdout=stdout,
+                    stderr=stderr,
+                    is_infra_error=True,
+                )
         return RunResult(
             exit_code=exit_code,
             stdout=stdout,
@@ -224,6 +235,7 @@ class PodmanRunner:
                 exit_code=-2,
                 image=image,
                 stderr="podman binary not found",
+                is_infra_error=True,
             ) from exc
         except subprocess.TimeoutExpired as exc:
             raise PodmanImageError(
@@ -312,6 +324,7 @@ class PodmanRunner:
                 exit_code=-2,
                 image=image,
                 stderr="podman binary not found",
+                is_infra_error=True,
             ) from exc
         finally:
             tmp.unlink(missing_ok=True)
@@ -332,6 +345,7 @@ class PodmanRunner:
                 exit_code=-2,
                 image=image,
                 stderr="podman binary not found",
+                is_infra_error=True,
             ) from exc
         return self._classify_and_raise(image, proc.returncode, proc.stdout, proc.stderr)
 

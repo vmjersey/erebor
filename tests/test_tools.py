@@ -365,6 +365,13 @@ def test_podman_available_and_check_image_treat_nonzero_as_failure(monkeypatch):
     assert runner.available() is True
     runner.check_image()
 
+    # Whitespace around configured image names is stripped
+    from erebor.config import parse_podman
+
+    pcfg = parse_podman({"images": {"code": " localhost/erebor-sandbox:latest "}})
+    assert pcfg.images["code"] == "localhost/erebor-sandbox:latest"
+    assert PodmanRunner(PodmanConfig(images={"code": " localhost/erebor-sandbox:latest "}))._image_for("code") == "localhost/erebor-sandbox:latest"
+
 
 
 

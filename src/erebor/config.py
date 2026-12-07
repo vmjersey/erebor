@@ -468,9 +468,11 @@ def parse_podman(raw: dict[str, Any]) -> PodmanConfig:
     if not isinstance(raw, dict):
         return PodmanConfig()
     defaults = PodmanConfig()
+    raw_images = raw.get("images", {}) or {}
+    images = {str(k).strip(): str(v).strip() for k, v in raw_images.items() if str(v or "").strip()}
     return PodmanConfig(
-        images=dict(raw.get("images", {})),
-        run_flags=list(raw.get("run_flags", [])),
+        images=images,
+        run_flags=[str(f).strip() for f in (raw.get("run_flags", []) or []) if str(f or "").strip()],
         timeout=int(raw.get("timeout", defaults.timeout)),
     )
 
