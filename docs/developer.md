@@ -104,7 +104,7 @@ src/erebor/
   - `erebor.toml` owns daemon state, `[podman]`, `[budget]`, `[pricing.*]`, and `max_requeues` (and `[embeddings].api_key` falls back to `[llm].api_key` when empty).
   - `orchestrator.toml` owns decomposition/difficulty settings and `[[agent_types]]`, publishing `agent_types` (with custom `.md` skill contents embedded inline) to the daemon on startup via `set_agent_types`.
   - Workers (`agent.toml`) automatically inherit `[podman]`, `[pricing.*]`, and `[[agent_types]]` from the daemon on `register_agent` / `claim_task` (local `agent.toml` overrides win).
-- **Environment variable overrides:** `EREBOR_CONFIG` (daemon), `EREBOR_ORCHESTRATOR_CONFIG` (orchestrator; falls back to `orchestrator.toml` if present, else `EREBOR_CONFIG`), `EREBOR_AGENT_CONFIG` (worker).
+- **Environment variable overrides:** `EREBOR_CONFIG` (daemon), `EREBOR_ORCHESTRATOR_CONFIG` (orchestrator; falls back to `orchestrator.toml` if present, else `EREBOR_CONFIG`), `EREBOR_AGENT_CONFIG` (worker), `EREBOR_MCP_API_KEY` (optional fallback for `[mcp].api_key` and `daemon_api_key`).
 - **Runtime paths:** `sqlite_path`, `artefacts_path`, `[vector_db].path`, and log paths resolve relative to each process's `cwd`, not the config file's directory.
 
 ### Task State Machine & Verified-Only Memory

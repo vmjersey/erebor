@@ -88,7 +88,7 @@ Sample file: [`configs/orchestrator.toml`](../configs/orchestrator.toml).
 
 ### Sections
 
-- **`[llm]`** — Model used for decomposition, expansion, vetting, verification, rewriting, completion checks, and report synthesis (`api_key`, `base_url`, `model`, `temperature` default `0.2`, `timeout`, `max_retries`, `max_output_tokens`, `reasoning_effort`). Validated at startup via a 1-token `ping()` — `erebor orchestrator` exits with an error if `api_key` is missing or the endpoint is unreachable.
+- **`[llm]`** — Model used for decomposition, expansion, vetting, verification, rewriting, completion checks, and report synthesis (`api_key`, `base_url`, `model`, `temperature` default `0.2`, `timeout`, `max_retries`, `max_input_tokens` default `128000`, `max_output_tokens` default `8192`, `context_length = max_input_tokens + max_output_tokens`, `reasoning_effort`, `ca_file`). Validated at startup via a 1-token `ping()` — `erebor orchestrator` exits with an error if `api_key` is missing or the endpoint is unreachable.
 - **`[difficulty]`** — Target percentage mix passed to the LLM during decomposition/expansion: `easy = 55`, `medium = 30`, `hard = 15`. The orchestrator preserves the LLM's assigned difficulties without forcibly downgrading them.
 - **`[logging]`** — `file` (optional, defaults to `orchestrator.log`), `level` (`"INFO"`).
 - **`[prompts]`** — Optional prompt customization (`dir = "prompts"`, `base_system_prompt`, `base_system_prompt_file`, `append_system_prompt`, `append_system_prompt_file`). Drop `.md` files into `prompts/orchestrator/` (`approve.md`, `verify.md`, `decompose.md`, `expand.md`, `rewrite.md`, `decide_complete.md`, `report_intro.md`) to override orchestrator prompts, or into `prompts/agents/` (`base.md`, `append.md`, `<agent_type_id>.md`) to customize worker prompts. Scaffold defaults with `erebor prompts --export all`.
@@ -131,7 +131,7 @@ Every `poll_interval` seconds, `_tick()` reads `erebor://run` and `erebor://task
 - Calls `approve_task` (`proposed → queued`) or `reject_task`.
 
 ### 3. Concurrent Verification Gate (`_verify_completed_tasks`)
-- Fetches full payloads (`get_task_detail`, including up to 4,000 chars of `last_execute.log` / `exec_stdout.txt` ground-truth container output) and relevant canonical **Knowledge Graph** entities (`query_graph`) for all `completed` tasks, then judges them concurrently under `self._judge_sem` with a hard per-judgement wall-clock deadline (`min(llm.timeout, 120s)`). Including the KG lets the verifier catch cross-branch notation drift, flipped assumptions, or contradicted theorems.
+- Spawns non-blocking background verification tasks (`_in_flight_verifications`) for each newly `completed` task so staggered completions verify **in parallel across ticks** (bounded by `max_concurrent_judgements` via `self._judge_sem`) without stalling heartbeats, vetting, or subsequent ticks. Each task fetches its full payload (`get_task_detail`, including up to 4,000 chars of `last_execute.log` / `exec_stdout.txt` ground-truth container output) and relevant canonical **Knowledge Graph** entities (`query_graph`), runs `_verify` under a per-judgement wall-clock deadline matching `[llm].timeout` (fallback `300s` if unset/non-positive), and applies its verdict immediately as soon as it finishes. Including the KG lets the verifier catch cross-branch notation drift, flipped assumptions, or contradicted theorems.
 - `VERIFY_SYSTEM` returns one of three verdicts on line 1 (`VERDICT: actionable reason`):
   - **`VERIFIED`:** Calls `verify_task` (transitions to `verified`, embeds chunks in ChromaDB, extracts KG nodes/edges) and records the verdict.
   - **`INCOMPLETE`:** Under `max_requeues`, requeues the task (`seed_resume=True` so the next worker continues from its partial result, appending `[orchestrator note: ...]` and escalating difficulty if `escalate_on_requeue = true`).
@@ -162,7 +162,7 @@ Every LLM call in the orchestrator records token/cost deltas through a backgroun
 
 ## Troubleshooting
 
-- **Dashboard shows orchestrator `stuck`:** The orchestrator has not sent a heartbeat within `orchestrator_stale_seconds` (default 60s). Check `orchestrator.log` for hung LLM calls or MCP connection errors; per-judgement calls are capped at `min(llm.timeout, 120s)`.
+- **Dashboard shows orchestrator `stuck`:** The orchestrator has not sent a heartbeat within `orchestrator_stale_seconds` (default 60s). Check `orchestrator.log` for hung LLM calls or MCP connection errors; per-judgement calls time out after `[llm].timeout` (fallback `300s` if unset/non-positive).
 - **Tasks stuck in `completed` (awaiting verification):** Ensure `erebor orchestrator` is running and connected to the same `daemon_endpoint`.
 - **High requeue rate on a specific agent type:** Inspect `/analytics` (Recent Retries & Issues) and `/task/{id}` (Review history) — rejection reasons are persisted verbatim in `task_verdicts`.
 - **Worker agents don't see updated `[[agent_types]]`:** Restart `erebor orchestrator` first (so it calls `set_agent_types` on the daemon), then restart workers (or wait for their next `claim_task`, which also refreshes `agent_types`).

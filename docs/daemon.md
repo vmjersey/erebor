@@ -132,7 +132,7 @@ Sample file: [`configs/erebor.toml`](../configs/erebor.toml).
 ### Sections
 
 - **`[vector_db]`** — `path` (`"./vector_store"`), `chunk_chars` (`1500`), `chunk_overlap` (`200`), `max_distance` (`0.75` cosine distance cutoff).
-- **`[llm]`** — Used by the daemon for **KG extraction** on `verify_task` and **agentic paper generation** (`/paper` / `erebor paper`). Keys: `api_key`, `base_url`, `model`, `temperature`, `timeout`, `max_retries`, `max_output_tokens`, `reasoning_effort`.
+- **`[llm]`** — Used by the daemon for **KG extraction** on `verify_task` and **agentic paper generation** (`/paper` / `erebor paper`). Keys: `api_key`, `base_url`, `model`, `temperature`, `timeout`, `max_retries`, `max_input_tokens` (default `128000`; `0` = unlimited), `max_output_tokens` (default `8192`; `context_length = max_input_tokens + max_output_tokens`), `reasoning_effort`, `ca_file`.
 - **`[embeddings]`** — OpenAI-compatible embeddings endpoint for ChromaDB (`api_key`, `base_url`, `model_name`, `timeout`). If `api_key` is empty, it automatically falls back to `[llm].api_key` (if both are empty, semantic indexing/search is disabled).
 - **`[podman]` & `[podman.images]`** — Authoritative container execution settings (`timeout`, `run_flags`, `images.default`, `images.code`, `images.research`). Automatically synced to worker agents on `register_agent` (local `agent.toml` overrides win).
 - **`[budget]`** — Global caps: `max_tokens` (`0` = unlimited) and `max_money` in USD (`0.0` = unlimited). Reaching either cap sets run status to `budget_exhausted`.
@@ -147,7 +147,7 @@ Sample file: [`configs/erebor.toml`](../configs/erebor.toml).
 - **Zero shared disk by design:** The daemon, orchestrator, and worker agents communicate strictly over HTTP MCP with **no shared filesystem required** between machines.
   - Bind `[mcp].host = "0.0.0.0"` in `erebor.toml` and point remote workers/orchestrators at `daemon_endpoint = "http://<daemon-host>:8000/mcp"`.
   - Workers stage prior and parent task artefacts locally over MCP (`get_artefact`) and upload newly created/modified text or binary artefacts back to the daemon (`save_artefact`), so remote `code` and `planner` workers run Podman with `/work/parents/task-<pid>` without any shared disk.
-- **Authentication (planned):** Currently relies on a private LAN/VPN/Tailscale when bound to `0.0.0.0`; optional bearer-token authentication (`auth_token`) for MCP and dashboard endpoints is planned.
+- **Authentication:** Set `[mcp].api_key` in `erebor.toml` (or `EREBOR_MCP_API_KEY`) to require `Authorization: Bearer <key>` or `X-API-Key: <key>` on `/mcp` (matching `daemon_api_key` in `orchestrator.toml` / `agent.toml`). The web dashboard on `:8080` does not have built-in authentication, so bind `0.0.0.0` only on a private LAN, VPN, or Tailscale tailnet.
 - **Single daemon `[llm]`:** One `[llm]` block in `erebor.toml` powers both Knowledge Graph extraction on `verify_task` and agentic paper generation (`/paper`, which queries `query_graph` alongside `search_context` for consistent notation, theorem statements, and citations).
 
 ---

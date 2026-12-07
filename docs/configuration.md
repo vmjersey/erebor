@@ -66,7 +66,7 @@ Sample: [`configs/erebor.toml`](../configs/erebor.toml).
 | `[vector_db].chunk_chars` | `1500` | Max characters per verified chunk |
 | `[vector_db].chunk_overlap` | `200` | Character overlap between consecutive chunks |
 | `[vector_db].max_distance` | `0.75` | Default cosine distance cutoff for `search_context` |
-| `[llm]` | `gpt-4o-mini` | Powers KG extraction on `verify_task` and agentic paper generation (`/paper`); supports optional `ca_file` (PEM CA bundle) |
+| `[llm]` | `gpt-4o-mini` | Powers KG extraction on `verify_task` and agentic paper generation (`/paper`); supports `max_input_tokens` (default `128000`, `0` = unlimited), `max_output_tokens` (default `8192`; `context_length = max_input_tokens + max_output_tokens`), and optional `ca_file` (PEM CA bundle) |
 | `[embeddings]` | `text-embedding-3-small` | Powers ChromaDB indexing & search. **`api_key` and `ca_file` automatically fall back to `[llm]` if empty.** |
 | `[podman].timeout` | `120` | Container execution timeout (seconds) |
 | `[podman].run_flags` | `[]` | Extra Podman flags (`--network=none`, `--memory=512m`, `--cpus=1` are added by default unless overridden) |
@@ -97,7 +97,7 @@ Sample: [`configs/orchestrator.toml`](../configs/orchestrator.toml).
 | `max_decomposition_depth` | `10` | Max DAG depth from root tasks |
 | `allow_early_stop` | `true` | Allow early stopping once verified findings answer the question |
 | `[difficulty]` | `easy=55, medium=30, hard=15` | Target difficulty mix across the full plan |
-| `[llm]` | `gpt-4o-mini` | Model for decomposition, expansion, vetting, verification, rewriting, and reports (verified at startup via `ping`; exits with error if missing or unreachable) |
+| `[llm]` | `gpt-4o-mini` | Model for decomposition, expansion, vetting, verification, rewriting, and reports (`timeout` also controls the per-judgement verifier deadline; supports `max_input_tokens`, `max_output_tokens`, `context_length = max_input_tokens + max_output_tokens`, `ca_file`; verified at startup via `ping`) |
 | `[prompts]` | `dir = "prompts"` | Prompt override directory (`prompts/agents/`, `prompts/orchestrator/`, `prompts/paper/`, `prompts/kg/`) plus `base_system_prompt`, `base_system_prompt_file`, `append_system_prompt`, `append_system_prompt_file` |
 | `[skills]` | `dir = "skills"` | Skill directory (`skills/<name>/SKILL.md` with required YAML `name` + `description` frontmatter), `global_skills = [...]`, `disabled_skills = [...]`. Paths resolve relative to `orchestrator.toml`'s directory (or use an absolute path). |
 | `[tools.<name>]` | *(none)* | Custom tools (`type = "builtin" \| "http" \| "mcp"`), published automatically to the daemon for all workers. For `type = "mcp"`, supports Streamable HTTP (`url`, `headers`, `ca_file`) or stdio (`command`, `args`, `env`), `description`, `allowed_types`, `include_tools`, `exclude_tools`. |
