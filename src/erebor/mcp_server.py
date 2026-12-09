@@ -551,6 +551,25 @@ class EreborServer:
             rs = self.store.set_steering(awaiting=awaiting_steering, consume_expand=consume_expand)
             return json.dumps({"ok": True, "awaiting_steering": rs.awaiting_steering, "expand_request": rs.expand_request})
 
+        @s.tool(name="get_pending_orchestrator_messages", description="Orchestrator: list pending human Q&A or direction-spawn messages.")
+        def get_pending_orchestrator_messages(limit: int = 10) -> str:
+            return json.dumps(self.store.get_orchestrator_messages(status="pending", limit=limit))
+
+        @s.tool(name="reply_orchestrator_message", description="Orchestrator: record reply and optional created task IDs for a human message.")
+        def reply_orchestrator_message(
+            message_id: int,
+            response: str,
+            status: str = "answered",
+            tasks_created: list[int] | None = None,
+        ) -> str:
+            msg = self.store.answer_orchestrator_message(
+                message_id,
+                response,
+                status=status,
+                tasks_created=tasks_created,
+            )
+            return json.dumps({"ok": msg is not None, "message": msg})
+
         @s.tool(name="end_erebor", description="End Erebor run.")
         def end_erebor(reason: str = "ended") -> str:
             rs = self.store.get_run()
@@ -644,6 +663,7 @@ class EreborServer:
                     "has_paper": bool(rs.final_paper),
                     "awaiting_steering": bool(rs.awaiting_steering),
                     "expand_request": int(rs.expand_request or 0),
+                    "steering_direction": rs.steering_direction or "",
                 }
             )
 

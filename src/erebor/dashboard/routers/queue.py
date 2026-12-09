@@ -170,6 +170,7 @@ def build_queue_router(ctx: DashboardContext) -> APIRouter:
             else "ready" if state == "queued" and ready_only
             else "blocked" if state == "queued" and blocked_only
             else "inqueue" if state == "queued"
+            else "awaiting" if state == "completed"
             else state
         )
 
@@ -184,7 +185,7 @@ def build_queue_router(ctx: DashboardContext) -> APIRouter:
                     qs["agent_type"] = agent_type
                 if q.strip() and "q" not in qs:
                     qs["q"] = q.strip()
-            return ("?" + urlencode(qs)) if qs else ""
+            return ("/?" + urlencode(qs)) if qs else "/"
 
         stat_defs = [
             ("all", "All", {}, len(all_tasks), "ok", "All tasks in the database across every state."),

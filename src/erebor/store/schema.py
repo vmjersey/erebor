@@ -131,6 +131,17 @@ CREATE TABLE IF NOT EXISTS kg_edges (
 CREATE INDEX IF NOT EXISTS idx_kg_edges_src ON kg_edges(src_id);
 CREATE INDEX IF NOT EXISTS idx_kg_edges_dst ON kg_edges(dst_id);
 CREATE INDEX IF NOT EXISTS idx_kg_edges_task ON kg_edges(source_task_id);
+CREATE TABLE IF NOT EXISTS orchestrator_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'question',
+    prompt TEXT NOT NULL,
+    response TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    tasks_created TEXT NOT NULL DEFAULT '[]',
+    answered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_orch_msg_status ON orchestrator_messages(status);
 """
 
 _TASK_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (

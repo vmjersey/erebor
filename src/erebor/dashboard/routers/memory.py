@@ -9,7 +9,7 @@ from urllib.parse import quote_plus
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse, Response
 
-from ...store.kg import KG_NODE_KINDS
+from ...store.kg import KG_NODE_KINDS, KG_RELATIONS
 from ..context import DashboardContext
 from ..rendering import (
     _agent_chip,
@@ -95,16 +95,65 @@ def build_memory_router(ctx: DashboardContext) -> APIRouter:
         )
 
     @router.get("/memory/kg/api")
-    def memory_kg_api(q: str = "", kind: str = "", limit: int = 30) -> Response:
-        return _no_store_json(store.query_kg(query=q, kind=kind, limit=limit))
+    def memory_kg_api(
+        q: str = "",
+        kind: str = "",
+        src_kind: str = "",
+        relation: str = "",
+        dst_kind: str = "",
+        limit: int = 30,
+    ) -> Response:
+        return _no_store_json(
+            store.query_kg(
+                query=q,
+                kind=kind,
+                src_kind=src_kind,
+                relation=relation,
+                dst_kind=dst_kind,
+                limit=limit,
+            )
+        )
 
     @router.get("/memory/kg/graph")
-    def memory_kg_graph(q: str = "", kind: str = "", limit: int = 140) -> Response:
-        return _no_store_json(store.get_kg_graph(query=q, kind=kind, limit=limit))
+    def memory_kg_graph(
+        q: str = "",
+        kind: str = "",
+        src_kind: str = "",
+        relation: str = "",
+        dst_kind: str = "",
+        limit: int = 140,
+    ) -> Response:
+        return _no_store_json(
+            store.get_kg_graph(
+                query=q,
+                kind=kind,
+                src_kind=src_kind,
+                relation=relation,
+                dst_kind=dst_kind,
+                limit=limit,
+            )
+        )
 
-    def _render_kg_tab(q: str, kind: str, kg_st: dict[str, Any], tab_bar: str) -> str:
-        kg_res = store.query_kg(query=q, kind=kind, limit=50)
+    def _render_kg_tab(
+        q: str,
+        kind: str,
+        kg_st: dict[str, Any],
+        tab_bar: str,
+        *,
+        src_kind: str = "",
+        relation: str = "",
+        dst_kind: str = "",
+    ) -> str:
+        kg_res = store.query_kg(
+            query=q,
+            kind=kind,
+            src_kind=src_kind,
+            relation=relation,
+            dst_kind=dst_kind,
+            limit=50,
+        )
         by_kind = kg_st.get("by_kind") or {}
+        by_rel = kg_st.get("by_relation") or {}
         kind_summary = " &middot; ".join(
             f"{k_name}: {by_kind.get(k_name, 0)}" for k_name in KG_NODE_KINDS if by_kind.get(k_name, 0)
         ) or "populated automatically as tasks are verified"
@@ -122,16 +171,32 @@ def build_memory_router(ctx: DashboardContext) -> APIRouter:
             f"<small>{by_kind.get('Algorithm', 0)} algorithms · {by_kind.get('Citation', 0)} citations</small></div>"
             f"</div>"
         )
-        kind_opts = "".join(
-            f"<option value='{k_name}'{' selected' if k_name.lower() == (kind or '').lower() else ''}>{k_name} ({by_kind.get(k_name, 0)})</option>"
+        src_kind_opts = "".join(
+            f"<option value='{k_name}'{' selected' if k_name.lower() == (src_kind or '').lower() else ''}>{k_name} ({by_kind.get(k_name, 0)})</option>"
             for k_name in KG_NODE_KINDS
         )
-        clear_kg = " <a href='/memory?tab=graph' class='sw-btn'>Clear</a>" if (q.strip() or kind) else ""
+        dst_kind_opts = "".join(
+            f"<option value='{k_name}'{' selected' if k_name.lower() == (dst_kind or '').lower() else ''}>{k_name} ({by_kind.get(k_name, 0)})</option>"
+            for k_name in KG_NODE_KINDS
+        )
+        rel_opts = "".join(
+            f"<option value='{r_name}'{' selected' if r_name.upper() == (relation or '').upper() else ''}>{r_name} ({by_rel.get(r_name, 0)})</option>"
+            for r_name in KG_RELATIONS
+        )
+        has_kg_filter = any((q.strip(), kind, src_kind, relation, dst_kind))
+        clear_kg = " <a href='/memory?tab=graph' class='sw-btn'>Clear</a>" if has_kg_filter else ""
         kg_search = (
             f"<div class='sw-card'><form class='sw-fields' method='get' action='/memory'>"
             f"<input type='hidden' name='tab' value='graph'>"
-            f"<input type='search' name='q' value='{_escape(q)}' placeholder='Filter entities by symbol, theorem, algorithm, or summary...' style='flex:1; min-width:260px'>"
-            f"<label>Kind:</label><select name='kind'><option value=''>all</option>{kind_opts}</select>"
+            f"<input type='search' name='q' value='{_escape(q)}' placeholder='Filter entities by symbol, theorem, algorithm, or summary...' style='flex:1; min-width:220px'>"
+            f"<select name='src_kind' aria-label='Source entity type' title='Source entity type (arrow tail)'>"
+            f"<option value=''>From: Any entity</option>{src_kind_opts}</select>"
+            f"<span class='dim' style='font-weight:700; user-select:none'>&mdash;</span>"
+            f"<select name='relation' aria-label='Relationship type' title='Relationship type'>"
+            f"<option value=''>Relation: Any ({kg_st['edges']})</option>{rel_opts}</select>"
+            f"<span class='dim' style='font-weight:700; user-select:none'>&rarr;</span>"
+            f"<select name='dst_kind' aria-label='Target entity type' title='Target entity type (arrow head)'>"
+            f"<option value=''>To: Any entity</option>{dst_kind_opts}</select>"
             f"<button class='sw-btn sw-btn-primary'>Filter</button>{clear_kg}</form></div>"
         )
         entity_cards: list[str] = []
@@ -174,7 +239,10 @@ def build_memory_router(ctx: DashboardContext) -> APIRouter:
             if entity_cards
             else "<div class='sw-card'><p class='sw-empty'>No matching knowledge graph entities yet. Entities are extracted automatically whenever tasks pass orchestrator verification.</p></div>"
         )
-        graph_qs = f"q={quote_plus(q)}&kind={quote_plus(kind)}&limit=140"
+        graph_qs = (
+            f"q={quote_plus(q)}&kind={quote_plus(kind)}"
+            f"&src_kind={quote_plus(src_kind)}&relation={quote_plus(relation)}&dst_kind={quote_plus(dst_kind)}&limit=140"
+        )
         kind_colors_js = json.dumps(_KG_CANVAS_COLORS)
         legend_pills = "".join(
             f"<button type='button' class='sw-kg-pill' data-kg-kind='{k_name}'>"
@@ -637,6 +705,9 @@ def build_memory_router(ctx: DashboardContext) -> APIRouter:
         agent_type: str = "",
         max_distance: str = "",
         kind: str = "",
+        src_kind: str = "",
+        relation: str = "",
+        dst_kind: str = "",
     ) -> str:
         active_tab = "graph" if (tab or "").strip().lower() == "graph" else "semantic"
         tab_bar = (
@@ -647,7 +718,15 @@ def build_memory_router(ctx: DashboardContext) -> APIRouter:
             f"</div>"
         )
         if active_tab == "graph":
-            return _render_kg_tab(q, kind, store.kg_stats(), tab_bar)
+            return _render_kg_tab(
+                q,
+                kind,
+                store.kg_stats(),
+                tab_bar,
+                src_kind=src_kind,
+                relation=relation,
+                dst_kind=dst_kind,
+            )
         return _render_semantic_tab(q, k, agent_type, max_distance, tab_bar)
 
     return router

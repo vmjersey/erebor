@@ -1575,6 +1575,62 @@ def test_background_verifier_runs_staggered_tasks_in_parallel_without_blocking_t
     asyncio.run(_go())
 
 
+def test_orchestrator_handles_human_direction_and_qa_messages(server_env):
+    url = f"http://127.0.0.1:{server_env['port']}/mcp"
+    store = server_env["store"]
+    _arm_running(store, question="How do we optimize A*?")
+    store.add_task("Existing verified baseline", "desc", "research", 10, "verified", "o")
+    store.set_steering_direction("Focus on JPS comparison")
+    m_q = store.add_orchestrator_message("How many tasks are verified?", kind="question")
+    m_d = store.add_orchestrator_message("Add a JPS benchmark task", kind="direction")
+
+    orch = Orchestrator(EreborConfig())
+    orch.url = url
+    orch._decomposed_question = "How do we optimize A*?"
+
+    seen_prompts: list[str] = []
+
+    class FakeLLM:
+        last_from_reasoning = False
+
+        def chat(self, messages, **_kw):
+            user_text = messages[-1]["content"]
+            seen_prompts.append(user_text)
+            if "NEW HUMAN DIRECTION:" in user_text:
+                return (
+                    "Creating a benchmark task against JPS.\n"
+                    "NEW_TASKS:\n"
+                    "code | medium | Benchmark JPS vs A* | Run JPS and A* on 64x64 grids. | depends_on: none\n"
+                )
+            return "Currently 1 task is verified (Existing verified baseline)."
+
+    orch.llm = FakeLLM()  # type: ignore[assignment]
+
+    async def _go():
+        async with EreborClient(url).connect() as c:
+            await orch._tick(c)
+
+    asyncio.run(_go())
+
+    # Active steering direction was synced from erebor://run
+    assert orch._steering_direction == "Focus on JPS comparison"
+    assert any("Focus on JPS comparison" in p for p in seen_prompts)
+
+    # Both messages answered; direction message created a queued task
+    by_id = {m["id"]: m for m in store.get_orchestrator_messages()}
+    assert by_id[m_q["id"]]["status"] == "answered"
+    assert "1 task is verified" in by_id[m_q["id"]]["response"]
+    assert by_id[m_q["id"]]["tasks_created"] == []
+
+    assert by_id[m_d["id"]]["status"] == "answered"
+    assert len(by_id[m_d["id"]]["tasks_created"]) == 1
+    new_tid = by_id[m_d["id"]]["tasks_created"][0]
+    new_task = store.get_task(new_tid)
+    assert new_task.title == "Benchmark JPS vs A*"
+    assert new_task.state == "queued"
+
+
+
 
 
 

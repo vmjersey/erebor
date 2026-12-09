@@ -92,6 +92,7 @@ class Orchestrator:
         self._in_flight_verifications: dict[int, asyncio.Task[None]] = {}
         self._decomposed_question = ""
         self.question = ""
+        self._steering_direction = ""
         self._warned_no_agents = False
         self._completion_asked = False
         self._expansion_stopped = False
@@ -285,6 +286,13 @@ class Orchestrator:
             return ""
         return format_kg_payload(data, compact=True, max_chars=1800, max_edges_per_node=3, limit=limit)
 
+    def _direction_block(self) -> str:
+        """Format the active human steering direction (if any) for orchestrator prompts."""
+        d = (self._steering_direction or "").strip()
+        if not d:
+            return ""
+        return f"\n\nHUMAN STEERING DIRECTION (follow and prioritize this guidance):\n{d}"
+
     async def _verify(self, task: dict, kg_context: str = "") -> tuple[str, str]:
         """Judge a completed task. Returns (verdict, message) where verdict in verified|requeue|newtask."""
         result = task.get("result") or ""
@@ -326,7 +334,7 @@ class Orchestrator:
                                 "content": (
                                     f"AGENT TYPE: {atype} (attempt #{attempt})\n"
                                     f"DESCRIPTION:\n{task['description']}\n\n"
-                                    f"RESULT:\n{shown}{exec_block}{kg_block}"
+                                    f"RESULT:\n{shown}{exec_block}{kg_block}{self._direction_block()}"
                                 ),
                             },
                         ]
@@ -670,10 +678,151 @@ class Orchestrator:
         except Exception as exc:  # noqa: BLE001
             log.debug("expired-lease reclaim skipped: %s", exc)
 
+    async def _build_swarm_status_snapshot(self, c: EreborClient, run: dict, tasks: list) -> str:
+        """Build a concise, factual snapshot of the current swarm state for human Q&A / direction."""
+        by_state: dict[str, int] = {}
+        by_diff: dict[str, int] = {}
+        for t in tasks:
+            st = str(t.get("state") or "unknown")
+            by_state[st] = by_state.get(st, 0) + 1
+            if st != "removed":
+                d = normalize_difficulty(t.get("difficulty"))
+                by_diff[d] = by_diff.get(d, 0) + 1
+        lines = [
+            f"Research Question: {run.get('question') or self.question or '(none)'}",
+            f"Run Status: {run.get('status') or 'unknown'} (awaiting_steering={bool(run.get('awaiting_steering'))})",
+            f"Active Steering Direction: {self._steering_direction or '(none)'}",
+            f"Total Tasks: {len(tasks)} | By State: {by_state} | By Difficulty (non-removed): {by_diff}",
+        ]
+        try:
+            usage = _loads(await c.resource("erebor://usage")) or {}
+            lines.append(
+                f"Usage: tokens_in={int(usage.get('tokens_in') or 0):,}, "
+                f"tokens_out={int(usage.get('tokens_out') or 0):,}, "
+                f"cost=${float(usage.get('cost') or 0.0):.4f}"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            agents = _loads(await c.resource("erebor://agents")) or []
+            workers = [a for a in agents if a.get("agent_type") != "orchestrator"]
+            working = sum(1 for a in workers if a.get("status") == "working")
+            lines.append(f"Workers: {len(workers)} registered ({working} working, {len(workers) - working} idle)")
+        except Exception:  # noqa: BLE001
+            pass
+        running = [t for t in tasks if t.get("state") == "running"][:8]
+        if running:
+            lines.append("Currently Running: " + "; ".join(f"#{t['id']} [{t.get('required_agent_type')}/{t.get('difficulty')}] {t.get('title')}" for t in running))
+        completed = [t for t in tasks if t.get("state") == "completed"][:8]
+        if completed:
+            lines.append("Awaiting Verification: " + "; ".join(f"#{t['id']} {t.get('title')}" for t in completed))
+        recent_verified = sorted([t for t in tasks if t.get("state") == "verified"], key=lambda x: int(x.get("id") or 0), reverse=True)[:12]
+        if recent_verified:
+            lines.append("Recent Verified Tasks: " + "; ".join(f"#{t['id']} [{t.get('required_agent_type')}] {t.get('title')}" for t in recent_verified))
+        recent_failed = sorted([t for t in tasks if t.get("state") == "failed"], key=lambda x: int(x.get("id") or 0), reverse=True)[:8]
+        if recent_failed:
+            lines.append("Recent Failed Tasks: " + "; ".join(f"#{t['id']} (requeues={t.get('requeue_count', 0)}) {t.get('title')}" for t in recent_failed))
+        kg_ctx = await self._kg_context_for(c, query="", limit=12)
+        if kg_ctx:
+            lines.append(f"Knowledge Graph Snapshot:\n{kg_ctx}")
+        roles_block = self._configured_roles_block()
+        if roles_block:
+            lines.append(roles_block)
+        return "\n".join(lines)
+
+    async def _handle_orchestrator_messages(self, c: EreborClient, run: dict, tasks: list) -> None:
+        """Process pending human Q&A messages and direction-spawn requests from the `/orchestrator` tab."""
+        try:
+            pending = _loads(await c.tool("get_pending_orchestrator_messages", limit=5)) or []
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(pending, list) or not pending:
+            return
+        snapshot = await self._build_swarm_status_snapshot(c, run, tasks)
+        for msg in pending:
+            mid = msg.get("id")
+            if mid is None:
+                continue
+            kind = str(msg.get("kind") or "question").strip().lower()
+            prompt = str(msg.get("prompt") or "").strip()
+            await self._hb(c, "answering", f"handling human {kind} #{mid}", prompt[:120])
+            created_ids: list[int] = []
+            try:
+                if not self.llm:
+                    reply = f"(No orchestrator LLM configured)\n\n{snapshot}"
+                elif kind == "direction":
+                    sys_prompt = (
+                        "You are the Erebor Research Orchestrator. The human operator has provided a new "
+                        "steering direction and requested concrete new tasks to enact it.\n"
+                        "Respond with:\n"
+                        "1. A concise 1-3 sentence summary of how you are enacting this direction.\n"
+                        "2. A line containing exactly `NEW_TASKS:` followed by 1 to 6 pipe-delimited tasks:\n"
+                        "   TYPE | DIFFICULTY | TITLE | description | depends_on: none\n"
+                        "   (TYPE must be one of the configured agent types; DIFFICULTY is easy, medium, or hard.)"
+                    )
+                    raw = await self._judge_chat(
+                        sys_prompt,
+                        f"SWARM STATE:\n{snapshot}\n\nNEW HUMAN DIRECTION:\n{prompt}",
+                    )
+                    reply, task_part = (raw.split("NEW_TASKS:", 1) + [""])[:2] if "NEW_TASKS:" in raw else (raw, raw)
+                    items = self._parse_decomposition(task_part, allowed_types=self._effective_agent_types())[:6]
+                    if items:
+                        created_ids = await self._create_batch(c, items, parent=None)
+                    reply = reply.strip() or (
+                        f"Created {len(created_ids)} task(s) from your direction." if created_ids else raw.strip()
+                    )
+                else:
+                    sys_prompt = (
+                        "You are the Erebor Research Orchestrator answering a human operator's question or "
+                        "instruction about the current research swarm.\n"
+                        "- Ground every factual claim (task #IDs, counts, spend, status, KG entities) strictly in SWARM STATE.\n"
+                        "- Be concise, direct, and actionable.\n"
+                        "- ONLY if the operator explicitly asks you to create/add/queue new tasks, append a line "
+                        "`NEW_TASKS:` followed by 1-5 pipe-delimited tasks:\n"
+                        "  TYPE | DIFFICULTY | TITLE | description | depends_on: none\n"
+                        "- Otherwise do NOT output `NEW_TASKS:`."
+                    )
+                    raw = await self._judge_chat(
+                        sys_prompt,
+                        f"SWARM STATE:\n{snapshot}\n\nHUMAN MESSAGE:\n{prompt}",
+                    )
+                    if "NEW_TASKS:" in raw:
+                        reply_part, task_part = raw.split("NEW_TASKS:", 1)
+                        items = self._parse_decomposition(task_part, allowed_types=self._effective_agent_types())[:5]
+                        if items:
+                            created_ids = await self._create_batch(c, items, parent=None)
+                        reply = reply_part.strip() or f"Created {len(created_ids)} task(s)."
+                    else:
+                        reply = raw.strip()
+                await c.tool(
+                    "reply_orchestrator_message",
+                    message_id=int(mid),
+                    response=reply,
+                    status="answered",
+                    tasks_created=created_ids,
+                )
+                note = f" (created tasks {created_ids})" if created_ids else ""
+                console(f"human {kind} #{mid}: answered{note}")
+                log.info("answered human %s #%s%s", kind, mid, note)
+            except Exception as exc:  # noqa: BLE001
+                err_text = f"Error handling {kind}: {type(exc).__name__}: {exc}"
+                log.warning("failed human %s #%s: %s", kind, mid, exc)
+                try:
+                    await c.tool(
+                        "reply_orchestrator_message",
+                        message_id=int(mid),
+                        response=err_text,
+                        status="error",
+                        tasks_created=[],
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
     async def _tick(self, c: EreborClient, *, background_verify: bool = False) -> None:
         tasks = _loads(await c.resource("erebor://tasks")) or []
         run = _loads(await c.resource("erebor://run")) or {}
         self.question = run.get("question", self.question)
+        self._steering_direction = str(run.get("steering_direction") or "").strip()
 
         # Keep _seen_proposed / _seen_completed bounded to tasks still in those states,
         # so an externally requeued task is verified again when it completes.
@@ -682,6 +831,7 @@ class Orchestrator:
         self._given_up &= {t["id"] for t in tasks if t["state"] == "failed"}
 
         self._log_tick_summary(run, tasks)
+        await self._handle_orchestrator_messages(c, run, tasks)
         if await self._check_stop_or_budget(c, run):
             return
 
@@ -913,6 +1063,8 @@ class Orchestrator:
         roles_block = self._configured_roles_block()
         if roles_block:
             lines.append(roles_block)
+        if self._steering_direction:
+            lines.append(self._direction_block().strip())
         lines.append(f"Produce up to {per_call} dependent sub-tasks in the required format.")
         answer = await self._judge(
             lambda: llm.chat(
@@ -988,7 +1140,7 @@ class Orchestrator:
             if parents:
                 await c.tool("add_dependencies", task_id=tid, parent_ids=sorted(parents))
 
-    async def _create_batch(self, c: EreborClient, items: list, parent: int | None) -> None:
+    async def _create_batch(self, c: EreborClient, items: list, parent: int | None) -> list[int]:
         """Create a batch of tasks (directly queued) and wire depends_on (intra-batch #k refs + parent)."""
         created: list[int | None] = []
         for item in items:
@@ -1004,6 +1156,7 @@ class Orchestrator:
             info = _loads(res) or {}
             created.append((info.get("task") or {}).get("id"))
         await self._wire_batch_dependencies(c, created, items, extra_parent=parent)
+        return [int(tid) for tid in created if tid is not None]
 
     async def _decompose_question(self, question: str) -> list[tuple[str, str, str, set[int], str]]:
         """Return a list of (title, description, agent_type, depends_on_refs, difficulty) sub-tasks."""
@@ -1027,6 +1180,7 @@ class Orchestrator:
                     f"Overall difficulty target across {plan_scope}: "
                     f"~{tgt.get('easy', 55)}% easy, "
                     f"~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard."
+                    f"{self._direction_block()}"
                 ),
             )
             if not getattr(llm, "last_from_reasoning", False):

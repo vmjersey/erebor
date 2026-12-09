@@ -168,6 +168,7 @@ class RunState:
     started_at: str | None = None
     awaiting_steering: bool = False
     expand_request: int = 0
+    steering_direction: str = ""
 
 
 class TaskStore:
@@ -218,6 +219,7 @@ class TaskStore:
                 "started_at": state.started_at or "",
                 "awaiting_steering": "1" if state.awaiting_steering else "0",
                 "expand_request": str(max(0, int(state.expand_request or 0))),
+                "steering_direction": state.steering_direction or "",
             }
             for k, v in data.items():
                 self._conn.execute(
@@ -241,7 +243,95 @@ class TaskStore:
             started_at=rows.get("started_at") or None,
             awaiting_steering=rows.get("awaiting_steering") == "1",
             expand_request=exp_req,
+            steering_direction=rows.get("steering_direction", "") or "",
         )
+
+    def set_steering_direction(self, direction: str) -> RunState:
+        """Persist human steering direction injected into future orchestrator prompts."""
+        clean = (direction or "").strip()
+        with self._lock:
+            rs = self.get_run()
+            rs.steering_direction = clean
+            self.set_run(rs)
+            return rs
+
+    def add_orchestrator_message(self, prompt: str, kind: str = "question") -> dict[str, Any]:
+        """Enqueue a human question or direction-spawn request for the orchestrator."""
+        clean = (prompt or "").strip()
+        if not clean:
+            raise ValueError("prompt cannot be empty")
+        k = "direction" if (kind or "").strip().lower() == "direction" else "question"
+        now = _now()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO orchestrator_messages(ts, kind, prompt, response, status, tasks_created, answered_at) "
+                "VALUES(?, ?, ?, '', 'pending', '[]', NULL)",
+                (now, k, clean),
+            )
+            mid = int(cur.lastrowid)
+            row = self._conn.execute("SELECT * FROM orchestrator_messages WHERE id=?", (mid,)).fetchone()
+        return self._row_to_orch_msg(row)
+
+    def get_orchestrator_messages(self, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        lim = max(1, min(200, int(limit or 50)))
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    "SELECT * FROM orchestrator_messages WHERE status=? ORDER BY id ASC LIMIT ?",
+                    (status, lim),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM orchestrator_messages ORDER BY id DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+                rows = list(reversed(rows))
+        return [self._row_to_orch_msg(r) for r in rows]
+
+    def answer_orchestrator_message(
+        self,
+        message_id: int,
+        response: str,
+        *,
+        status: str = "answered",
+        tasks_created: list[int] | None = None,
+    ) -> dict[str, Any] | None:
+        st = status if status in ("answered", "error", "pending") else "answered"
+        tids = [int(t) for t in (tasks_created or [])]
+        now = _now()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE orchestrator_messages SET response=?, status=?, tasks_created=?, answered_at=? WHERE id=?",
+                (str(response or ""), st, json.dumps(tids), now, int(message_id)),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute("SELECT * FROM orchestrator_messages WHERE id=?", (int(message_id),)).fetchone()
+        return self._row_to_orch_msg(row)
+
+    def clear_orchestrator_messages(self) -> int:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM orchestrator_messages")
+            return int(cur.rowcount or 0)
+
+    @staticmethod
+    def _row_to_orch_msg(r: sqlite3.Row) -> dict[str, Any]:
+        try:
+            tids = json.loads(r["tasks_created"] or "[]")
+            if not isinstance(tids, list):
+                tids = []
+        except (TypeError, ValueError):
+            tids = []
+        return {
+            "id": int(r["id"]),
+            "ts": r["ts"],
+            "kind": r["kind"],
+            "prompt": r["prompt"],
+            "response": r["response"] or "",
+            "status": r["status"],
+            "tasks_created": [int(x) for x in tids if str(x).isdigit()],
+            "answered_at": r["answered_at"],
+        }
 
     def request_expansion(self, count: int) -> RunState:
         """Queue a human-steered request for the orchestrator to generate `count` additional tasks."""
@@ -1424,11 +1514,39 @@ class TaskStore:
         kind: str = "",
         task_id: int | None = None,
         limit: int = 25,
+        *,
+        src_kind: str = "",
+        relation: str = "",
+        dst_kind: str = "",
     ) -> dict[str, Any]:
-        return self._kg.query(query=query, kind=kind, task_id=task_id, limit=limit)
+        return self._kg.query(
+            query=query,
+            kind=kind,
+            task_id=task_id,
+            limit=limit,
+            src_kind=src_kind,
+            relation=relation,
+            dst_kind=dst_kind,
+        )
 
-    def get_kg_graph(self, query: str = "", kind: str = "", limit: int = 140) -> dict[str, Any]:
-        return self._kg.get_graph(query=query, kind=kind, limit=limit)
+    def get_kg_graph(
+        self,
+        query: str = "",
+        kind: str = "",
+        limit: int = 140,
+        *,
+        src_kind: str = "",
+        relation: str = "",
+        dst_kind: str = "",
+    ) -> dict[str, Any]:
+        return self._kg.get_graph(
+            query=query,
+            kind=kind,
+            limit=limit,
+            src_kind=src_kind,
+            relation=relation,
+            dst_kind=dst_kind,
+        )
 
     @staticmethod
     def _row_to_task(r: sqlite3.Row) -> Task:

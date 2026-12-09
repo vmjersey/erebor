@@ -4,8 +4,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter
-from fastapi.responses import HTMLResponse, Response
+from fastapi import APIRouter, Form
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from ..context import DashboardContext
 from ..rendering import (
@@ -215,16 +215,120 @@ def build_agents_router(ctx: DashboardContext) -> APIRouter:
             "run": {
                 "status": run_state.status,
                 "question": run_state.question,
+                "steering_direction": run_state.steering_direction or "",
             },
+            "messages": store.get_orchestrator_messages(limit=30),
         }
+
+    def _render_qa_items(messages: list[dict[str, Any]]) -> str:
+        if not messages:
+            return "<div class='sw-empty'>No questions yet. Ask about queue progress, bottlenecks, findings, or tell the orchestrator to queue specific tasks.</div>"
+        blocks: list[str] = []
+        for m in messages:
+            tag = (
+                "<span class='pill state-queued'>Direction &rarr; Tasks</span>"
+                if m.get("kind") == "direction"
+                else "<span class='pill state-running'>Question</span>"
+            )
+            st = m.get("status") or "pending"
+            ts_short = _escape((m.get("ts") or "")[11:19])
+            if st == "pending":
+                ans_html = "<div class='dim' style='margin-top:.35rem'><em>Waiting for orchestrator to respond...</em></div>"
+            else:
+                cls = " bad" if st == "error" else ""
+                ans_html = (
+                    f"<div class='{cls.strip()}' style='margin-top:.35rem; white-space:pre-wrap'>"
+                    f"{_escape(m.get('response') or '(empty response)')}</div>"
+                )
+            tids = m.get("tasks_created") or []
+            tasks_html = ""
+            if tids:
+                links = " ".join(
+                    f"<a class='pill ok' href='/task/{int(tid)}'>#{int(tid)}</a>" for tid in tids
+                )
+                tasks_html = f"<div style='margin-top:.35rem'><b>Created tasks:</b> {links}</div>"
+            blocks.append(
+                f"<div style='padding:.6rem .75rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.5rem'>"
+                f"<div style='display:flex; justify-content:space-between; align-items:center; gap:.5rem'>"
+                f"<div>{tag} <b>{_escape(m.get('prompt') or '')}</b></div>"
+                f"<code class='dim'>{ts_short}</code></div>"
+                f"{ans_html}{tasks_html}</div>"
+            )
+        return "".join(blocks)
+
+    @router.post("/orchestrator/direction")
+    def orchestrator_set_direction(direction: str = Form(""), action: str = Form("save")) -> RedirectResponse:
+        act = (action or "save").strip().lower()
+        if act == "clear":
+            store.set_steering_direction("")
+        else:
+            store.set_steering_direction(direction)
+            if act == "spawn" and (direction or "").strip():
+                store.add_orchestrator_message(direction.strip(), kind="direction")
+        return RedirectResponse(url="/orchestrator", status_code=303)
+
+    @router.post("/orchestrator/ask")
+    def orchestrator_ask(prompt: str = Form("")) -> RedirectResponse:
+        clean = (prompt or "").strip()
+        if clean:
+            store.add_orchestrator_message(clean, kind="question")
+        return RedirectResponse(url="/orchestrator", status_code=303)
+
+    @router.post("/orchestrator/ask/clear")
+    def orchestrator_ask_clear() -> RedirectResponse:
+        store.clear_orchestrator_messages()
+        return RedirectResponse(url="/orchestrator", status_code=303)
 
     @router.get("/orchestrator", response_class=HTMLResponse)
     def orchestrator() -> str:
         summary = _orch_summary()
         a = summary["agent"]
+        cur_dir = summary["run"].get("steering_direction") or ""
+        messages = summary["messages"]
+
+        dir_pill = " <span class='pill ok'>active</span>" if cur_dir else ""
+        clear_dir_btn = (
+            " <button type='submit' name='action' value='clear' class='sw-btn'>Clear</button>"
+            if cur_dir
+            else ""
+        )
+        direction_card = (
+            f"<div class='sw-card'>"
+            f"<h3 style='margin-top:0'>Active Direction{dir_pill}</h3>"
+            f"<p class='dim' style='margin:.2rem 0 .6rem'>Persistent steering guidance injected into future decomposition, expansion, and verification prompts.</p>"
+            f"<form method='post' action='/orchestrator/direction'>"
+            f"<textarea name='direction' rows='3' style='width:100%; box-sizing:border-box; margin-bottom:.5rem' "
+            f"placeholder='e.g. Focus on bounded-density grids (p <= 0.25) and benchmark against Jump Point Search instead of more literature surveys...'>{_escape(cur_dir)}</textarea>"
+            f"<div class='sw-fields'>"
+            f"<button type='submit' name='action' value='save' class='sw-btn sw-btn-primary'>Save Direction</button>"
+            f"<button type='submit' name='action' value='spawn' class='sw-btn'>Save &amp; Create Tasks</button>"
+            f"{clear_dir_btn}"
+            f"</div></form></div>"
+        )
+
+        clear_qa_btn = (
+            "<form method='post' action='/orchestrator/ask/clear' style='display:inline'>"
+            "<button type='submit' class='sw-btn' style='font-size:.78rem'>Clear history</button></form>"
+            if messages
+            else ""
+        )
+        qa_card = (
+            f"<div class='sw-card'>"
+            f"<div style='display:flex; justify-content:space-between; align-items:center; gap:.5rem; margin-bottom:.5rem'>"
+            f"<h3 style='margin:0'>Ask About the Swarm</h3>{clear_qa_btn}</div>"
+            f"<div id='orch-qa' style='max-height:380px; overflow-y:auto; margin-bottom:.65rem'>{_render_qa_items(messages)}</div>"
+            f"<form class='sw-fields' method='post' action='/orchestrator/ask'>"
+            f"<input type='text' name='prompt' placeholder='Ask about current progress, bottlenecks, findings, or request new tasks...' style='flex:1; min-width:240px' required>"
+            f"<button type='submit' class='sw-btn sw-btn-primary'>Ask</button>"
+            f"</form></div>"
+        )
+
         if a is None:
-            body = "<div class='sw-card'><h1>Orchestrator</h1><p class='sw-empty'>No orchestrator has registered yet.</p></div>"
-            return _base_html("orchestrator") + body + _end_html()
+            status_card = (
+                "<div class='sw-card'><h1>Orchestrator</h1>"
+                "<p class='sw-empty'>No orchestrator has registered yet.</p></div>"
+            )
+            return _base_html("orchestrator") + status_card + direction_card + qa_card + _end_html()
 
         status = a["status"]
         pill = "<span class='pill ok'>active</span>" if status == "active" else "<span class='pill bad'>stuck</span>"
@@ -250,6 +354,7 @@ def build_agents_router(ctx: DashboardContext) -> APIRouter:
             f"<p><b>Current action:</b> {_escape(a.get('status_message') or '-')}</p>"
             f"<p><b>Run:</b> {_escape(summary['run']['status'])} &mdash; {_escape(summary['run']['question'] or '-')}</p>"
             f"{agent_meta}</div>"
+            f"{direction_card}{qa_card}"
             f"<div class='sw-card'><h3>Live activity log <small id='arch-live'></small></h3>"
             f"<div id='arch-log' class='view' style='max-height:480px'>{log_rows}</div></div>"
         ) + _end_html() + """
@@ -257,11 +362,35 @@ def build_agents_router(ctx: DashboardContext) -> APIRouter:
         function esc(s) {
           return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#x27;');
         }
+        function renderQa(msgs) {
+          if (!msgs || !msgs.length) {
+            return '<div class="sw-empty">No questions yet. Ask about queue progress, bottlenecks, findings, or tell the orchestrator to queue specific tasks.</div>';
+          }
+          return msgs.map(function(m){
+            var tag = m.kind === 'direction'
+              ? '<span class="pill state-queued">Direction &rarr; Tasks</span>'
+              : '<span class="pill state-running">Question</span>';
+            var ans = m.status === 'pending'
+              ? '<div class="dim" style="margin-top:.35rem"><em>Waiting for orchestrator to respond...</em></div>'
+              : '<div class="'+(m.status==='error'?'bad':'')+'" style="margin-top:.35rem; white-space:pre-wrap">'+esc(m.response||'(empty response)')+'</div>';
+            var tids = m.tasks_created || [];
+            var tasksHtml = tids.length
+              ? '<div style="margin-top:.35rem"><b>Created tasks:</b> ' + tids.map(function(id){ return '<a class="pill ok" href="/task/'+id+'">#'+id+'</a>'; }).join(' ') + '</div>'
+              : '';
+            return '<div style="padding:.6rem .75rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.5rem">'
+              + '<div style="display:flex; justify-content:space-between; align-items:center; gap:.5rem">'
+              + '<div>' + tag + ' <b>' + esc(m.prompt||'') + '</b></div>'
+              + '<code class="dim">' + esc((m.ts||'').slice(11,19)) + '</code></div>'
+              + ans + tasksHtml + '</div>';
+          }).join('');
+        }
         function refresh() {
           fetch('/orchestrator/api').then(r=>r.json()).then(d=>{
             var a = d.agent;
             var tag = document.getElementById('arch-live');
             var log = document.getElementById('arch-log');
+            var qa = document.getElementById('orch-qa');
+            if (qa && d.messages) qa.innerHTML = renderQa(d.messages);
             if (!a) { if(tag) tag.textContent='(unregistered)'; return; }
             var st = a.status==='active';
             document.querySelector('h1') && (document.querySelector('h1').outerHTML =
@@ -274,7 +403,7 @@ def build_agents_router(ctx: DashboardContext) -> APIRouter:
             if (tag) tag.textContent = (a.status_message||'');
           }).catch(function(){});
         }
-        setInterval(refresh, 5000);
+        setInterval(refresh, 3000);
         </script>
         """
 

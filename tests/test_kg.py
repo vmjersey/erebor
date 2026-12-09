@@ -76,7 +76,7 @@ def test_store_kg_crud_query_and_cleanup(tmp_path):
 
     # Cleanup on task requeue/fail removes task-sourced nodes and edges
     store.delete_kg_for_task(t1.id)
-    assert store.kg_stats() == {"nodes": 0, "edges": 0, "by_kind": {}}
+    assert store.kg_stats() == {"nodes": 0, "edges": 0, "by_kind": {}, "by_relation": {}}
 
 
 def test_extract_kg_from_task_llm_and_heuristic():
@@ -239,5 +239,47 @@ def test_format_kg_payload_compact_and_detailed():
     compact = format_kg_payload(payload, compact=True, max_edges_per_node=3)
     assert compact == "- [Theorem] Theorem 1: Main convergence bound [USES_SYMBOL->alpha]"
     assert format_kg_payload({"nodes": []}, compact=True) == ""
+
+
+def test_kg_directional_triple_filtering(tmp_path):
+    store = TaskStore(tmp_path / "triple_kg.db")
+    t1 = store.add_task("T1", "d", "research", 10, "verified", "o")
+    store.ingest_kg_payload(
+        t1.id,
+        {
+            "nodes": [
+                {"name": "Main Bound", "kind": "Theorem", "summary": "Convergence theorem"},
+                {"name": "alpha", "kind": "Symbol", "summary": "Learning rate"},
+                {"name": "FastSGD", "kind": "Algorithm", "summary": "Optimizer"},
+                {"name": "Standalone Note", "kind": "Assumption", "summary": "Isolated node"},
+            ],
+            "edges": [
+                {"src": "Main Bound", "src_kind": "Theorem", "relation": "USES_SYMBOL", "dst": "alpha", "dst_kind": "Symbol"},
+                {"src": "FastSGD", "src_kind": "Algorithm", "relation": "IMPLEMENTS", "dst": "Main Bound", "dst_kind": "Theorem"},
+            ],
+        },
+    )
+
+    st = store.kg_stats()
+    assert st["by_relation"] == {"USES_SYMBOL": 1, "IMPLEMENTS": 1}
+
+    # Forward direction matches participating nodes & matching edges only (excludes Standalone Note & FastSGD)
+    res_fwd = store.query_kg(src_kind="Theorem", relation="USES_SYMBOL", dst_kind="Symbol")
+    assert {n["name"] for n in res_fwd["nodes"]} == {"Main Bound", "alpha"}
+    main_node = next(n for n in res_fwd["nodes"] if n["name"] == "Main Bound")
+    assert len(main_node["outgoing"]) == 1 and main_node["outgoing"][0]["relation"] == "USES_SYMBOL"
+    assert main_node["incoming"] == []  # IMPLEMENTS edge excluded
+
+    # Reversed direction returns empty (directionality enforced)
+    res_rev = store.query_kg(src_kind="Symbol", relation="USES_SYMBOL", dst_kind="Theorem")
+    assert res_rev["count"] == 0
+    assert res_rev["nodes"] == []
+
+    # Graph endpoint returns only participating nodes and matching edges
+    g = store.get_kg_graph(relation="IMPLEMENTS")
+    assert {n["name"] for n in g["nodes"]} == {"FastSGD", "Main Bound"}
+    assert len(g["edges"]) == 1
+    assert g["edges"][0]["relation"] == "IMPLEMENTS"
+
 
 

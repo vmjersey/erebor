@@ -172,8 +172,10 @@ class KnowledgeGraphStore:
             n_nodes = int(self._conn.execute("SELECT COUNT(*) FROM kg_nodes").fetchone()[0])
             n_edges = int(self._conn.execute("SELECT COUNT(*) FROM kg_edges").fetchone()[0])
             rows = self._conn.execute("SELECT kind, COUNT(*) AS cnt FROM kg_nodes GROUP BY kind").fetchall()
+            rel_rows = self._conn.execute("SELECT relation, COUNT(*) AS cnt FROM kg_edges GROUP BY relation").fetchall()
         by_kind = {str(r["kind"]): int(r["cnt"]) for r in rows}
-        return {"nodes": n_nodes, "edges": n_edges, "by_kind": by_kind}
+        by_relation = {str(r["relation"]): int(r["cnt"]) for r in rel_rows}
+        return {"nodes": n_nodes, "edges": n_edges, "by_kind": by_kind, "by_relation": by_relation}
 
     @staticmethod
     def _build_query_filter(query: str, kind: str, task_id: int | None) -> tuple[str, list[Any], str, list[str]]:
@@ -258,15 +260,141 @@ class KnowledgeGraphStore:
             node["outgoing"] = out_map.get(node["id"], [])
             node["incoming"] = in_map.get(node["id"], [])
 
+    def _fetch_matching_triple_edges(
+        self,
+        *,
+        query: str = "",
+        src_kind: str = "",
+        relation: str = "",
+        dst_kind: str = "",
+        kind: str = "",
+        task_id: int | None = None,
+        limit: int = 600,
+    ) -> list[sqlite3.Row]:
+        """Fetch directed edges matching optional `(src_kind) --[relation]--> (dst_kind)` and text filters."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if (src_kind or "").strip():
+            clauses.append("LOWER(s.kind) = ?")
+            params.append(src_kind.strip().lower())
+        if (relation or "").strip():
+            clauses.append("UPPER(e.relation) = ?")
+            params.append(normalize_relation(relation))
+        if (dst_kind or "").strip():
+            clauses.append("LOWER(d.kind) = ?")
+            params.append(dst_kind.strip().lower())
+        if (kind or "").strip():
+            kl = kind.strip().lower()
+            clauses.append("(LOWER(s.kind) = ? OR LOWER(d.kind) = ?)")
+            params.extend([kl, kl])
+        if task_id is not None:
+            clauses.append("e.source_task_id = ?")
+            params.append(int(task_id))
+        q_clean = (query or "").strip().lower()
+        tokens = [tok for tok in q_clean.split() if len(tok) >= 2][:10] if q_clean else []
+        if q_clean and not tokens:
+            tokens = [q_clean]
+        if tokens:
+            or_clauses = []
+            for tok in tokens:
+                like = f"%{tok}%"
+                or_clauses.append(
+                    "(LOWER(s.name) LIKE ? OR LOWER(s.summary) LIKE ? "
+                    "OR LOWER(d.name) LIKE ? OR LOWER(d.summary) LIKE ? "
+                    "OR LOWER(e.detail) LIKE ?)"
+                )
+                params.extend([like, like, like, like, like])
+            clauses.append("(" + " OR ".join(or_clauses) + ")")
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        return self._conn.execute(
+            f"SELECT e.id, e.src_id, e.relation, e.dst_id, e.detail, e.source_task_id, "
+            f"s.name AS src_name, s.kind AS src_kind, d.name AS dst_name, d.kind AS dst_kind "
+            f"FROM kg_edges e "
+            f"JOIN kg_nodes s ON s.id = e.src_id "
+            f"JOIN kg_nodes d ON d.id = e.dst_id "
+            f"{where} "
+            f"ORDER BY e.id DESC LIMIT ?",
+            (*params, int(limit)),
+        ).fetchall()
+
     def query(
         self,
         query: str = "",
         kind: str = "",
         task_id: int | None = None,
         limit: int = 25,
+        *,
+        src_kind: str = "",
+        relation: str = "",
+        dst_kind: str = "",
     ) -> dict[str, Any]:
         """Query verified KG nodes with 1-hop incoming/outgoing typed edges attached."""
         lim = max(1, min(100, int(limit or 25)))
+        has_triple = bool((src_kind or "").strip() or (relation or "").strip() or (dst_kind or "").strip())
+        if has_triple:
+            with self._lock:
+                edge_rows = self._fetch_matching_triple_edges(
+                    query=query,
+                    src_kind=src_kind,
+                    relation=relation,
+                    dst_kind=dst_kind,
+                    kind=kind,
+                    task_id=task_id,
+                    limit=400,
+                )
+                part_ids: list[int] = []
+                seen_ids: set[int] = set()
+                for er in edge_rows:
+                    for nid in (int(er["src_id"]), int(er["dst_id"])):
+                        if nid not in seen_ids:
+                            seen_ids.add(nid)
+                            part_ids.append(nid)
+                if not part_ids:
+                    return {"stats": self.stats(), "count": 0, "nodes": []}
+                marks = _placeholders(len(part_ids))
+                node_rows = self._conn.execute(
+                    f"SELECT * FROM kg_nodes WHERE id IN ({marks}) ORDER BY updated_at DESC, id DESC",
+                    tuple(part_ids),
+                ).fetchall()
+                nodes = [self._row_to_node(r) for r in node_rows]
+                q_clean = (query or "").strip().lower()
+                tokens = [tok for tok in q_clean.split() if len(tok) >= 2][:10] if q_clean else []
+                if q_clean and not tokens:
+                    tokens = [q_clean]
+                if tokens:
+                    nodes = self._rank_nodes(nodes, q_clean, tokens, lim)
+                else:
+                    nodes = nodes[:lim]
+                kept_ids = {n["id"] for n in nodes}
+                out_map: dict[int, list[dict[str, Any]]] = {nid: [] for nid in kept_ids}
+                in_map: dict[int, list[dict[str, Any]]] = {nid: [] for nid in kept_ids}
+                for er in edge_rows:
+                    sid, did = int(er["src_id"]), int(er["dst_id"])
+                    if sid in out_map:
+                        out_map[sid].append(
+                            {
+                                "relation": er["relation"],
+                                "target": er["dst_name"],
+                                "target_kind": er["dst_kind"],
+                                "detail": er["detail"] or "",
+                                "task_id": er["source_task_id"],
+                            }
+                        )
+                    if did in in_map:
+                        in_map[did].append(
+                            {
+                                "relation": er["relation"],
+                                "source": er["src_name"],
+                                "source_kind": er["src_kind"],
+                                "detail": er["detail"] or "",
+                                "task_id": er["source_task_id"],
+                            }
+                        )
+                for node in nodes:
+                    node["outgoing"] = out_map.get(node["id"], [])
+                    node["incoming"] = in_map.get(node["id"], [])
+            return {"stats": self.stats(), "count": len(nodes), "nodes": nodes}
+
         where, params, q_clean, tokens = self._build_query_filter(query, kind, task_id)
         with self._lock:
             fetch_lim = max(lim * 4, 100) if tokens else lim
@@ -335,9 +463,61 @@ class KnowledgeGraphStore:
             for r in rows
         ]
 
-    def get_graph(self, query: str = "", kind: str = "", limit: int = 140) -> dict[str, Any]:
+    def get_graph(
+        self,
+        query: str = "",
+        kind: str = "",
+        limit: int = 140,
+        *,
+        src_kind: str = "",
+        relation: str = "",
+        dst_kind: str = "",
+    ) -> dict[str, Any]:
         """Return a graph payload (`nodes`, `edges`, `stats`) sized for interactive visualization."""
         lim = max(1, min(300, int(limit or 140)))
+        has_triple = bool((src_kind or "").strip() or (relation or "").strip() or (dst_kind or "").strip())
+        if has_triple:
+            with self._lock:
+                edge_rows = self._fetch_matching_triple_edges(
+                    query=query,
+                    src_kind=src_kind,
+                    relation=relation,
+                    dst_kind=dst_kind,
+                    kind=kind,
+                    limit=600,
+                )
+                part_ids = list({int(er["src_id"]) for er in edge_rows} | {int(er["dst_id"]) for er in edge_rows})
+                if not part_ids:
+                    return {"stats": self.stats(), "nodes": [], "edges": []}
+                deg_map: dict[int, int] = {}
+                for er in edge_rows:
+                    sid, did = int(er["src_id"]), int(er["dst_id"])
+                    deg_map[sid] = deg_map.get(sid, 0) + 1
+                    deg_map[did] = deg_map.get(did, 0) + 1
+                marks = _placeholders(len(part_ids))
+                node_rows = self._conn.execute(
+                    f"SELECT * FROM kg_nodes WHERE id IN ({marks})",
+                    tuple(part_ids),
+                ).fetchall()
+                nodes_all = [self._row_to_node(r) for r in node_rows]
+                nodes_all.sort(key=lambda x: (-deg_map.get(x["id"], 0), -x["id"]))
+                node_map = {n["id"]: n for n in nodes_all[:lim]}
+                edges = [
+                    {
+                        "id": int(r["id"]),
+                        "src_id": int(r["src_id"]),
+                        "dst_id": int(r["dst_id"]),
+                        "relation": r["relation"],
+                        "detail": r["detail"] or "",
+                        "source_task_id": r["source_task_id"],
+                    }
+                    for r in edge_rows
+                    if int(r["src_id"]) in node_map and int(r["dst_id"]) in node_map
+                ]
+            nodes_out = [{**n, "degree": deg_map.get(n["id"], 0)} for n in node_map.values()]
+            nodes_out.sort(key=lambda x: (-x["degree"], -x["id"]))
+            return {"stats": self.stats(), "nodes": nodes_out, "edges": edges}
+
         clauses: list[str] = []
         params: list[Any] = []
         if (kind or "").strip():

@@ -888,6 +888,122 @@ def test_analytics_skill_effectiveness_table(client):
     assert "$0.1000" in r.text
 
 
+def test_queue_summary_all_link_clears_active_filter(client):
+    tc, store = client
+    store.add_task("Alpha queued item", "d1", "research", 10, "queued", "o")
+    store.add_task("Beta verified item", "d2", "research", 10, "verified", "o")
+
+    r_filtered = tc.get("/?state=verified")
+    assert r_filtered.status_code == 200
+    assert "Beta verified item" in r_filtered.text
+    assert "Alpha queued item" not in r_filtered.text
+    # "All" tile must link to "/" (never empty href="", which preserves ?state=verified in browsers)
+    assert "href='/'" in r_filtered.text
+    assert "href=''" not in r_filtered.text
+
+    r_all = tc.get("/")
+    assert r_all.status_code == 200
+    assert "Alpha queued item" in r_all.text
+    assert "Beta verified item" in r_all.text
+
+
+def test_kg_directional_filter_bar_and_apis(client):
+    tc, store = client
+    t1 = store.add_task("T1", "d", "research", 10, "verified", "o")
+    store.ingest_kg_payload(
+        t1.id,
+        {
+            "nodes": [
+                {"name": "Thm A", "kind": "Theorem", "summary": "Proves stability"},
+                {"name": "Alg B", "kind": "Algorithm", "summary": "Implements Thm A"},
+                {"name": "Iso C", "kind": "Citation", "summary": "Unlinked citation"},
+            ],
+            "edges": [
+                {"src": "Alg B", "src_kind": "Algorithm", "relation": "IMPLEMENTS", "dst": "Thm A", "dst_kind": "Theorem"},
+            ],
+        },
+    )
+
+    # Filter bar renders both directional entity dropdowns (src_kind, dst_kind) and relation dropdown
+    r_page = tc.get("/memory?tab=graph")
+    assert r_page.status_code == 200
+    assert "name='src_kind'" in r_page.text
+    assert "name='relation'" in r_page.text
+    assert "name='dst_kind'" in r_page.text
+    assert "IMPLEMENTS (1)" in r_page.text
+    assert "PROVES (0)" in r_page.text
+
+    # Filtering by Algorithm --[IMPLEMENTS]--> Theorem shows Alg B & Thm A, hides unlinked Iso C
+    r_match = tc.get("/memory?tab=graph&src_kind=Algorithm&relation=IMPLEMENTS&dst_kind=Theorem")
+    assert r_match.status_code == 200
+    assert "Alg B" in r_match.text
+    assert "Thm A" in r_match.text
+    assert "Iso C" not in r_match.text
+    assert "src_kind=Algorithm&relation=IMPLEMENTS&dst_kind=Theorem" in r_match.text
+
+    # Reversed direction returns 0 nodes on both /memory/kg/api and /memory/kg/graph
+    api_rev = tc.get("/memory/kg/api?src_kind=Theorem&relation=IMPLEMENTS&dst_kind=Algorithm").json()
+    assert api_rev["count"] == 0
+    g_rev = tc.get("/memory/kg/graph?src_kind=Theorem&relation=IMPLEMENTS&dst_kind=Algorithm").json()
+    assert g_rev["nodes"] == []
+    assert g_rev["edges"] == []
+
+    # Forward direction on /memory/kg/graph returns matching subgraph only
+    g_fwd = tc.get("/memory/kg/graph?src_kind=Algorithm&relation=IMPLEMENTS&dst_kind=Theorem").json()
+    assert {n["name"] for n in g_fwd["nodes"]} == {"Alg B", "Thm A"}
+    assert len(g_fwd["edges"]) == 1
+
+
+def test_orchestrator_tab_direction_and_qa_boxes(client):
+    tc, store = client
+    store.register_agent("orchestrator", "orchestrator", uid="orch-uid-1")
+    store.orchestrator_heartbeat("orch-uid-1", "active", "orchestrator running")
+
+    r0 = tc.get("/orchestrator")
+    assert r0.status_code == 200
+    assert "Active Direction" in r0.text
+    assert "Ask About the Swarm" in r0.text
+
+    # Save Direction only (does not enqueue a direction-spawn message)
+    r_save = tc.post(
+        "/orchestrator/direction",
+        data={"direction": "Focus on bounded-density grids", "action": "save"},
+        follow_redirects=False,
+    )
+    assert r_save.status_code == 303
+    assert store.get_run().steering_direction == "Focus on bounded-density grids"
+    assert store.get_orchestrator_messages() == []
+
+    # Save & Create Tasks updates direction AND enqueues a pending direction message
+    r_spawn = tc.post(
+        "/orchestrator/direction",
+        data={"direction": "Benchmark against Jump Point Search", "action": "spawn"},
+        follow_redirects=False,
+    )
+    assert r_spawn.status_code == 303
+    assert store.get_run().steering_direction == "Benchmark against Jump Point Search"
+    msgs = store.get_orchestrator_messages()
+    assert len(msgs) == 1 and msgs[0]["kind"] == "direction" and msgs[0]["status"] == "pending"
+
+    # Ask About the Swarm enqueues a pending question message
+    r_ask = tc.post("/orchestrator/ask", data={"prompt": "What is blocking the queue?"}, follow_redirects=False)
+    assert r_ask.status_code == 303
+    api = tc.get("/orchestrator/api").json()
+    assert api["run"]["steering_direction"] == "Benchmark against Jump Point Search"
+    assert len(api["messages"]) == 2
+    assert api["messages"][1]["kind"] == "question"
+    assert api["messages"][1]["prompt"] == "What is blocking the queue?"
+
+    # Clear direction & clear Q&A history
+    tc.post("/orchestrator/direction", data={"direction": "", "action": "clear"}, follow_redirects=False)
+    assert store.get_run().steering_direction == ""
+    tc.post("/orchestrator/ask/clear", follow_redirects=False)
+    assert store.get_orchestrator_messages() == []
+
+
+
+
+
 
 
 
