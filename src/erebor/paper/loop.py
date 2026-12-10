@@ -151,7 +151,7 @@ class PaperAgentLoop:
         if not self.manuscript.title.strip():
             issues.append("Missing paper title (call `set_outline`).")
         if not self.manuscript.abstract.strip():
-            issues.append("Missing abstract (call `set_outline`).")
+            issues.append("Missing abstract (call `set_abstract` after all body sections and references are written).")
         if not self.manuscript.outline:
             issues.append("No outline defined (call `set_outline`).")
 
@@ -213,10 +213,31 @@ class PaperAgentLoop:
         if not self.manuscript.references:
             warnings.append("Bibliography is empty. Call `set_references` with verified sources.")
 
-        if rendered and "$$" not in rendered and "$" in rendered:
+        if rendered and "$$" not in rendered and "\\[" not in rendered and ("$" in rendered or "\\(" in rendered):
             warnings.append(
-                "Manuscript uses only inline math (`$...$`) with no display equations (`$$...$$`). "
+                "Manuscript uses only inline math with no display equations (`$$...$$`). "
                 "Format key theorems, definitions, recurrences, and bounds in display LaTeX blocks (`$$...$$`)."
+            )
+
+        if self.store is not None and hasattr(self.store, "kg_stats"):
+            try:
+                kg_edges = int((self.store.kg_stats() or {}).get("edges") or 0)
+            except Exception:  # noqa: BLE001
+                kg_edges = 0
+            if kg_edges > 20 and getattr(self._dispatcher, "_kg_query_count", 0) == 0:
+                warnings.append(
+                    f"Knowledge Graph has {kg_edges} typed edges but no `query_graph` / `find_graph_paths` calls "
+                    "were made yet. Run at least one targeted `query_graph(hops=2)` or `find_graph_paths` check to "
+                    "verify cross-branch formula links and contradiction propagation before finalizing."
+                )
+
+        coverage_gaps = self._find_coverage_gaps(rendered)
+        if coverage_gaps:
+            gap_ids = [g["id"] for g in coverage_gaps]
+            gap_list = "; ".join(f"[#{g['id']}] {g['title']}" for g in coverage_gaps)
+            warnings.append(
+                f"Potential coverage gaps — these verified findings were not read or matched in the draft: {gap_list}. "
+                f"Inspect via `read_task_results(task_ids={gap_ids})` during self-critique and incorporate any substantive results."
             )
 
         self.manuscript.audited = True
@@ -230,6 +251,41 @@ class PaperAgentLoop:
             "reference_count": len(self.manuscript.references),
             "total_chars": len(rendered),
         }
+
+    def _find_coverage_gaps(self, rendered: str, max_items: int = 6) -> list[dict[str, Any]]:
+        """Identify high-priority verified tasks whose distinctive title concepts do not appear in the draft."""
+        if not rendered or len(self.manuscript.sections) < 2:
+            return []
+        tasks = self._verified_tasks_list()
+        if len(tasks) < 4:
+            return []
+        rendered_low = rendered.lower()
+        read_ids = getattr(self._dispatcher, "_seen_task_reads", set())
+        _generic = {
+            "task", "verify", "verified", "implement", "implementation", "test", "tests", "testing",
+            "check", "audit", "report", "final", "summary", "synthesis", "analysis", "result",
+            "results", "module", "script", "code", "table", "tables", "benchmark", "benchmarks",
+            "from", "with", "that", "this", "into", "using", "against", "across", "over", "under",
+            "independently", "correctness", "validate", "validation", "complete", "deliverable",
+        }
+        gaps: list[dict[str, Any]] = []
+        for t in tasks[:60]:
+            tid = int(t["id"])
+            if tid in read_ids:
+                continue
+            title = str(t.get("title") or "").strip()
+            toks = [
+                w
+                for w in re.findall(r"[a-zA-Z]{4,}", title.lower())
+                if w not in _generic
+            ]
+            if len(toks) < 2:
+                continue
+            if not any(tok in rendered_low for tok in toks):
+                gaps.append({"id": tid, "title": title})
+                if len(gaps) >= max_items:
+                    break
+        return gaps
 
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> str:
         """Execute a paper-agent tool call and return JSON/text output."""
@@ -547,7 +603,10 @@ class PaperAgentLoop:
                             "content": (
                                 "Consolidate the batch digests below into one unified, deduplicated Master Research Digest "
                                 "covering EVERY major finding, theorem, formula, algorithm, benchmark table, falsification, "
-                                "and verified citation across all batches. Preserve exact numbers and formulas; drop repetition."
+                                "and verified citation across all batches. Preserve exact numbers and formulas; drop repetition.\n"
+                                "At the end, append a compact '## Mandatory Coverage Checklist' listing every distinct theorem, "
+                                "exact crossover/threshold constant, falsification/refutation, detector/diagnostic, and benchmark "
+                                "family with its source [#id] tag so no branch or quantitative result is lost during drafting."
                             ),
                         },
                         {"role": "user", "content": combined},
@@ -573,8 +632,8 @@ class PaperAgentLoop:
         )
         return self.corpus_digest
 
-    def _build_kg_structural_brief(self, max_chars: int = 6000) -> str:
-        """Build a compact Knowledge Graph Structural Brief (contradictions, canonical symbols, proof/benchmark links)."""
+    def _build_kg_structural_brief(self, max_chars: int = 7500) -> str:
+        """Build a compact Knowledge Graph Structural Brief (contradictions, canonical symbols, 2-hop cross-task bridges, proof/benchmark links)."""
         if self.store is None or not hasattr(self.store, "query_kg"):
             return ""
         try:
@@ -660,13 +719,57 @@ class PaperAgentLoop:
         if benchmarks:
             sections.append(f"### Key Empirical Benchmarks (BENCHMARKS, {len(benchmarks)} shown):\n" + "\n".join(benchmarks))
 
+        # Deterministic 2-hop cross-task bridges, contradiction chains, and theory-vs-empirical coverage
+        n_bridges = 0
+        if hasattr(self.store, "kg_cross_task_bridges"):
+            try:
+                br = self.store.kg_cross_task_bridges(limit=10) or {}
+            except Exception:  # noqa: BLE001
+                br = {}
+            shared = br.get("shared_bridges") or []
+            n_bridges = len(shared)
+            if shared:
+                lines = [
+                    f"- {b['hub']} (spans {b['task_count']} tasks): connects {', '.join(b['linked'])}"
+                    for b in shared
+                ]
+                sections.append(
+                    f"### Cross-Task Shared-Formula / Shared-Assumption Bridges ({len(shared)} shown — synthesize these cross-branch links):\n"
+                    + "\n".join(lines)
+                )
+            c_chains = br.get("contradiction_chains") or []
+            if c_chains:
+                lines = [
+                    f"- {c['chain']}" + (f" — {c['detail']}" if c.get("detail") else "")
+                    for c in c_chains
+                ]
+                sections.append(
+                    f"### Contradiction Propagation Chains ({len(c_chains)} shown — trace downstream impact):\n"
+                    + "\n".join(lines)
+                )
+            tve = br.get("theory_vs_empirical") or {}
+            if tve:
+                both_c = int(tve.get("both_count") or 0)
+                th_c = int(tve.get("theory_only_count") or 0)
+                emp_c = int(tve.get("empirical_only_count") or 0)
+                if both_c or th_c or emp_c:
+                    both_ex = ", ".join(tve.get("both_examples") or [])
+                    th_ex = ", ".join(tve.get("theory_only_examples") or [])
+                    sections.append(
+                        f"### Theory-vs-Empirical Coverage: both proved & benchmarked={both_c}"
+                        + (f" ({both_ex})" if both_ex else "")
+                        + f"; theory-only={th_c}"
+                        + (f" ({th_ex})" if th_ex else "")
+                        + f"; empirical-only={emp_c}."
+                    )
+
         brief = "\n\n".join(sections)
         if len(brief) > max_chars:
             brief = brief[: max_chars - 24].rstrip() + "\n... (use `query_graph` for more)"
         self._emit(
             "kg_brief",
             f"Compiled Knowledge Graph structural brief ({total_nodes} nodes, {total_edges} edges, "
-            f"{len(contradictions)} contradiction(s), {len(brief):,} chars)",
+            f"{len(contradictions)} contradiction(s), {n_bridges} bridge(s), {len(brief):,} chars)",
         )
         return brief
 
@@ -728,9 +831,10 @@ class PaperAgentLoop:
                 "\n\n=== KNOWLEDGE GRAPH STRUCTURAL BRIEF ===\n"
                 f"{kg_brief}\n\n"
                 "Use this structural map to keep canonical `Symbol` notation unified, address explicit `CONTRADICTS` "
-                "refutations, and distinguish formally proved (`PROVES`/`ASSUMES`) vs. empirically benchmarked "
-                "(`BENCHMARKS`) claims. You can also call `query_graph(relation='CONTRADICTS'|'PROVES'|'ASSUMES'|'BENCHMARKS'|'USES_SYMBOL', ...)` "
-                "for deeper relational queries."
+                "refutations and their propagation chains, synthesize cross-task shared-formula bridges, and distinguish "
+                "formally proved (`PROVES`/`ASSUMES`) vs. empirically benchmarked (`BENCHMARKS`) claims. "
+                "Use `query_graph(..., hops=2)` and `find_graph_paths(source, target)` to discover deeper multi-hop "
+                "links between concepts, theorems, and formulas across separate branches."
             )
 
         messages: list[dict[str, Any]] = [

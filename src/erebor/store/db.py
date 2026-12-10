@@ -1620,6 +1620,7 @@ class TaskStore:
         src_kind: str = "",
         relation: str = "",
         dst_kind: str = "",
+        hops: int = 1,
     ) -> dict[str, Any]:
         return self._kg.query(
             query=query,
@@ -1629,7 +1630,21 @@ class TaskStore:
             src_kind=src_kind,
             relation=relation,
             dst_kind=dst_kind,
+            hops=hops,
         )
+
+    def find_kg_paths(
+        self,
+        source: str,
+        target: str,
+        *,
+        max_hops: int = 4,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        return self._kg.find_paths(source, target, max_hops=max_hops, limit=limit)
+
+    def kg_cross_task_bridges(self, limit: int = 12) -> dict[str, Any]:
+        return self._kg.cross_task_bridges(limit=limit)
 
     def get_kg_graph(
         self,

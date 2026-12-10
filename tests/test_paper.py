@@ -688,16 +688,97 @@ def test_paper_kg_structural_brief_and_relational_query_graph(tmp_path):
     assert "`W(N)`" in prompt
     assert "BENCHMARKS" in prompt
 
-    # Relational query_graph tool supports relation / src_kind / dst_kind filters
+    # Relational query_graph tool supports relation / src_kind / dst_kind / hops=2 filters
     q_res = json.loads(
         loop._dispatch_tool(
             "query_graph",
-            {"relation": "CONTRADICTS", "src_kind": "Theorem", "dst_kind": "Theorem"},
+            {"relation": "CONTRADICTS", "src_kind": "Theorem", "dst_kind": "Theorem", "hops": 2},
         )
     )
     assert q_res["count"] >= 1
     names = {n["name"] for n in q_res["nodes"]}
     assert "UpperBoundThm" in names or "WallTrapClaim" in names
+    assert all("two_hop" in n for n in q_res["nodes"])
+
+    # find_graph_paths tool finds multi-hop connecting chains across concepts
+    p_res = json.loads(
+        loop._dispatch_tool(
+            "find_graph_paths",
+            {"source": "WallTrapClaim", "target": "W(N)", "max_hops": 4},
+        )
+    )
+    assert p_res["count"] >= 1
+    assert any("UpperBoundThm" in p["chain"] for p in p_res["paths"])
+    assert loop._dispatcher._kg_query_count == 2
+
+
+def test_audit_manuscript_flags_coverage_gaps_and_clears_when_addressed(tmp_path):
+    store = TaskStore(tmp_path / "cov.db")
+    t1 = store.add_task("Hilbert Morton tie-breaking benchmark", "d", "research", 10, "verified", "o")
+    store.set_result(t1.id, "Hilbert beats Morton.")
+    t2 = store.add_task("Pearl exponential recurrence bound", "d", "research", 9, "verified", "o")
+    store.set_result(t2.id, "Exact 2^k recurrence.")
+    t3 = store.add_task("Martelli inconsistency detector predicate", "d", "research", 8, "verified", "o")
+    store.set_result(t3.id, "Detector finds inconsistent edges.")
+    t4 = store.add_task("Path rigidity violation magnitude lemma", "d", "research", 7, "verified", "o")
+    store.set_result(t4.id, "Violation magnitude controls re-expansions.")
+
+    loop = PaperAgentLoop(report_text=SAMPLE_REPORT, question="Q?", store=store)
+    loop.manuscript.title = "Draft Paper"
+    loop.manuscript.abstract = "Abstract."
+    loop.manuscript.outline = ["Introduction", "Conclusion"]
+    loop.manuscript.sections = {
+        "Introduction": "We analyze Hilbert Morton tie-breaking and Pearl exponential recurrence.\n\n$$W(N) \\le N/2$$\n",
+        "Conclusion": "Martelli detector is confirmed.",
+    }
+    loop.manuscript.references = ['Deligne, Pierre. "The Hodge Conjecture." AMS, 2006.']
+
+    audit1 = loop._audit_manuscript()
+    assert audit1["status"] == "PASS"
+    assert any("Potential coverage gaps" in w and "Path rigidity" in w for w in audit1["warnings"])
+
+    # Addressing the missed branch clears the coverage gap warning
+    loop.manuscript.sections["Conclusion"] += "\nPath rigidity and violation magnitude bound re-expansions."
+    audit2 = loop._audit_manuscript()
+    assert not any("Potential coverage gaps" in w for w in audit2["warnings"])
+
+
+def test_body_first_pending_order_and_set_abstract_tool():
+    loop = PaperAgentLoop(report_text=SAMPLE_REPORT, question="Q?")
+    out = json.loads(
+        loop._dispatch_tool(
+            "set_outline",
+            {
+                "title": "Body-First Paper",
+                "sections": ["1. Introduction", "2. Theory", "3. Evaluation", "Conclusion"],
+            },
+        )
+    )
+    assert out["ok"] is True
+    assert out["pending_body_sections"] == ["2. Theory", "3. Evaluation"]
+    # Body sections are ordered before Introduction and Conclusion
+    assert out["pending_sections"] == ["2. Theory", "3. Evaluation", "1. Introduction", "Conclusion"]
+    assert loop.manuscript.abstract == ""
+
+    # Audit flags missing abstract pointing to set_abstract
+    audit1 = loop._audit_manuscript()
+    assert any("set_abstract" in i for i in audit1["issues"])
+
+    # Draft body + refs, then Intro, Conclusion, and Abstract via set_abstract
+    loop._dispatch_tool("write_section", {"heading": "2. Theory", "content": "$$a^2 + b^2 = c^2$$"})
+    loop._dispatch_tool("write_section", {"heading": "3. Evaluation", "content": "Benchmarks pass."})
+    loop._dispatch_tool("set_references", {"references": ['Deligne, Pierre. "The Hodge Conjecture." AMS, 2006.']})
+    assert loop.manuscript.pending_sections() == ["1. Introduction", "Conclusion"]
+
+    loop._dispatch_tool("write_section", {"heading": "1. Introduction", "content": "Intro grounded in body."})
+    loop._dispatch_tool("write_section", {"heading": "Conclusion", "content": "Conclusion grounded in body."})
+    abs_res = json.loads(loop._dispatch_tool("set_abstract", {"abstract": "Final abstract grounded in body."}))
+    assert abs_res["ok"] is True
+    assert loop.manuscript.abstract == "Final abstract grounded in body."
+    assert loop._audit_manuscript()["status"] == "PASS"
+
+
+
 
 
 

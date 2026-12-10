@@ -23,19 +23,43 @@ PAPER_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "set_outline",
-            "description": "Plan or update the research paper's title, abstract, and ordered section headings.",
+            "description": (
+                "Plan or update the research paper's title and ordered section headings. "
+                "Leave `abstract` omitted/empty at Stage 1 and write the final Abstract via `set_abstract` "
+                "after all body sections and references are drafted."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "Scholarly title of the research paper."},
-                    "abstract": {"type": "string", "description": "150-250 word executive abstract."},
+                    "abstract": {
+                        "type": "string",
+                        "description": "Optional; prefer leaving empty at Stage 1 and calling `set_abstract` after body and references are written.",
+                    },
                     "sections": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Ordered list of section headings for the paper.",
+                        "description": "Ordered list of section headings for the paper (starting with Introduction, followed by body sections, ending with Conclusion).",
                     },
                 },
-                "required": ["title", "abstract", "sections"],
+                "required": ["title", "sections"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_abstract",
+            "description": (
+                "Write or update the paper's 150-250 word Abstract. Call this AFTER all body sections "
+                "and references have been written so every claim and number matches the completed manuscript."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "abstract": {"type": "string", "description": "Final 150-250 word executive abstract."},
+                },
+                "required": ["abstract"],
             },
         },
     },
@@ -170,9 +194,31 @@ PAPER_TOOLS: list[dict[str, Any]] = [
                     "src_kind": {"type": "string", "description": "Optional source entity kind for directed triple filtering."},
                     "relation": {"type": "string", "description": "Optional edge relation: CONTRADICTS, PROVES, ASSUMES, BENCHMARKS, IMPLEMENTS, DEFINES, USES_SYMBOL, CITES."},
                     "dst_kind": {"type": "string", "description": "Optional target entity kind for directed triple filtering."},
+                    "hops": {"type": "integer", "description": "Neighborhood depth: 1 (default) or 2 (attaches cross-task 2-hop bridges)."},
                     "limit": {"type": "integer", "description": "Max entities/triples to return (default 20)."},
                 },
                 "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_graph_paths",
+            "description": (
+                "Find multi-hop connecting chains in the Research Knowledge Graph between two concepts, "
+                "symbols, theorems, or algorithms (e.g., to discover shared formulas, assumption chains, "
+                "or how a refutation connects across separate tasks)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "Starting concept, symbol, theorem, or algorithm name/keyword."},
+                    "target": {"type": "string", "description": "Target concept, symbol, theorem, or algorithm name/keyword."},
+                    "max_hops": {"type": "integer", "description": "Maximum path length in hops (1-5, default 4)."},
+                    "limit": {"type": "integer", "description": "Maximum number of connecting paths to return (default 8)."},
+                },
+                "required": ["source", "target"],
             },
         },
     },
@@ -254,6 +300,7 @@ class PaperToolDispatcher:
         self._seen_searches: set[tuple[str, str]] = set()
         self._seen_task_reads: set[int] = set()
         self._external_search_count: int = 0
+        self._kg_query_count: int = 0
 
     @staticmethod
     def _norm_query(q: str) -> str:
@@ -269,6 +316,16 @@ class PaperToolDispatcher:
         loop._emit(
             "set_outline",
             f"Title: '{loop.manuscript.title}' ({len(loop.manuscript.outline)} sections)",
+            push_manuscript=True,
+        )
+        return out
+
+    def _tool_set_abstract(self, args: dict[str, Any]) -> str:
+        loop = self._loop
+        out = loop.manuscript.set_abstract(str(args.get("abstract") or ""))
+        loop._emit(
+            "set_abstract",
+            f"Drafted abstract ({len(loop.manuscript.abstract)} chars)",
             push_manuscript=True,
         )
         return out
@@ -409,9 +466,11 @@ class PaperToolDispatcher:
         src_kind = str(args.get("src_kind") or "").strip()
         relation = str(args.get("relation") or "").strip()
         dst_kind = str(args.get("dst_kind") or "").strip()
+        hops = max(1, min(2, int(args.get("hops") or 1)))
         limit = int(args.get("limit") or 20)
         if loop.store is None or not hasattr(loop.store, "query_kg"):
             return json.dumps({"count": 0, "nodes": []})
+        self._kg_query_count += 1
         try:
             res = loop.store.query_kg(
                 query=query,
@@ -420,6 +479,7 @@ class PaperToolDispatcher:
                 src_kind=src_kind,
                 relation=relation,
                 dst_kind=dst_kind,
+                hops=hops,
             )
         except TypeError:
             res = loop.store.query_kg(query=query, kind=kind, limit=limit)
@@ -430,10 +490,27 @@ class PaperToolDispatcher:
                 f"src={src_kind}" if src_kind else "",
                 f"rel={relation}" if relation else "",
                 f"dst={dst_kind}" if dst_kind else "",
+                f"hops={hops}" if hops > 1 else "",
             )
             if p
         ) or "all"
         loop._emit("query_graph", f"KG query '{query[:40]}' ({flt}) -> {res.get('count', 0)} node(s)")
+        return json.dumps(res, default=str)[:8000]
+
+    def _tool_find_graph_paths(self, args: dict[str, Any]) -> str:
+        loop = self._loop
+        source = str(args.get("source") or "").strip()
+        target = str(args.get("target") or "").strip()
+        max_hops = max(1, min(5, int(args.get("max_hops") or 4)))
+        limit = max(1, min(20, int(args.get("limit") or 8)))
+        if loop.store is None or not hasattr(loop.store, "find_kg_paths"):
+            return json.dumps({"source": source, "target": target, "count": 0, "paths": []})
+        self._kg_query_count += 1
+        res = loop.store.find_kg_paths(source, target, max_hops=max_hops, limit=limit)
+        loop._emit(
+            "find_graph_paths",
+            f"KG paths '{source[:30]}' -> '{target[:30]}' (max_hops={max_hops}) -> {res.get('count', 0)} path(s)",
+        )
         return json.dumps(res, default=str)[:8000]
 
     def _tool_read_report_section(self, args: dict[str, Any]) -> str:
@@ -522,6 +599,7 @@ class PaperToolDispatcher:
 
     _TOOL_HANDLERS: dict[str, Callable[["PaperToolDispatcher", dict[str, Any]], str]] = {
         "set_outline": _tool_set_outline,
+        "set_abstract": _tool_set_abstract,
         "write_section": _tool_write_section,
         "set_references": _tool_set_references,
         "read_manuscript": _tool_read_manuscript,
@@ -531,6 +609,7 @@ class PaperToolDispatcher:
         "read_artefact": _tool_read_artefact,
         "search_context": _tool_search_context,
         "query_graph": _tool_query_graph,
+        "find_graph_paths": _tool_find_graph_paths,
         "read_report_section": _tool_read_report_section,
         "arxiv_search": _tool_arxiv_search,
         "web_search": _tool_web_search,

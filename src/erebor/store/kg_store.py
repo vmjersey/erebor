@@ -317,6 +317,87 @@ class KnowledgeGraphStore:
             (*params, int(limit)),
         ).fetchall()
 
+    def _attach_2hop_bridges(self, nodes: list[dict[str, Any]], max_per_node: int = 12) -> None:
+        """Attach compact 2-hop neighbor links to each node, prioritizing cross-task bridges."""
+        if not nodes:
+            return
+        seed_ids = [int(n["id"]) for n in nodes]
+        marks = _placeholders(len(seed_ids))
+        hop1_rows = self._conn.execute(
+            f"SELECT e.src_id, e.relation, e.dst_id, e.source_task_id, "
+            f"s.name AS src_name, s.kind AS src_kind, d.name AS dst_name, d.kind AS dst_kind "
+            f"FROM kg_edges e "
+            f"JOIN kg_nodes s ON s.id = e.src_id "
+            f"JOIN kg_nodes d ON d.id = e.dst_id "
+            f"WHERE e.src_id IN ({marks}) OR e.dst_id IN ({marks}) "
+            f"LIMIT 400",
+            (*seed_ids, *seed_ids),
+        ).fetchall()
+        seed_set = set(seed_ids)
+        mid_ids: set[int] = set()
+        # seed_id -> list of (mid_id, mid_label, rel1, dir1, tid1)
+        hop1_map: dict[int, list[tuple[int, str, str, str, int | None]]] = {sid: [] for sid in seed_ids}
+        for r in hop1_rows:
+            s_id, d_id = int(r["src_id"]), int(r["dst_id"])
+            if s_id in seed_set and d_id not in seed_set:
+                mid_ids.add(d_id)
+                hop1_map[s_id].append((d_id, f"{r['dst_kind']}:{r['dst_name']}", r["relation"], "-->", r["source_task_id"]))
+            if d_id in seed_set and s_id not in seed_set:
+                mid_ids.add(s_id)
+                hop1_map[d_id].append((s_id, f"{r['src_kind']}:{r['src_name']}", r["relation"], "<--", r["source_task_id"]))
+        if not mid_ids:
+            for n in nodes:
+                n["two_hop"] = []
+            return
+        mid_list = list(mid_ids)[:200]
+        m_marks = _placeholders(len(mid_list))
+        hop2_rows = self._conn.execute(
+            f"SELECT e.src_id, e.relation, e.dst_id, e.source_task_id, "
+            f"s.name AS src_name, s.kind AS src_kind, d.name AS dst_name, d.kind AS dst_kind "
+            f"FROM kg_edges e "
+            f"JOIN kg_nodes s ON s.id = e.src_id "
+            f"JOIN kg_nodes d ON d.id = e.dst_id "
+            f"WHERE e.src_id IN ({m_marks}) OR e.dst_id IN ({m_marks}) "
+            f"LIMIT 600",
+            (*mid_list, *mid_list),
+        ).fetchall()
+        mid_adj: dict[int, list[tuple[int, str, str, str, int | None]]] = {mid: [] for mid in mid_list}
+        for r in hop2_rows:
+            s_id, d_id = int(r["src_id"]), int(r["dst_id"])
+            if s_id in mid_adj:
+                mid_adj[s_id].append((d_id, f"{r['dst_kind']}:{r['dst_name']}", r["relation"], "-->", r["source_task_id"]))
+            if d_id in mid_adj:
+                mid_adj[d_id].append((s_id, f"{r['src_kind']}:{r['src_name']}", r["relation"], "<--", r["source_task_id"]))
+
+        for n in nodes:
+            sid = int(n["id"])
+            seed_tid = n.get("source_task_id")
+            candidates: list[tuple[int, dict[str, Any]]] = []
+            seen_targets: set[tuple[int, int]] = set()
+            for mid_id, mid_label, rel1, dir1, tid1 in hop1_map.get(sid, []):
+                for end_id, end_label, rel2, dir2, tid2 in mid_adj.get(mid_id, []):
+                    if end_id == sid or (mid_id, end_id) in seen_targets:
+                        continue
+                    seen_targets.add((mid_id, end_id))
+                    cross_task = int(
+                        bool(tid1 is not None and tid2 is not None and tid1 != tid2)
+                        or bool(seed_tid is not None and tid2 is not None and seed_tid != tid2)
+                    )
+                    candidates.append(
+                        (
+                            cross_task,
+                            {
+                                "via": mid_label,
+                                "target": end_label,
+                                "path": f"{dir1}[{rel1}] {mid_label} {dir2}[{rel2}] {end_label}",
+                                "cross_task": bool(cross_task),
+                                "task_ids": sorted({t for t in (tid1, tid2) if t is not None}),
+                            },
+                        )
+                    )
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            n["two_hop"] = [item for _, item in candidates[:max_per_node]]
+
     def query(
         self,
         query: str = "",
@@ -327,9 +408,11 @@ class KnowledgeGraphStore:
         src_kind: str = "",
         relation: str = "",
         dst_kind: str = "",
+        hops: int = 1,
     ) -> dict[str, Any]:
-        """Query verified KG nodes with 1-hop incoming/outgoing typed edges attached."""
+        """Query verified KG nodes with 1-hop (and optional 2-hop) typed edges attached."""
         lim = max(1, min(100, int(limit or 25)))
+        hop_depth = max(1, min(2, int(hops or 1)))
         has_triple = bool((src_kind or "").strip() or (relation or "").strip() or (dst_kind or "").strip())
         if has_triple:
             with self._lock:
@@ -393,6 +476,8 @@ class KnowledgeGraphStore:
                 for node in nodes:
                     node["outgoing"] = out_map.get(node["id"], [])
                     node["incoming"] = in_map.get(node["id"], [])
+                if hop_depth >= 2:
+                    self._attach_2hop_bridges(nodes)
             return {"stats": self.stats(), "count": len(nodes), "nodes": nodes}
 
         where, params, q_clean, tokens = self._build_query_filter(query, kind, task_id)
@@ -406,6 +491,8 @@ class KnowledgeGraphStore:
             if tokens:
                 nodes = self._rank_nodes(nodes, q_clean, tokens, lim)
             self._attach_1hop_edges(nodes)
+            if hop_depth >= 2:
+                self._attach_2hop_bridges(nodes)
         return {"stats": self.stats(), "count": len(nodes), "nodes": nodes}
 
     def _degree_map(self) -> dict[int, int]:
@@ -547,6 +634,253 @@ class KnowledgeGraphStore:
         nodes_out = [{**n, "degree": deg_map.get(n["id"], 0)} for n in node_map.values()]
         nodes_out.sort(key=lambda x: (-x["degree"], -x["id"]))
         return {"stats": self.stats(), "nodes": nodes_out, "edges": edges}
+
+    def find_paths(
+        self,
+        source: str,
+        target: str,
+        *,
+        max_hops: int = 4,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        """Find shortest undirected multi-hop paths between two concepts/symbols/theorems in the KG."""
+        from collections import deque
+
+        src_q = (source or "").strip().lower()
+        dst_q = (target or "").strip().lower()
+        if not src_q or not dst_q:
+            return {"source": source, "target": target, "count": 0, "paths": []}
+        max_h = max(1, min(5, int(max_hops or 4)))
+        lim = max(1, min(20, int(limit or 8)))
+
+        with self._lock:
+            node_rows = self._conn.execute("SELECT id, name, kind, summary, source_task_id FROM kg_nodes").fetchall()
+            edge_rows = self._conn.execute("SELECT src_id, dst_id, relation, detail, source_task_id FROM kg_edges").fetchall()
+
+        nodes_by_id: dict[int, dict[str, Any]] = {
+            int(r["id"]): {
+                "id": int(r["id"]),
+                "name": r["name"],
+                "kind": r["kind"],
+                "summary": r["summary"] or "",
+                "task_id": r["source_task_id"],
+            }
+            for r in node_rows
+        }
+
+        def _match_nodes(q: str) -> list[int]:
+            toks = [t for t in q.split() if len(t) >= 2] or [q]
+            scored: list[tuple[int, int]] = []
+            for nid, n in nodes_by_id.items():
+                nl = n["name"].lower()
+                sl = n["summary"].lower()
+                sc = 10 if q == nl else (6 if q in nl else 0)
+                for tok in toks:
+                    if tok in nl:
+                        sc += 3
+                    elif tok in sl:
+                        sc += 1
+                if sc > 0:
+                    scored.append((sc, nid))
+            scored.sort(key=lambda x: (-x[0], x[1]))
+            return [nid for _, nid in scored[:12]]
+
+        src_ids = _match_nodes(src_q)
+        dst_ids = set(_match_nodes(dst_q))
+        if not src_ids or not dst_ids:
+            return {"source": source, "target": target, "count": 0, "paths": []}
+
+        # Build undirected adjacency keeping directed edge metadata
+        adj: dict[int, list[tuple[int, str, str, str, int | None]]] = {}
+        for er in edge_rows:
+            s_id, d_id = int(er["src_id"]), int(er["dst_id"])
+            rel = str(er["relation"] or "")
+            det = str(er["detail"] or "")
+            tid = er["source_task_id"]
+            adj.setdefault(s_id, []).append((d_id, rel, "-->", det, tid))
+            adj.setdefault(d_id, []).append((s_id, rel, "<--", det, tid))
+
+        def _lbl(nid: int) -> str:
+            n = nodes_by_id[nid]
+            return f"{n['kind']}:{n['name']}"
+
+        paths_out: list[dict[str, Any]] = []
+        seen_sigs: set[tuple[int, ...]] = set()
+        # BFS from all source matches simultaneously
+        queue: deque[tuple[int, list[int], list[dict[str, Any]]]] = deque()
+        for sid in src_ids:
+            queue.append((sid, [sid], []))
+
+        visited_depth: dict[int, int] = {sid: 0 for sid in src_ids}
+        while queue and len(paths_out) < lim:
+            curr, node_path, step_path = queue.popleft()
+            depth = len(step_path)
+            if depth > 0 and curr in dst_ids:
+                sig = tuple(node_path)
+                if sig not in seen_sigs:
+                    seen_sigs.add(sig)
+                    chain_parts = [_lbl(node_path[0])]
+                    for st in step_path:
+                        arrow = f"--[{st['relation']}]-->" if st["direction"] == "-->" else f"<--[{st['relation']}]--"
+                        chain_parts.append(f"{arrow} {st['to']}")
+                    paths_out.append(
+                        {
+                            "hops": depth,
+                            "chain": " ".join(chain_parts),
+                            "task_ids": sorted({st["task_id"] for st in step_path if st["task_id"] is not None}),
+                            "steps": step_path,
+                        }
+                    )
+                continue
+            if depth >= max_h:
+                continue
+            for nxt, rel, direction, det, tid in adj.get(curr, []):
+                if nxt in node_path:
+                    continue
+                prev_d = visited_depth.get(nxt)
+                if prev_d is not None and prev_d < depth + 1 and nxt not in dst_ids:
+                    continue
+                visited_depth[nxt] = depth + 1
+                step = {
+                    "from": _lbl(curr),
+                    "relation": rel,
+                    "direction": direction,
+                    "to": _lbl(nxt),
+                    "detail": det[:100],
+                    "task_id": tid,
+                }
+                queue.append((nxt, node_path + [nxt], step_path + [step]))
+
+        return {"source": source, "target": target, "count": len(paths_out), "paths": paths_out}
+
+    def cross_task_bridges(self, limit: int = 12) -> dict[str, Any]:
+        """Compute deterministic 2-hop cross-task bridges, contradiction chains, and theory-vs-empirical links."""
+        lim = max(1, min(30, int(limit or 12)))
+        with self._lock:
+            node_rows = self._conn.execute("SELECT id, name, kind, summary, source_task_id FROM kg_nodes").fetchall()
+            edge_rows = self._conn.execute("SELECT src_id, dst_id, relation, detail, source_task_id FROM kg_edges").fetchall()
+
+        if not node_rows or not edge_rows:
+            return {"shared_bridges": [], "contradiction_chains": [], "theory_vs_empirical": {}}
+
+        nodes: dict[int, dict[str, Any]] = {
+            int(r["id"]): {
+                "id": int(r["id"]),
+                "name": r["name"],
+                "kind": r["kind"],
+                "summary": r["summary"] or "",
+                "task_id": r["source_task_id"],
+            }
+            for r in node_rows
+        }
+        # Undirected incident edges per node: (neighbor_id, relation, direction, detail, task_id)
+        inc: dict[int, list[tuple[int, str, str, str, int | None]]] = {}
+        contradicts_edges: list[tuple[int, int, str, int | None]] = []
+        for er in edge_rows:
+            s_id, d_id = int(er["src_id"]), int(er["dst_id"])
+            if s_id not in nodes or d_id not in nodes:
+                continue
+            rel = str(er["relation"] or "").upper()
+            det = str(er["detail"] or "")
+            tid = er["source_task_id"]
+            inc.setdefault(s_id, []).append((d_id, rel, "-->", det, tid))
+            inc.setdefault(d_id, []).append((s_id, rel, "<--", det, tid))
+            if rel == "CONTRADICTS":
+                contradicts_edges.append((s_id, d_id, det, tid))
+
+        # 1. Shared-Symbol / Shared-Assumption cross-task bridges
+        bridge_candidates: list[tuple[int, int, dict[str, Any]]] = []
+        for nid, n in nodes.items():
+            if n["kind"] not in ("Symbol", "Assumption"):
+                continue
+            edges_n = inc.get(nid, [])
+            task_ids = {tid for _, _, _, _, tid in edges_n if tid is not None}
+            # Distinct non-symbol neighbors (Theorems, Algorithms, Experiments)
+            linked: list[str] = []
+            seen_nb: set[int] = set()
+            for nb_id, rel, _dir, _det, tid in edges_n:
+                if nb_id in seen_nb:
+                    continue
+                nb = nodes[nb_id]
+                if nb["kind"] in ("Theorem", "Algorithm", "Experiment"):
+                    seen_nb.add(nb_id)
+                    tag = f"[#{tid}]" if tid is not None else ""
+                    linked.append(f"{nb['kind']}:{nb['name']}({rel}{tag})")
+            if len(task_ids) >= 2 and len(linked) >= 2:
+                bridge_candidates.append(
+                    (
+                        len(task_ids),
+                        len(linked),
+                        {
+                            "hub": f"{n['kind']}:{n['name']}",
+                            "summary": n["summary"][:100],
+                            "task_count": len(task_ids),
+                            "linked": linked[:6],
+                        },
+                    )
+                )
+        bridge_candidates.sort(key=lambda x: (-x[0], -x[1]))
+        shared_bridges = [item for _, _, item in bridge_candidates[:lim]]
+
+        # 2. Contradiction propagation chains (X --CONTRADICTS--> Y --/<- Z)
+        contra_chains: list[dict[str, Any]] = []
+        seen_c: set[tuple[int, int, int]] = set()
+        for x_id, y_id, det, c_tid in contradicts_edges:
+            for z_id, z_rel, z_dir, _z_det, z_tid in inc.get(y_id, []):
+                if z_id == x_id or z_rel == "CONTRADICTS":
+                    continue
+                if z_rel not in ("ASSUMES", "PROVES", "IMPLEMENTS", "BENCHMARKS", "USES_SYMBOL"):
+                    continue
+                key = (x_id, y_id, z_id)
+                if key in seen_c:
+                    continue
+                seen_c.add(key)
+                x_n, y_n, z_n = nodes[x_id], nodes[y_id], nodes[z_id]
+                arrow2 = f"--[{z_rel}]-->" if z_dir == "-->" else f"<--[{z_rel}]--"
+                contra_chains.append(
+                    {
+                        "chain": (
+                            f"{x_n['kind']}:{x_n['name']} --[CONTRADICTS]--> "
+                            f"{y_n['kind']}:{y_n['name']} {arrow2} {z_n['kind']}:{z_n['name']}"
+                        ),
+                        "detail": det[:100],
+                        "task_ids": sorted({t for t in (c_tid, z_tid) if t is not None}),
+                    }
+                )
+                if len(contra_chains) >= lim:
+                    break
+            if len(contra_chains) >= lim:
+                break
+
+        # 3. Theory-to-Experiment coverage (Algorithms/Theorems with PROVES/ASSUMES vs BENCHMARKS)
+        both_proved_and_bench: list[str] = []
+        theory_only: list[str] = []
+        empirical_only: list[str] = []
+        for nid, n in nodes.items():
+            if n["kind"] not in ("Theorem", "Algorithm"):
+                continue
+            rels = {rel for _, rel, _, _, _ in inc.get(nid, [])}
+            has_theory = bool(rels & {"PROVES", "ASSUMES", "DEFINES"})
+            has_bench = "BENCHMARKS" in rels
+            label = f"{n['kind']}:{n['name']}"
+            if has_theory and has_bench:
+                both_proved_and_bench.append(label)
+            elif has_theory:
+                theory_only.append(label)
+            elif has_bench:
+                empirical_only.append(label)
+
+        return {
+            "shared_bridges": shared_bridges,
+            "contradiction_chains": contra_chains,
+            "theory_vs_empirical": {
+                "both_count": len(both_proved_and_bench),
+                "theory_only_count": len(theory_only),
+                "empirical_only_count": len(empirical_only),
+                "both_examples": both_proved_and_bench[:8],
+                "theory_only_examples": theory_only[:8],
+            },
+        }
 
     @staticmethod
     def _row_to_node(row: sqlite3.Row) -> dict[str, Any]:

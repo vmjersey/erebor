@@ -215,8 +215,33 @@ class PaperManuscript:
                     return existing
         return clean
 
+    @staticmethod
+    def _is_framing_section(heading: str) -> bool:
+        low = _norm_heading_key(heading)
+        return "introduction" in low or "conclusion" in low
+
+    def pending_body_sections(self) -> list[str]:
+        return [
+            s for s in self.outline
+            if not self._is_framing_section(s) and not self.sections.get(s, "").strip()
+        ]
+
     def pending_sections(self) -> list[str]:
-        return [s for s in self.outline if not self.sections.get(s, "").strip()]
+        """Return undrafted outline sections ordered body-first, then Introduction, then Conclusion."""
+        body: list[str] = []
+        intro: list[str] = []
+        concl: list[str] = []
+        for s in self.outline:
+            if self.sections.get(s, "").strip():
+                continue
+            low = _norm_heading_key(s)
+            if "introduction" in low:
+                intro.append(s)
+            elif "conclusion" in low:
+                concl.append(s)
+            else:
+                body.append(s)
+        return body + intro + concl
 
     def has_conclusion(self) -> bool:
         return any("conclusion" in h.lower() and body.strip() for h, body in self.sections.items())
@@ -224,12 +249,12 @@ class PaperManuscript:
     def is_complete(self) -> bool:
         return bool(self.title.strip() and self.outline and not self.pending_sections() and self.has_conclusion())
 
-    def set_outline(self, title: str, abstract: str, sections: list[str]) -> str:
+    def set_outline(self, title: str, abstract: str = "", sections: list[str] | None = None) -> str:
         if title.strip():
             self.title = _clean_scaffolding(title.strip())
-        if abstract.strip():
+        if (abstract or "").strip():
             self.abstract = _clean_scaffolding(abstract.strip())
-        cleaned_secs = [s.strip().lstrip("#").strip() for s in sections if s and s.strip()]
+        cleaned_secs = [s.strip().lstrip("#").strip() for s in (sections or []) if s and s.strip()]
         if cleaned_secs:
             new_sections: dict[str, str] = {}
             for old_h, body in self.sections.items():
@@ -246,6 +271,21 @@ class PaperManuscript:
                 "ok": True,
                 "title": self.title,
                 "outline_sections": self.outline,
+                "pending_body_sections": self.pending_body_sections(),
+                "pending_sections": self.pending_sections(),
+            }
+        )
+
+    def set_abstract(self, abstract: str) -> str:
+        clean = _clean_scaffolding((abstract or "").strip())
+        if not clean:
+            return json.dumps({"ok": False, "error": "Abstract cannot be empty"})
+        self.abstract = clean
+        self.audited = False
+        return json.dumps(
+            {
+                "ok": True,
+                "chars_written": len(clean),
                 "pending_sections": self.pending_sections(),
             }
         )

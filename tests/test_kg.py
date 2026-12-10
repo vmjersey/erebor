@@ -282,4 +282,68 @@ def test_kg_directional_triple_filtering(tmp_path):
     assert g["edges"][0]["relation"] == "IMPLEMENTS"
 
 
+def test_kg_multihop_paths_2hop_query_and_cross_task_bridges(tmp_path):
+    store = TaskStore(tmp_path / "kg_bridges.db")
+    t1 = store.add_task("Task 1", "d", "research", 5, "verified", "o")
+    t2 = store.add_task("Task 2", "d", "research", 5, "verified", "o")
+    t3 = store.add_task("Task 3", "d", "research", 5, "verified", "o")
+
+    store.ingest_kg_payload(
+        t1.id,
+        {
+            "nodes": [
+                {"name": "ThmA", "kind": "Theorem", "summary": "Upper bound on waste"},
+                {"name": "W(N)", "kind": "Symbol", "summary": "Waste ratio"},
+                {"name": "OldClaim", "kind": "Theorem", "summary": "Claimed exponential blowup"},
+                {"name": "DownstreamAlgo", "kind": "Algorithm", "summary": "Relies on OldClaim"},
+            ],
+            "edges": [
+                {"src": "ThmA", "src_kind": "Theorem", "relation": "USES_SYMBOL", "dst": "W(N)", "dst_kind": "Symbol"},
+                {"src": "ThmA", "src_kind": "Theorem", "relation": "PROVES", "dst": "W(N)", "dst_kind": "Symbol"},
+                {"src": "DownstreamAlgo", "src_kind": "Algorithm", "relation": "ASSUMES", "dst": "OldClaim", "dst_kind": "Theorem"},
+            ],
+        },
+    )
+    store.ingest_kg_payload(
+        t2.id,
+        {
+            "nodes": [
+                {"name": "ThmB", "kind": "Theorem", "summary": "Tightness of W(N)"},
+                {"name": "RefutationX", "kind": "Theorem", "summary": "Refutes OldClaim"},
+            ],
+            "edges": [
+                {"src": "ThmB", "src_kind": "Theorem", "relation": "USES_SYMBOL", "dst": "W(N)", "dst_kind": "Symbol"},
+                {"src": "RefutationX", "src_kind": "Theorem", "relation": "CONTRADICTS", "dst": "OldClaim", "dst_kind": "Theorem", "detail": "counterexample"},
+            ],
+        },
+    )
+    store.ingest_kg_payload(
+        t3.id,
+        {
+            "nodes": [{"name": "Bench1", "kind": "Experiment", "summary": "Benchmarks DownstreamAlgo"}],
+            "edges": [
+                {"src": "Bench1", "src_kind": "Experiment", "relation": "BENCHMARKS", "dst": "DownstreamAlgo", "dst_kind": "Algorithm"},
+            ],
+        },
+    )
+
+    # 1. Multi-hop path discovery connects ThmA <-> ThmB via W(N)
+    paths = store.find_kg_paths("ThmA", "ThmB", max_hops=4)
+    assert paths["count"] >= 1
+    assert any("W(N)" in p["chain"] and p["hops"] == 2 for p in paths["paths"])
+
+    # 2. 2-hop query attaches cross-task two_hop bridges
+    q2 = store.query_kg(query="ThmA", kind="Theorem", hops=2)
+    thm_a = next(n for n in q2["nodes"] if n["name"] == "ThmA")
+    assert any("ThmB" in item["target"] and item["cross_task"] for item in thm_a["two_hop"])
+
+    # 3. Deterministic cross-task bridges surface shared symbols, contradiction chains, and theory-vs-empirical
+    br = store.kg_cross_task_bridges()
+    assert any(b["hub"] == "Symbol:W(N)" and b["task_count"] >= 2 for b in br["shared_bridges"])
+    assert any("CONTRADICTS" in c["chain"] and "DownstreamAlgo" in c["chain"] for c in br["contradiction_chains"])
+    assert br["theory_vs_empirical"]["both_count"] >= 1
+    assert "Algorithm:DownstreamAlgo" in br["theory_vs_empirical"]["both_examples"]
+
+
+
 
