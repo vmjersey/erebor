@@ -255,18 +255,24 @@ class TaskStore:
             self.set_run(rs)
             return rs
 
-    def add_orchestrator_message(self, prompt: str, kind: str = "question") -> dict[str, Any]:
+    def add_orchestrator_message(
+        self,
+        prompt: str,
+        kind: str = "question",
+        requested_count: int = 0,
+    ) -> dict[str, Any]:
         """Enqueue a human question or direction-spawn request for the orchestrator."""
         clean = (prompt or "").strip()
         if not clean:
             raise ValueError("prompt cannot be empty")
         k = "direction" if (kind or "").strip().lower() == "direction" else "question"
+        req_n = max(0, min(100, int(requested_count or 0)))
         now = _now()
         with self._lock, self._conn:
             cur = self._conn.execute(
-                "INSERT INTO orchestrator_messages(ts, kind, prompt, response, status, tasks_created, answered_at) "
-                "VALUES(?, ?, ?, '', 'pending', '[]', NULL)",
-                (now, k, clean),
+                "INSERT INTO orchestrator_messages(ts, kind, prompt, response, status, tasks_created, requested_count, answered_at) "
+                "VALUES(?, ?, ?, '', 'pending', '[]', ?, NULL)",
+                (now, k, clean, req_n),
             )
             mid = int(cur.lastrowid)
             row = self._conn.execute("SELECT * FROM orchestrator_messages WHERE id=?", (mid,)).fetchone()
@@ -322,6 +328,7 @@ class TaskStore:
                 tids = []
         except (TypeError, ValueError):
             tids = []
+        req_n = int(r["requested_count"] or 0) if "requested_count" in r.keys() else 0
         return {
             "id": int(r["id"]),
             "ts": r["ts"],
@@ -330,6 +337,7 @@ class TaskStore:
             "response": r["response"] or "",
             "status": r["status"],
             "tasks_created": [int(x) for x in tids if str(x).isdigit()],
+            "requested_count": req_n,
             "answered_at": r["answered_at"],
         }
 

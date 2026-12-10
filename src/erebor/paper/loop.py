@@ -70,6 +70,7 @@ class PaperAgentLoop:
         self._seed_kg_citations()
         self.external_search_corpus: list[str] = []
         self.corpus_digest: str = ""
+        self.synthesis_memo: str = ""
         self.reviewed_task_ids: set[int] = set()
         self._tool_ctx = ToolContext(workdir=artefacts_path)
         self._dispatcher = PaperToolDispatcher(self)
@@ -773,6 +774,56 @@ class PaperAgentLoop:
         )
         return brief
 
+    def _synthesize_cross_task_links(self, tasks: list[dict[str, Any]], kg_brief: str) -> str:
+        """Stage 0.5: Synthesize unifying principles, cross-branch constraints, and a thesis spine before outlining."""
+        if (
+            self.llm is None
+            or not hasattr(self.llm, "chat")
+            or len(tasks) < 3
+            or (not self.corpus_digest and not kg_brief)
+        ):
+            return ""
+        self._emit("synthesize_links", "Stage 0.5: Discovering cross-branch links, unifying invariants, and thesis spine...")
+        sys_prompt = (
+            "You are a Senior Research Strategist synthesizing a multi-agent research run BEFORE a paper is outlined.\n"
+            "Do NOT repeat task-by-task summaries. Your sole job is to uncover deeper cross-branch connections and "
+            "propose a sharp, argument-driven synthesis memo with exactly four concise sections:\n"
+            "1. **Thesis Spine**: One overarching scientific thesis (2–3 sentences) and 3–4 cross-cutting insights "
+            "that organize the paper as a unified argument rather than a branch-by-branch catalog.\n"
+            "2. **Unifying Mathematical / Algorithmic Invariants**: Identify shared mechanisms, trade-offs, or "
+            "structural laws that explain multiple separate branches simultaneously (citing source [#id] tags).\n"
+            "3. **Cross-Branch Constraints & Contradiction Propagation**: Using the KG shared-symbol bridges and "
+            "contradiction chains, explain where a theorem/bound in one branch constrains, refutes, or explains "
+            "empirical behavior in another.\n"
+            "4. **Canonical Theory-vs-Experiment Ledger**: Reconcile counting/notation conflicts across tasks and "
+            "explicitly separate executed empirical measurements from analytic projections or open gaps."
+        )
+        user_parts = [f"Research Question: {self.question or 'See corpus digest'}"]
+        if self.corpus_digest:
+            user_parts.append(f"=== STAGE 0 MASTER DIGEST ===\n{self.corpus_digest[:28000]}")
+        if kg_brief:
+            user_parts.append(f"=== KNOWLEDGE GRAPH STRUCTURAL BRIEF ===\n{kg_brief[:8000]}")
+        try:
+            memo = (
+                self.llm.chat(
+                    [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": "\n\n".join(user_parts)},
+                    ],
+                    temperature=0.2,
+                )
+                or ""
+            ).strip()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("paper-agent Stage 0.5 cross-task synthesis failed (%s); continuing", exc)
+            return ""
+        if len(memo) > 8000:
+            memo = memo[:7980].rstrip() + "\n... (truncated)"
+        self.synthesis_memo = memo
+        if memo:
+            self._emit("synthesize_links", f"Compiled Stage 0.5 Cross-Task Synthesis Memo ({len(memo):,} chars)")
+        return memo
+
     def run(self) -> str:
         """Execute the multi-turn agentic paper creation loop."""
         if not self.report_text.strip():
@@ -835,6 +886,15 @@ class PaperAgentLoop:
                 "formally proved (`PROVES`/`ASSUMES`) vs. empirically benchmarked (`BENCHMARKS`) claims. "
                 "Use `query_graph(..., hops=2)` and `find_graph_paths(source, target)` to discover deeper multi-hop "
                 "links between concepts, theorems, and formulas across separate branches."
+            )
+
+        synthesis_memo = self._synthesize_cross_task_links(tasks, kg_brief)
+        if synthesis_memo:
+            initial_user_prompt += (
+                "\n\n=== STAGE 0.5: CROSS-TASK SYNTHESIS & NOVEL-LINK MEMO ===\n"
+                f"{synthesis_memo}\n\n"
+                "Organize your `set_outline` around this Thesis Spine rather than a flat task catalog, and include "
+                "a Unified Cross-Mechanism Comparison Table synthesizing all major branches on shared axes."
             )
 
         messages: list[dict[str, Any]] = [

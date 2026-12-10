@@ -1630,6 +1630,129 @@ def test_orchestrator_handles_human_direction_and_qa_messages(server_env):
     assert new_task.state == "queued"
 
 
+def test_orchestrator_periodic_cross_pollination_spawns_from_kg_bridges(server_env):
+    url = f"http://127.0.0.1:{server_env['port']}/mcp"
+    store = server_env["store"]
+    _arm_running(store, question="Unify adversarial A* waste bounds")
+    t1 = store.add_task("Branch A bound", "d", "research", 10, "verified", "o")
+    store.set_result(t1.id, "Proved W(N) <= N/2.")
+    t2 = store.add_task("Branch B benchmark", "d", "code", 10, "verified", "o")
+    store.set_result(t2.id, "Benchmarked decoy W(N).")
+    store.ingest_kg_payload(
+        t1.id,
+        {
+            "nodes": [
+                {"name": "W(N)", "kind": "Symbol", "summary": "Waste ratio"},
+                {"name": "ThmA", "kind": "Theorem", "summary": "Ceiling"},
+            ],
+            "edges": [{"src": "ThmA", "src_kind": "Theorem", "relation": "USES_SYMBOL", "dst": "W(N)", "dst_kind": "Symbol"}],
+        },
+    )
+    store.ingest_kg_payload(
+        t2.id,
+        {
+            "nodes": [{"name": "DecoyBench", "kind": "Experiment", "summary": "Decoy benchmark"}],
+            "edges": [{"src": "DecoyBench", "src_kind": "Experiment", "relation": "USES_SYMBOL", "dst": "W(N)", "dst_kind": "Symbol"}],
+        },
+    )
+
+    cfg = EreborConfig(max_decomposition_tasks=20)
+    orch = Orchestrator(cfg)
+    orch.url = url
+    orch.question = "Unify adversarial A* waste bounds"
+    orch._cross_pollination_interval = 2
+
+    seen_prompts: list[str] = []
+
+    class FakeCrossLLM:
+        last_from_reasoning = False
+
+        def chat(self, messages, **_kw):
+            seen_prompts.append(messages[-1]["content"])
+            return (
+                "code | hard | Cross-branch W(N) empirical tightness test | "
+                "Test whether DecoyBench achieves ThmA's W(N) ceiling at N=64,128. | depends_on: none"
+            )
+
+    orch.llm = FakeCrossLLM()  # type: ignore[assignment]
+
+    async def _go():
+        async with EreborClient(url).connect() as c:
+            tasks = [
+                {"id": t1.id, "title": t1.title, "state": "verified"},
+                {"id": t2.id, "title": t2.title, "state": "verified"},
+            ]
+            c1 = await orch._maybe_cross_pollinate(c, {"status": "running"}, tasks)
+            # Second call at same verified count must not double-fire
+            c2 = await orch._maybe_cross_pollinate(c, {"status": "running"}, tasks)
+            return c1, c2
+
+    created1, created2 = asyncio.run(_go())
+    assert len(created1) == 1
+    assert created2 == []
+    assert seen_prompts and "Symbol:W(N)" in seen_prompts[0]
+    new_t = store.get_task(created1[0])
+    assert new_t is not None
+    assert "Cross-branch W(N)" in new_t.title
+    assert new_t.state == "queued"
+
+
+def test_orchestrator_direction_requested_count_bypasses_max_decomposition_tasks(server_env):
+    url = f"http://127.0.0.1:{server_env['port']}/mcp"
+    store = server_env["store"]
+    _arm_running(store, question="Stress-test A* at large N")
+    # Already exceed max_decomposition_tasks=2 before the human direction arrives
+    for i in range(1, 4):
+        t = store.add_task(f"Pre-existing {i}", "d", "research", 10, "verified", "o")
+        store.set_result(t.id, f"Done {i}.")
+    m = store.add_orchestrator_message(
+        "Create 8 large-N benchmark tasks",
+        kind="direction",
+        requested_count=8,
+    )
+
+    cfg = EreborConfig(max_decomposition_tasks=2)
+    orch = Orchestrator(cfg)
+    orch.url = url
+    orch._decomposed_question = "Stress-test A* at large N"
+
+    call_n = 0
+
+    class BatchDirectionLLM:
+        last_from_reasoning = False
+
+        def chat(self, messages, **_kw):
+            nonlocal call_n
+            call_n += 1
+            if call_n == 1:
+                lines = [
+                    f"code | medium | Large-N Bench {i} | Run benchmark {i}. | depends_on: none"
+                    for i in range(1, 6)
+                ]
+                return "Starting large-N benchmarks.\nNEW_TASKS:\n" + "\n".join(lines)
+            lines = [
+                f"code | medium | Large-N Bench {i} | Run benchmark {i}. | depends_on: none"
+                for i in range(6, 9)
+            ]
+            return "NEW_TASKS:\n" + "\n".join(lines)
+
+    orch.llm = BatchDirectionLLM()  # type: ignore[assignment]
+
+    async def _go():
+        async with EreborClient(url).connect() as c:
+            await orch._tick(c)
+
+    asyncio.run(_go())
+
+    by_id = {x["id"]: x for x in store.get_orchestrator_messages()}
+    ans = by_id[m["id"]]
+    assert ans["status"] == "answered"
+    assert len(ans["tasks_created"]) == 8
+    assert len(store.get_tasks(["queued"])) == 8
+
+
+
+
 
 
 

@@ -225,8 +225,10 @@ def build_agents_router(ctx: DashboardContext) -> APIRouter:
             return "<div class='sw-empty'>No questions yet. Ask about queue progress, bottlenecks, findings, or tell the orchestrator to queue specific tasks.</div>"
         blocks: list[str] = []
         for m in messages:
+            req_n = int(m.get("requested_count") or 0)
+            dir_label = f"Direction &rarr; {req_n} Task{'s' if req_n != 1 else ''}" if req_n > 0 else "Direction &rarr; Tasks"
             tag = (
-                "<span class='pill state-queued'>Direction &rarr; Tasks</span>"
+                f"<span class='pill state-queued'>{dir_label}</span>"
                 if m.get("kind") == "direction"
                 else "<span class='pill state-running'>Question</span>"
             )
@@ -257,14 +259,19 @@ def build_agents_router(ctx: DashboardContext) -> APIRouter:
         return "".join(blocks)
 
     @router.post("/orchestrator/direction")
-    def orchestrator_set_direction(direction: str = Form(""), action: str = Form("save")) -> RedirectResponse:
+    def orchestrator_set_direction(
+        direction: str = Form(""),
+        action: str = Form("save"),
+        count: int = Form(0),
+    ) -> RedirectResponse:
         act = (action or "save").strip().lower()
         if act == "clear":
             store.set_steering_direction("")
         else:
             store.set_steering_direction(direction)
             if act == "spawn" and (direction or "").strip():
-                store.add_orchestrator_message(direction.strip(), kind="direction")
+                req_n = max(1, min(100, int(count))) if int(count or 0) > 0 else 0
+                store.add_orchestrator_message(direction.strip(), kind="direction", requested_count=req_n)
         return RedirectResponse(url="/orchestrator", status_code=303)
 
     @router.post("/orchestrator/ask")
@@ -299,8 +306,10 @@ def build_agents_router(ctx: DashboardContext) -> APIRouter:
             f"<form method='post' action='/orchestrator/direction'>"
             f"<textarea name='direction' rows='3' style='width:100%; box-sizing:border-box; margin-bottom:.5rem' "
             f"placeholder='e.g. Focus on bounded-density grids (p <= 0.25) and benchmark against Jump Point Search instead of more literature surveys...'>{_escape(cur_dir)}</textarea>"
-            f"<div class='sw-fields'>"
+            f"<div class='sw-fields' style='align-items:center'>"
             f"<button type='submit' name='action' value='save' class='sw-btn sw-btn-primary'>Save Direction</button>"
+            f"<label class='dim' style='font-size:.82rem; display:inline-flex; align-items:center; gap:.3rem; margin-left:.35rem'>"
+            f"Tasks: <input type='number' name='count' value='5' min='1' max='100' style='width:68px'></label>"
             f"<button type='submit' name='action' value='spawn' class='sw-btn'>Save &amp; Create Tasks</button>"
             f"{clear_dir_btn}"
             f"</div></form></div>"
@@ -367,8 +376,10 @@ def build_agents_router(ctx: DashboardContext) -> APIRouter:
             return '<div class="sw-empty">No questions yet. Ask about queue progress, bottlenecks, findings, or tell the orchestrator to queue specific tasks.</div>';
           }
           return msgs.map(function(m){
+            var reqN = Number(m.requested_count || 0);
+            var dirLbl = reqN > 0 ? ('Direction &rarr; ' + reqN + (reqN === 1 ? ' Task' : ' Tasks')) : 'Direction &rarr; Tasks';
             var tag = m.kind === 'direction'
-              ? '<span class="pill state-queued">Direction &rarr; Tasks</span>'
+              ? '<span class="pill state-queued">' + dirLbl + '</span>'
               : '<span class="pill state-running">Question</span>';
             var ans = m.status === 'pending'
               ? '<div class="dim" style="margin-top:.35rem"><em>Waiting for orchestrator to respond...</em></div>'

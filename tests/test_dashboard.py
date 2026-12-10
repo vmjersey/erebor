@@ -1077,6 +1077,29 @@ def test_memory_page_displays_verified_memory_tokens_card(client):
     assert f"{expected_chars:,} chars across 1 verified" in r.text
 
 
+def test_orchestrator_direction_custom_task_count(client):
+    tc, store = client
+    r0 = tc.get("/orchestrator")
+    assert r0.status_code == 200
+    assert "name='count'" in r0.text
+
+    r1 = tc.post(
+        "/orchestrator/direction",
+        data={"direction": "Run large-N JPS and MovingAI benchmarks", "action": "spawn", "count": "12"},
+        follow_redirects=False,
+    )
+    assert r1.status_code == 303
+    msgs = store.get_orchestrator_messages()
+    assert len(msgs) == 1
+    assert msgs[0]["kind"] == "direction"
+    assert msgs[0]["requested_count"] == 12
+
+    r2 = tc.get("/orchestrator")
+    assert r2.status_code == 200
+    assert "Direction &rarr; 12 Tasks" in r2.text
+
+
+
 
 
 

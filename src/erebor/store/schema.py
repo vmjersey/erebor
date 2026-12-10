@@ -139,6 +139,7 @@ CREATE TABLE IF NOT EXISTS orchestrator_messages (
     response TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
     tasks_created TEXT NOT NULL DEFAULT '[]',
+    requested_count INTEGER NOT NULL DEFAULT 0,
     answered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_orch_msg_status ON orchestrator_messages(status);
@@ -170,6 +171,10 @@ _AGENT_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("hostname", "TEXT"),
     ("last_seen", "TEXT"),
     ("status_message", "TEXT"),
+)
+
+_ORCH_MSG_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("requested_count", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -207,4 +212,5 @@ def apply_schema_and_migrations(conn: sqlite3.Connection) -> None:
     existing_agent_cols = _ensure_columns(conn, "agents", _AGENT_MIGRATION_COLUMNS)
     if "workdir" not in existing_agent_cols or "uid" not in existing_agent_cols:
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_uid ON agents(uid)")
+    _ensure_columns(conn, "orchestrator_messages", _ORCH_MSG_MIGRATION_COLUMNS)
     conn.commit()

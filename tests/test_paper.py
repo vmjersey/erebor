@@ -778,6 +778,54 @@ def test_body_first_pending_order_and_set_abstract_tool():
     assert loop._audit_manuscript()["status"] == "PASS"
 
 
+def test_stage0_5_cross_task_synthesis_memo_injected(tmp_path):
+    store = TaskStore(tmp_path / "synth.db")
+    for i in range(1, 5):
+        t = store.add_task(f"Branch {i} finding", "d", "research", 10 - i, "verified", "o")
+        store.set_result(t.id, f"Result for branch {i} with formula W(N) = N/2.")
+
+    seen_prompts: list[str] = []
+
+    class SynthLLM:
+        def chat(self, messages, **_kw):
+            sys_msg = messages[0]["content"]
+            if "Senior Research Strategist" in sys_msg:
+                return "## Thesis Spine\nUnified geometric invariant explains all four branches."
+            return "Batch digest covering branches 1-4."
+
+        def chat_tools(self, messages, tools, **_kw):
+            if not seen_prompts:
+                seen_prompts.append(messages[-1]["content"])
+                return ChatResult(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="o1",
+                            name="set_outline",
+                            arguments={"title": "Synthesized Paper", "sections": ["1. Introduction", "2. Analysis", "Conclusion"]},
+                        ),
+                        ToolCall(id="s2", name="write_section", arguments={"heading": "2. Analysis", "content": "$$W(N)=N/2$$"}),
+                        ToolCall(id="s1", name="write_section", arguments={"heading": "1. Introduction", "content": "Intro."}),
+                        ToolCall(id="s3", name="write_section", arguments={"heading": "Conclusion", "content": "Done."}),
+                        ToolCall(id="a1", name="set_abstract", arguments={"abstract": "Unified abstract."}),
+                    ],
+                )
+            return ChatResult(content="", tool_calls=[ToolCall(id="f1", name="finalize_paper", arguments={})])
+
+    loop = PaperAgentLoop(
+        report_text="# Report\n\nSummary.",
+        question="Unified waste bounds?",
+        llm=SynthLLM(),
+        store=store,
+        max_turns=8,
+    )
+    out = loop.run()
+    assert "# Synthesized Paper" in out
+    assert "Unified geometric invariant" in loop.synthesis_memo
+    assert seen_prompts and "=== STAGE 0.5: CROSS-TASK SYNTHESIS & NOVEL-LINK MEMO ===" in seen_prompts[0]
+
+
+
 
 
 

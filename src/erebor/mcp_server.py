@@ -388,9 +388,31 @@ class EreborServer:
                 return json.dumps([])
             return json.dumps(self.vectors.search(query, k=k, agent_type=agent_type or None))
 
-        @s.tool(name="query_graph", description="Query the verified Research Knowledge Graph for canonical symbols, theorems, assumptions, algorithms, experiments, citations, and their 1-hop typed relations.")
-        def query_graph(query: str = "", kind: str = "", limit: int = 15) -> str:
-            return json.dumps(self.store.query_kg(query=query, kind=kind, limit=limit))
+        @s.tool(name="query_graph", description="Query the verified Research Knowledge Graph for canonical symbols, theorems, assumptions, algorithms, experiments, citations, and their 1-hop or 2-hop typed relations.")
+        def query_graph(
+            query: str = "",
+            kind: str = "",
+            limit: int = 15,
+            src_kind: str = "",
+            relation: str = "",
+            dst_kind: str = "",
+            hops: int = 1,
+        ) -> str:
+            return json.dumps(
+                self.store.query_kg(
+                    query=query,
+                    kind=kind,
+                    limit=limit,
+                    src_kind=src_kind,
+                    relation=relation,
+                    dst_kind=dst_kind,
+                    hops=hops,
+                )
+            )
+
+        @s.tool(name="get_kg_bridges", description="Return deterministic 2-hop cross-task KG bridges (shared symbols/assumptions, contradiction propagation chains, and theory-vs-empirical coverage).")
+        def get_kg_bridges(limit: int = 12) -> str:
+            return json.dumps(self.store.kg_cross_task_bridges(limit=limit))
 
         @s.tool(name="register_agent", description="Register an agent harness with the daemon. Agent identity is anchored by workdir/agent_uid, so reconnecting from the same run directory reuses the same agent id.")
         def register_agent(name: str, agent_type: str, workdir: str = "", hostname: str = "", agent_uid: str = "", pid: int | None = None) -> str:

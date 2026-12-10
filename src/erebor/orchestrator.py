@@ -97,6 +97,8 @@ class Orchestrator:
         self._completion_asked = False
         self._expansion_stopped = False
         self._last_early_stop_verified = 0
+        self._cross_pollination_interval = max(0, int(getattr(cfg, "cross_pollination_interval", 25) or 25))
+        self._last_cross_pollination_verified = 0
         self._last_tick = ""
         self._last_tick_ts = 0.0
         self._announced_question = ""
@@ -745,18 +747,26 @@ class Orchestrator:
                 continue
             kind = str(msg.get("kind") or "question").strip().lower()
             prompt = str(msg.get("prompt") or "").strip()
+            req_count = max(0, min(100, int(msg.get("requested_count") or 0)))
             await self._hb(c, "answering", f"handling human {kind} #{mid}", prompt[:120])
             created_ids: list[int] = []
             try:
                 if not self.llm:
                     reply = f"(No orchestrator LLM configured)\n\n{snapshot}"
                 elif kind == "direction":
+                    target_n = req_count if req_count > 0 else 6
+                    count_clause = (
+                        f"EXACTLY {target_n} distinct pipe-delimited tasks"
+                        if req_count > 0
+                        else "1 to 6 pipe-delimited tasks"
+                    )
                     sys_prompt = (
                         "You are the Erebor Research Orchestrator. The human operator has provided a new "
-                        "steering direction and requested concrete new tasks to enact it.\n"
+                        "steering direction and requested concrete new tasks to enact it "
+                        "(these human-requested tasks intentionally bypass max_decomposition_tasks).\n"
                         "Respond with:\n"
                         "1. A concise 1-3 sentence summary of how you are enacting this direction.\n"
-                        "2. A line containing exactly `NEW_TASKS:` followed by 1 to 6 pipe-delimited tasks:\n"
+                        f"2. A line containing exactly `NEW_TASKS:` followed by {count_clause}:\n"
                         "   TYPE | DIFFICULTY | TITLE | description | depends_on: none\n"
                         "   (TYPE must be one of the configured agent types; DIFFICULTY is easy, medium, or hard.)"
                     )
@@ -765,20 +775,50 @@ class Orchestrator:
                         f"SWARM STATE:\n{snapshot}\n\nNEW HUMAN DIRECTION:\n{prompt}",
                     )
                     reply, task_part = (raw.split("NEW_TASKS:", 1) + [""])[:2] if "NEW_TASKS:" in raw else (raw, raw)
-                    items = self._parse_decomposition(task_part, allowed_types=self._effective_agent_types())[:6]
-                    if items:
-                        created_ids = await self._create_batch(c, items, parent=None)
+                    collected = self._parse_decomposition(task_part, allowed_types=self._effective_agent_types())[:target_n]
+                    # If the user requested an explicit count and the first batch returned fewer, top up in up to 2 extra passes.
+                    seen_titles = {str(self._unpack_item(it)[0]).strip().lower() for it in collected}
+                    for _extra in range(2):
+                        if req_count <= 0 or len(collected) >= target_n:
+                            break
+                        rem = target_n - len(collected)
+                        already = ", ".join(str(self._unpack_item(it)[0]) for it in collected)
+                        extra_raw = await self._judge_chat(
+                            sys_prompt,
+                            (
+                                f"SWARM STATE:\n{snapshot}\n\nNEW HUMAN DIRECTION:\n{prompt}\n\n"
+                                f"Already drafted ({len(collected)}/{target_n}): {already}\n"
+                                f"Generate EXACTLY {rem} MORE distinct non-duplicate tasks after `NEW_TASKS:`."
+                            ),
+                        )
+                        extra_part = extra_raw.split("NEW_TASKS:", 1)[1] if "NEW_TASKS:" in extra_raw else extra_raw
+                        more = self._parse_decomposition(extra_part, allowed_types=self._effective_agent_types())
+                        added_any = False
+                        for it in more:
+                            t_key = str(self._unpack_item(it)[0]).strip().lower()
+                            if t_key and t_key not in seen_titles:
+                                seen_titles.add(t_key)
+                                collected.append(it)
+                                added_any = True
+                                if len(collected) >= target_n:
+                                    break
+                        if not added_any:
+                            break
+                    if collected:
+                        created_ids = await self._create_batch(c, collected, parent=None)
                     reply = reply.strip() or (
                         f"Created {len(created_ids)} task(s) from your direction." if created_ids else raw.strip()
                     )
                 else:
+                    q_cap = req_count if req_count > 0 else 20
                     sys_prompt = (
                         "You are the Erebor Research Orchestrator answering a human operator's question or "
                         "instruction about the current research swarm.\n"
                         "- Ground every factual claim (task #IDs, counts, spend, status, KG entities) strictly in SWARM STATE.\n"
                         "- Be concise, direct, and actionable.\n"
                         "- ONLY if the operator explicitly asks you to create/add/queue new tasks, append a line "
-                        "`NEW_TASKS:` followed by 1-5 pipe-delimited tasks:\n"
+                        f"`NEW_TASKS:` followed by the requested number of pipe-delimited tasks (up to {q_cap}; "
+                        "human-requested tasks bypass max_decomposition_tasks):\n"
                         "  TYPE | DIFFICULTY | TITLE | description | depends_on: none\n"
                         "- Otherwise do NOT output `NEW_TASKS:`."
                     )
@@ -788,12 +828,18 @@ class Orchestrator:
                     )
                     if "NEW_TASKS:" in raw:
                         reply_part, task_part = raw.split("NEW_TASKS:", 1)
-                        items = self._parse_decomposition(task_part, allowed_types=self._effective_agent_types())[:5]
+                        items = self._parse_decomposition(task_part, allowed_types=self._effective_agent_types())[:q_cap]
                         if items:
                             created_ids = await self._create_batch(c, items, parent=None)
                         reply = reply_part.strip() or f"Created {len(created_ids)} task(s)."
                     else:
                         reply = raw.strip()
+                if created_ids:
+                    self._completion_asked = False
+                    try:
+                        await c.tool("set_run_steering", awaiting_steering=False)
+                    except Exception:  # noqa: BLE001
+                        pass
                 await c.tool(
                     "reply_orchestrator_message",
                     message_id=int(mid),
@@ -912,6 +958,98 @@ class Orchestrator:
                 console(f"create-work: decomposed question into {len(items)} sub-task(s) [{mix}]", to_log=False)
                 log.info("decomposed question into %s sub-task(s) [%s]: %s", len(items), mix, self.question)
         await self._expand_work(c, run=run)
+        await self._maybe_cross_pollinate(c, run, tasks)
+
+    async def _maybe_cross_pollinate(self, c: EreborClient, run: dict, tasks: list) -> list[int]:
+        """Periodically spawn 1–2 cross-branch synthesis / conjecture-testing tasks seeded by KG bridges."""
+        if (
+            run.get("status") != "running"
+            or self.llm is None
+            or self._cross_pollination_interval <= 0
+            or self._expansion_stopped
+        ):
+            return []
+        verified = [t for t in tasks if t.get("state") == "verified"]
+        v_count = len(verified)
+        if v_count < self._last_cross_pollination_verified + self._cross_pollination_interval:
+            return []
+        ceiling = int(self.cfg.max_decomposition_tasks or 0)
+        non_removed = sum(1 for t in tasks if t.get("state") != "removed")
+        if ceiling > 0 and non_removed >= ceiling:
+            self._last_cross_pollination_verified = v_count
+            return []
+
+        try:
+            bridges = _loads(await c.tool("get_kg_bridges", limit=10)) or {}
+        except Exception:  # noqa: BLE001
+            return []
+        shared = bridges.get("shared_bridges") or []
+        c_chains = bridges.get("contradiction_chains") or []
+        tve = bridges.get("theory_vs_empirical") or {}
+        if not shared and not c_chains:
+            return []
+
+        self._last_cross_pollination_verified = v_count
+        lines = [
+            f"Research question: {self.question}",
+            f"Verified tasks completed so far: {v_count}",
+            "Cross-Task KG Shared-Symbol / Shared-Assumption Bridges:",
+        ]
+        for b in shared[:8]:
+            lines.append(f"  - {b.get('hub')} (spans {b.get('task_count')} tasks): {', '.join(b.get('linked') or [])}")
+        if c_chains:
+            lines.append("Contradiction Propagation Chains:")
+            for ch in c_chains[:6]:
+                lines.append(f"  - {ch.get('chain')}" + (f" ({ch.get('detail')})" if ch.get("detail") else ""))
+        th_only = tve.get("theory_only_examples") or []
+        if th_only:
+            lines.append(f"Theory-only claims lacking empirical benchmarks: {', '.join(th_only[:6])}")
+        recent_titles = [str(t.get("title") or "") for t in verified[-15:]]
+        if recent_titles:
+            lines.append("Recent verified task titles (do NOT duplicate): " + "; ".join(recent_titles))
+        roles_block = self._configured_roles_block()
+        if roles_block:
+            lines.append(roles_block)
+        if self._steering_direction:
+            lines.append(self._direction_block().strip())
+
+        sys_prompt = (
+            "You are the Erebor Research Orchestrator designing high-leverage CROSS-POLLINATION tasks.\n"
+            "Inspect the Knowledge Graph's cross-task shared-symbol bridges, contradiction propagation chains, "
+            "and theory-only gaps below. Propose 1 to 2 novel, concrete tasks that:\n"
+            "  (a) Formulate and prove or empirically test a NEW unifying conjecture/bound linking two separate branches, OR\n"
+            "  (b) Empirically benchmark a theory-only claim or test how a refutation propagates to downstream constructions.\n"
+            "Output ONLY 1–2 pipe-delimited task lines in the exact format:\n"
+            "TYPE | DIFFICULTY | TITLE | detailed actionable description with explicit success criteria | depends_on: none"
+        )
+        llm = self.llm
+        try:
+            answer = await self._judge(
+                lambda: llm.chat(
+                    [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": "\n".join(lines)},
+                    ]
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("cross-pollination LLM call failed: %s", exc)
+            return []
+        if getattr(llm, "last_from_reasoning", False):
+            return []
+        raw_items = self._parse_decomposition(answer, allowed_types=self._effective_agent_types())[:2]
+        if not raw_items:
+            return []
+        if ceiling > 0:
+            raw_items = raw_items[: max(0, ceiling - non_removed)]
+        if not raw_items:
+            return []
+        items = [self._unpack_item(it) for it in raw_items]
+        created = await self._create_batch(c, items, parent=None)
+        if created:
+            console(f"cross-pollination: spawned {len(created)} cross-branch synthesis task(s) at {v_count} verified (#{created})")
+            log.info("cross-pollination spawned %s task(s) at %s verified: %s", len(created), v_count, created)
+        return created
 
     async def _maybe_early_stop(self, c: EreborClient, tasks: list, ceiling: int) -> bool:
         """Check whether verified findings already sufficiently answer the research question.
