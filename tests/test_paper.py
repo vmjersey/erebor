@@ -429,4 +429,279 @@ def test_parse_report_sections_slices_by_line_not_char():
     assert sections[1]["content"] == "Body of second section."
 
 
+def test_paper_agent_dedup_search_cap_and_kg_citation_seeding(tmp_path, monkeypatch):
+    import erebor.paper as paper_pkg
+    from erebor.paper.loop import PaperAgentLoop
+    from erebor.store.db import TaskStore
+
+    store = TaskStore(tmp_path / "p.db")
+    t1 = store.add_task("T1", "desc", "research", 10, "verified", "o")
+    store.set_result(t1.id, "Verified result body " * 50)
+    store.upsert_kg_node("arXiv:2202.13415", "Citation", "Barber et al. (2023) NexCP", source_task_id=t1.id)
+
+    web_calls = 0
+
+    def _fake_web(_ctx, args):
+        nonlocal web_calls
+        web_calls += 1
+        return f"web result for {args.get('query')}"
+
+    monkeypatch.setattr(paper_pkg, "run_web_search", _fake_web)
+
+    loop = PaperAgentLoop(report_text="# Report\n\nIntro.", question="Q?", store=store)
+    # KG citation was seeded into source_refs at init
+    assert any("2202.13415" in r for r in loop.source_refs)
+
+    # Duplicate read_task_result is blocked
+    first_read = loop._dispatch_tool("read_task_result", {"task_id": t1.id})
+    assert "Verified result body" in first_read
+    second_read = loop._dispatch_tool("read_task_result", {"task_id": t1.id})
+    assert "ALREADY READ" in second_read
+
+    # Duplicate web_search is blocked
+    r1 = loop._dispatch_tool("web_search", {"query": "Asai Fukunaga  tie-breaking"})
+    assert "web result" in r1
+    r2 = loop._dispatch_tool("web_search", {"query": "  asai   fukunaga tie-breaking "})
+    assert "ALREADY SEARCHED" in r2
+    assert web_calls == 1
+
+    # External search budget cap kicks in after MAX_EXTERNAL_SEARCHES unique calls
+    for i in range(2, loop._dispatcher.MAX_EXTERNAL_SEARCHES + 2):
+        out = loop._dispatch_tool("web_search", {"query": f"unique query {i}"})
+        if i <= loop._dispatcher.MAX_EXTERNAL_SEARCHES:
+            assert "web result" in out
+        else:
+            assert "EXTERNAL SEARCH BUDGET REACHED" in out
+    assert web_calls == loop._dispatcher.MAX_EXTERNAL_SEARCHES
+
+
+def test_paper_agent_pacing_nudge_and_finish_length_recovery():
+    from erebor.llm import ChatResult, ChatToolCall
+    from erebor.paper.loop import PaperAgentLoop
+
+    seen_overrides: list[tuple[int | None, str | None]] = []
+    seen_nudges: list[str] = []
+
+    class PacedFakeLLM:
+        def __init__(self) -> None:
+            self.turns = 0
+            self.last_finish_reason = "stop"
+            self.config = type("_C", (), {"max_output_tokens": 8192, "reasoning_effort": "high"})()
+
+        def chat_tools(self, messages, tools, *, max_tokens=None, reasoning_effort=None):
+            self.turns += 1
+            seen_overrides.append((max_tokens, reasoning_effort))
+            last_user = messages[-1]["content"] if messages and messages[-1].get("role") == "user" else ""
+            if "BUDGET CHECK:" in last_user:
+                seen_nudges.append(last_user)
+            if self.turns <= 4:
+                self.last_finish_reason = "tool_calls"
+                return ChatResult(content="", tool_calls=[ChatToolCall(id=f"c{self.turns}", name="list_verified_tasks", arguments={})])
+            if self.turns == 5:
+                # Simulate Turn 29 finish=length truncation inside reasoning
+                self.last_finish_reason = "length"
+                return ChatResult(content="", tool_calls=[])
+            if self.turns == 6:
+                self.last_finish_reason = "tool_calls"
+                return ChatResult(
+                    content="",
+                    tool_calls=[
+                        ChatToolCall(
+                            id="o1",
+                            name="set_outline",
+                            arguments={"title": "Recovered Paper", "abstract": "Concise abstract.", "sections": ["Introduction", "Conclusion"]},
+                        ),
+                        ChatToolCall(id="s1", name="write_section", arguments={"heading": "Introduction", "content": "Intro text."}),
+                        ChatToolCall(id="s2", name="write_section", arguments={"heading": "Conclusion", "content": "Conclusion text."}),
+                    ],
+                )
+            self.last_finish_reason = "tool_calls"
+            return ChatResult(content="", tool_calls=[ChatToolCall(id="f1", name="finalize_paper", arguments={})])
+
+    loop = PaperAgentLoop(
+        report_text="# Report\n\n## Finding\n\nSome finding.",
+        question="Test Q?",
+        llm=PacedFakeLLM(),
+        max_turns=12,
+    )
+    out = loop.run()
+    assert "# Recovered Paper" in out
+    assert "Intro text." in out
+    assert len(seen_nudges) >= 1  # outline pacing nudge fired at turn 4 (max_turns // 3)
+    # After turn 5 hit finish=length, turn 6 received adapted max_tokens=16384 and reasoning_effort='medium'
+    assert seen_overrides[5] == (16384, "medium")
+
+
+def test_paper_agent_stage0_reviews_every_verified_task_across_batches(tmp_path):
+    import json
+    from erebor.llm import ChatResult, ChatToolCall
+    from erebor.paper.loop import PaperAgentLoop
+    from erebor.store.db import TaskStore
+
+    store = TaskStore(tmp_path / "full_corpus.db")
+    created_ids: list[int] = []
+    for i in range(1, 13):
+        t = store.add_task(f"Verified Task {i}", f"Goal {i}", "research", 10, "verified", "o")
+        store.set_result(t.id, f"Unique finding F{i}: " + ("detail " * 400))  # ~2800 chars each -> ~33k chars total
+        created_ids.append(t.id)
+
+    batch_calls: list[str] = []
+    seen_initial_prompt: list[str] = []
+
+    class FullReviewLLM:
+        def __init__(self) -> None:
+            self.last_finish_reason = "stop"
+            # Small max_input_tokens so 12 tasks MUST split across multiple batches
+            self.config = type("_C", (), {"max_input_tokens": 7000, "max_output_tokens": 4096, "reasoning_effort": ""})()
+
+        def chat(self, messages, **_kw):
+            text = messages[-1]["content"]
+            batch_calls.append(text)
+            return f"Digest covering: {text[:120]}"
+
+        def chat_tools(self, messages, tools, **_kw):
+            if not seen_initial_prompt:
+                seen_initial_prompt.append(messages[-1]["content"])
+                return ChatResult(
+                    content="",
+                    tool_calls=[
+                        ChatToolCall(
+                            id="o1",
+                            name="set_outline",
+                            arguments={"title": "Complete Coverage Paper", "abstract": "Covers all 12 tasks.", "sections": ["Intro", "Conclusion"]},
+                        ),
+                        ChatToolCall(id="s1", name="write_section", arguments={"heading": "Intro", "content": "All findings covered."}),
+                        ChatToolCall(id="s2", name="write_section", arguments={"heading": "Conclusion", "content": "Complete synthesis."}),
+                    ],
+                )
+            return ChatResult(content="", tool_calls=[ChatToolCall(id="f1", name="finalize_paper", arguments={})])
+
+    loop = PaperAgentLoop(
+        report_text="# Report\n\nSummary.",
+        question="Full coverage Q?",
+        llm=FullReviewLLM(),
+        store=store,
+        max_turns=10,
+    )
+    out = loop.run()
+    assert "# Complete Coverage Paper" in out
+    # Every single one of the 12 verified tasks was reviewed in Stage 0 across multiple batches
+    assert loop.reviewed_task_ids == set(created_ids)
+    assert len(batch_calls) >= 2
+    assert f"all 12/12 tasks reviewed" in seen_initial_prompt[0]
+
+    # Batch read_task_results tool reads multiple tasks in one call
+    batch_res = json.loads(loop._dispatch_tool("read_task_results", {"task_ids": created_ids[:3]}))
+    assert batch_res["count"] == 3
+    assert [t["id"] for t in batch_res["tasks"]] == created_ids[:3]
+
+
+def test_audit_manuscript_flags_ref_placeholders_and_missing_display_math():
+    loop = PaperAgentLoop(report_text=SAMPLE_REPORT, question="Hodge question")
+    loop.manuscript.title = "Test Paper"
+    loop.manuscript.abstract = "A concise abstract."
+    loop.manuscript.outline = ["Introduction", "Conclusion"]
+    loop.manuscript.sections = {
+        "Introduction": "We study $X$ and $(p,p)$ classes.",
+        "Conclusion": "The result holds for all $p$.",
+    }
+    loop.manuscript.references = [
+        'Deligne, Pierre. "The Hodge Conjecture." 2006. As recorded in the verified corpus; full venue metadata not available in the run artefacts.',
+    ]
+
+    audit = loop._audit_manuscript()
+    assert audit["status"] == "NEEDS_REVISION"
+    assert any("meta/placeholder text" in i for i in audit["issues"])
+    assert any("display equations" in w for w in audit["warnings"])
+
+    # Clean bibliography + display math clears both
+    loop.manuscript.sections["Introduction"] += "\n\n$$H^{p,p}(X) \\cap H^{2p}(X, \\mathbb{Q})$$\n"
+    loop.manuscript.references = [
+        'Deligne, Pierre. "The Hodge Conjecture." In The Millennium Prize Problems, AMS, 2006.',
+    ]
+    audit2 = loop._audit_manuscript()
+    assert audit2["status"] == "PASS"
+    assert not audit2["issues"]
+    assert not audit2["warnings"]
+
+
+def test_paper_kg_structural_brief_and_relational_query_graph(tmp_path):
+    store = TaskStore(tmp_path / "kg_paper.db")
+    t1 = store.add_task("Prove bound", "desc", "research", 10, "verified", "o")
+    store.set_result(t1.id, "Proved W <= N/2.")
+    t2 = store.add_task("Refute wall trap", "desc", "research", 9, "verified", "o")
+    store.set_result(t2.id, "Wall trap oracle count is below minimum.")
+
+    store.ingest_kg_payload(
+        t1.id,
+        {
+            "nodes": [
+                {"name": "W(N)", "kind": "Symbol", "summary": "Oracle-normalized waste ratio"},
+                {"name": "UpperBoundThm", "kind": "Theorem", "summary": "W(N) <= N^2/(2N-1)"},
+                {"name": "WallTrapClaim", "kind": "Theorem", "summary": "Claimed 30% domination"},
+                {"name": "FiveKeyBench", "kind": "Experiment", "summary": "Empty grid benchmark"},
+                {"name": "MonotoneDecoy", "kind": "Algorithm", "summary": "Deterministic decoy grid"},
+            ],
+            "edges": [
+                {"src": "UpperBoundThm", "src_kind": "Theorem", "relation": "USES_SYMBOL", "dst": "W(N)", "dst_kind": "Symbol"},
+                {"src": "UpperBoundThm", "src_kind": "Theorem", "relation": "PROVES", "dst": "W(N)", "dst_kind": "Symbol", "detail": "tight bound"},
+                {"src": "UpperBoundThm", "src_kind": "Theorem", "relation": "CONTRADICTS", "dst": "WallTrapClaim", "dst_kind": "Theorem", "detail": "impossible at N=128"},
+                {"src": "FiveKeyBench", "src_kind": "Experiment", "relation": "BENCHMARKS", "dst": "MonotoneDecoy", "dst_kind": "Algorithm"},
+            ],
+        },
+    )
+
+    seen_prompts: list[str] = []
+
+    class CaptureLLM:
+        def chat_tools(self, messages, tools, **_kw):
+            if not seen_prompts:
+                seen_prompts.append(messages[-1]["content"])
+                return ChatResult(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="o1",
+                            name="set_outline",
+                            arguments={"title": "KG Paper", "abstract": "Abstract.", "sections": ["Intro", "Conclusion"]},
+                        ),
+                        ToolCall(id="s1", name="write_section", arguments={"heading": "Intro", "content": "$$W(N) \\le N/2$$"}),
+                        ToolCall(id="s2", name="write_section", arguments={"heading": "Conclusion", "content": "Done."}),
+                    ],
+                )
+            return ChatResult(content="", tool_calls=[ToolCall(id="f1", name="finalize_paper", arguments={})])
+
+    loop = PaperAgentLoop(
+        report_text="# Report\n\nSummary.",
+        question="Waste bounds?",
+        llm=CaptureLLM(),
+        store=store,
+        max_turns=6,
+    )
+    out = loop.run()
+    assert "# KG Paper" in out
+    assert seen_prompts
+    prompt = seen_prompts[0]
+    assert "=== KNOWLEDGE GRAPH STRUCTURAL BRIEF ===" in prompt
+    assert "CONTRADICTS" in prompt
+    assert "WallTrapClaim" in prompt
+    assert "`W(N)`" in prompt
+    assert "BENCHMARKS" in prompt
+
+    # Relational query_graph tool supports relation / src_kind / dst_kind filters
+    q_res = json.loads(
+        loop._dispatch_tool(
+            "query_graph",
+            {"relation": "CONTRADICTS", "src_kind": "Theorem", "dst_kind": "Theorem"},
+        )
+    )
+    assert q_res["count"] >= 1
+    names = {n["name"] for n in q_res["nodes"]}
+    assert "UpperBoundThm" in names or "WallTrapClaim" in names
+
+
+
+
+
+
 

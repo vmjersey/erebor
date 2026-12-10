@@ -142,6 +142,14 @@ CREATE TABLE IF NOT EXISTS orchestrator_messages (
     answered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_orch_msg_status ON orchestrator_messages(status);
+CREATE TABLE IF NOT EXISTS paper_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version INTEGER NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    verified_tasks INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
 """
 
 _TASK_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (

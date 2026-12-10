@@ -25,6 +25,7 @@ def build_app(
     artefacts_path: str = "artefacts",
     orchestrator_stale_seconds: float = 60.0,
     llm: LLMClient | None = None,
+    paper_max_turns: int = 30,
 ) -> FastAPI:
     """Construct the Erebor FastAPI dashboard and mount its modular domain routers."""
     app = FastAPI(title="Erebor Dashboard")
@@ -35,6 +36,7 @@ def build_app(
         artefacts_path=artefacts_path,
         orchestrator_stale_seconds=orchestrator_stale_seconds,
         llm=llm,
+        paper_max_turns=paper_max_turns,
     )
     app.state.dashboard_context = ctx
 

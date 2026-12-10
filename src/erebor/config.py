@@ -89,6 +89,11 @@ class PodmanConfig:
 
 
 @dataclass
+class PaperConfig:
+    max_turns: int = 30  # max LLM tool-calling turns for agentic research paper generation
+
+
+@dataclass
 class BudgetConfig:
     max_tokens: int = 0  # 0 = unlimited
     max_money: float = 0.0  # 0 = unlimited
@@ -119,6 +124,7 @@ class EreborConfig:
     sqlite_path: str = "erebor.db"
     artefacts_path: str = "artefacts"
     podman: PodmanConfig = field(default_factory=PodmanConfig)
+    paper: PaperConfig = field(default_factory=PaperConfig)
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     pricing: dict[str, tuple[float, float]] = field(default_factory=dict)  # model -> (in,out) per 1M tokens
     lease_ttl_seconds: float = 240.0
@@ -413,6 +419,12 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
 
     if "podman" in data:
         cfg.podman = parse_podman(data["podman"])
+    if isinstance(data.get("paper"), dict):
+        cfg.paper = PaperConfig(
+            max_turns=max(1, int(data["paper"].get("max_turns", cfg.paper.max_turns))),
+        )
+    elif "paper_max_turns" in data:
+        cfg.paper = PaperConfig(max_turns=max(1, int(data["paper_max_turns"])))
 
     if "budget" in data:
         raw_budget = data["budget"]

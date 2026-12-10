@@ -355,13 +355,115 @@ class TaskStore:
             self.set_run(rs)
             return rs
 
-    def save_paper(self, paper: str) -> RunState:
-        """Persist a generated research paper in run_state."""
+    @staticmethod
+    def _extract_paper_title(markdown: str) -> str:
+        for line in (markdown or "").splitlines():
+            s = line.strip()
+            if s.startswith("# "):
+                return s[2:].strip()[:200]
+        return "Research Paper"
+
+    def save_paper(self, paper: str, *, archive: bool = True) -> RunState:
+        """Persist a generated research paper in run_state and (when `archive=True`) append to paper_versions."""
+        clean = (paper or "").strip()
         with self._lock:
             rs = self.get_run()
-            rs.final_paper = paper.strip() or None
+            prev = (rs.final_paper or "").strip()
+            rs.final_paper = clean or None
             self.set_run(rs)
+            if clean:
+                with self._conn:
+                    row = self._conn.execute("SELECT MAX(version) AS mv FROM paper_versions").fetchone()
+                    max_v = int(row["mv"] or 0) if row else 0
+                    verified_cnt = int(
+                        self._conn.execute("SELECT COUNT(*) FROM tasks WHERE state='verified'").fetchone()[0]
+                    )
+                    # Backfill legacy final_paper as v1 so pre-existing papers aren't lost on regeneration.
+                    if max_v == 0 and prev and prev != clean:
+                        self._conn.execute(
+                            "INSERT INTO paper_versions(version, title, content, verified_tasks, created_at) "
+                            "VALUES(?, ?, ?, ?, ?)",
+                            (1, self._extract_paper_title(prev), prev, verified_cnt, rs.started_at or _now()),
+                        )
+                        max_v = 1
+                    if archive:
+                        next_v = max_v + 1
+                        self._conn.execute(
+                            "INSERT INTO paper_versions(version, title, content, verified_tasks, created_at) "
+                            "VALUES(?, ?, ?, ?, ?)",
+                            (next_v, self._extract_paper_title(clean), clean, verified_cnt, _now()),
+                        )
             return rs
+
+    def list_paper_versions(self) -> list[dict[str, Any]]:
+        """List all saved paper versions newest-first (metadata only, without full content)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, version, title, LENGTH(content) AS length, verified_tasks, created_at "
+                "FROM paper_versions ORDER BY version DESC, id DESC"
+            ).fetchall()
+            if rows:
+                return [
+                    {
+                        "id": int(r["id"]),
+                        "version": int(r["version"]),
+                        "title": r["title"] or "Research Paper",
+                        "length": int(r["length"] or 0),
+                        "verified_tasks": int(r["verified_tasks"] or 0),
+                        "created_at": r["created_at"] or "",
+                    }
+                    for r in rows
+                ]
+            rs = self.get_run()
+            if rs.final_paper:
+                return [
+                    {
+                        "id": 0,
+                        "version": 1,
+                        "title": self._extract_paper_title(rs.final_paper),
+                        "length": len(rs.final_paper),
+                        "verified_tasks": int(
+                            self._conn.execute("SELECT COUNT(*) FROM tasks WHERE state='verified'").fetchone()[0]
+                        ),
+                        "created_at": rs.started_at or "",
+                    }
+                ]
+        return []
+
+    def get_paper_version(self, version: int) -> dict[str, Any] | None:
+        """Fetch a specific paper version (including full markdown content) by version number."""
+        v = int(version)
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT id, version, title, content, verified_tasks, created_at "
+                "FROM paper_versions WHERE version=? ORDER BY id DESC LIMIT 1",
+                (v,),
+            ).fetchone()
+            if r:
+                return {
+                    "id": int(r["id"]),
+                    "version": int(r["version"]),
+                    "title": r["title"] or "Research Paper",
+                    "content": r["content"] or "",
+                    "length": len(r["content"] or ""),
+                    "verified_tasks": int(r["verified_tasks"] or 0),
+                    "created_at": r["created_at"] or "",
+                }
+            if v == 1:
+                rs = self.get_run()
+                if rs.final_paper:
+                    return {
+                        "id": 0,
+                        "version": 1,
+                        "title": self._extract_paper_title(rs.final_paper),
+                        "content": rs.final_paper,
+                        "length": len(rs.final_paper),
+                        "verified_tasks": int(
+                            self._conn.execute("SELECT COUNT(*) FROM tasks WHERE state='verified'").fetchone()[0]
+                        ),
+                        "created_at": rs.started_at or "",
+                    }
+        return None
 
     def set_agent_types(self, agent_types: list[dict[str, Any]]) -> None:
         """Persist orchestrator-defined [[agent_types]] JSON in run_state for workers to inherit."""

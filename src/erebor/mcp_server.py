@@ -114,6 +114,7 @@ class EreborServer:
         podman: PodmanConfig | None = None,
         max_requeues: int = 3,
         api_key: str = "",
+        paper_max_turns: int = 30,
     ) -> None:
         del agent_types  # retained for signature compatibility; agent_types are stored in SQLite
         self.store = store
@@ -125,6 +126,7 @@ class EreborServer:
         self.podman = podman or PodmanConfig()
         self.max_requeues = int(max_requeues)
         self.api_key = (api_key or "").strip()
+        self.paper_max_turns = max(1, int(paper_max_turns or 30))
         self.server = MCPServer("erebor", instructions="Erebor Automated Research Platform MCP interface.")
         self._register_tools()
         self._register_resources()
@@ -591,7 +593,7 @@ class EreborServer:
             return json.dumps({"ok": True, "status": rs.status, "tasks_verified": count})
 
         @s.tool(name="create_paper", description="Compile the final report into a publication-grade academic research paper.")
-        def create_paper() -> str:
+        def create_paper(max_turns: int | None = None) -> str:
             from .paper import generate_research_paper, write_paper_markdown
 
             rs = self.store.get_run()
@@ -602,6 +604,7 @@ class EreborServer:
                     report_text = self.store.format_report(verified_tasks, question=rs.question)
             if not report_text.strip():
                 return json.dumps({"ok": False, "error": "No final report or verified tasks available"})
+            eff_turns = max(1, int(max_turns)) if max_turns is not None else self.paper_max_turns
             paper_text = generate_research_paper(
                 report_text,
                 question=rs.question,
@@ -609,6 +612,7 @@ class EreborServer:
                 store=self.store,
                 vectors=self.vectors,
                 artefacts_path=self.artefacts_path,
+                max_turns=eff_turns,
             )
             self.store.save_paper(paper_text)
             saved_path = write_paper_markdown(self.artefacts_path, paper_text)

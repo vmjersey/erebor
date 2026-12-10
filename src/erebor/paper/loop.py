@@ -67,9 +67,30 @@ class PaperAgentLoop:
 
         self.intro, self.report_sections = _parse_report_sections(report_text)
         self.source_refs = _extract_references(report_text)
+        self._seed_kg_citations()
         self.external_search_corpus: list[str] = []
+        self.corpus_digest: str = ""
+        self.reviewed_task_ids: set[int] = set()
         self._tool_ctx = ToolContext(workdir=artefacts_path)
         self._dispatcher = PaperToolDispatcher(self)
+
+    def _seed_kg_citations(self) -> None:
+        """Seed `source_refs` from verified Knowledge Graph Citation nodes so citations are known up front."""
+        if self.store is None or not hasattr(self.store, "query_kg"):
+            return
+        try:
+            res = self.store.query_kg(kind="Citation", limit=50)
+        except Exception:  # noqa: BLE001
+            return
+        seen = {r.strip().lower() for r in self.source_refs}
+        for node in (res or {}).get("nodes") or []:
+            name = str(node.get("name") or "").strip()
+            summary = str(node.get("summary") or "").strip()
+            entry = f"{name} — {summary}" if (name and summary and name.lower() not in summary.lower()) else (summary or name)
+            key = entry.strip().lower()
+            if entry and key not in seen:
+                seen.add(key)
+                self.source_refs.append(entry)
 
     def _emit(self, stage: str, message: str, push_manuscript: bool = False) -> None:
         console(f"  paper-agent [{stage}] {message}")
@@ -177,8 +198,26 @@ class PaperAgentLoop:
                 "Verify via `arxiv_search`/`web_search` or remove fabricated citations."
             )
 
+        _placeholder_re = re.compile(
+            r"(?:not available in (?:the )?(?:run )?art[ei]facts?|metadata not available|"
+            r"as recorded in (?:the )?verified corpus|venue unknown|details? not available)",
+            re.I,
+        )
+        placeholder_refs = [ref for ref in self.manuscript.references if _placeholder_re.search(ref)]
+        if placeholder_refs:
+            issues.append(
+                f"Bibliography entries contain meta/placeholder text: {placeholder_refs}. "
+                "Verify complete venue/year metadata via `arxiv_search`/`web_search` (or omit unverifiable commentary cleanly) and update via `set_references`."
+            )
+
         if not self.manuscript.references:
             warnings.append("Bibliography is empty. Call `set_references` with verified sources.")
+
+        if rendered and "$$" not in rendered and "$" in rendered:
+            warnings.append(
+                "Manuscript uses only inline math (`$...$`) with no display equations (`$$...$$`). "
+                "Format key theorems, definitions, recurrences, and bounds in display LaTeX blocks (`$$...$$`)."
+            )
 
         self.manuscript.audited = True
         status = "PASS" if not issues else "NEEDS_REVISION"
@@ -275,7 +314,7 @@ class PaperAgentLoop:
                 meta=f"Progress: section {idx}/{len(planned_sections)}\n",
                 heading=heading,
                 ctx_json=ctx_json[:6000],
-                sec_json=sec_json[:4000],
+                sec_json=(self.corpus_digest[:12000] if self.corpus_digest else sec_json[:4000]),
             )
             sec_body = self.llm.chat(
                 [
@@ -400,6 +439,237 @@ class PaperAgentLoop:
             if sec_body.strip():
                 self._dispatch_tool("write_section", {"heading": heading, "content": sec_body})
 
+    def _batch_char_budget(self) -> int:
+        """Compute per-batch character budget dynamically from the LLM's `max_input_tokens`."""
+        llm_cfg = getattr(self.llm, "config", None)
+        max_in = int(getattr(llm_cfg, "max_input_tokens", 0) or 0)
+        if max_in > 0:
+            return max(12_000, min(160_000, int(max_in * 4 * 0.45)))
+        return 64_000
+
+    def _batch_tasks_by_budget(self, tasks: list[dict[str, Any]], char_budget: int | None = None) -> list[list[dict[str, Any]]]:
+        """Partition 100% of verified tasks into context-safe batches with zero tasks dropped."""
+        budget = max(4000, int(char_budget or self._batch_char_budget()))
+        batches: list[list[dict[str, Any]]] = []
+        cur: list[dict[str, Any]] = []
+        cur_chars = 0
+        for t in tasks:
+            body = str(t.get("result") or "")
+            entry_len = len(str(t.get("title") or "")) + len(body) + 80
+            if cur and cur_chars + entry_len > budget:
+                batches.append(cur)
+                cur = []
+                cur_chars = 0
+            cur.append(t)
+            cur_chars += entry_len
+        if cur:
+            batches.append(cur)
+        return batches
+
+    def _review_all_tasks(self, tasks: list[dict[str, Any]]) -> str:
+        """Stage 0: Review EVERY verified task in dynamic context-safe batches so zero work is missed."""
+        if not tasks or self.llm is None or not hasattr(self.llm, "chat"):
+            return ""
+        from concurrent.futures import ThreadPoolExecutor
+
+        batches = self._batch_tasks_by_budget(tasks)
+        self._emit(
+            "review_corpus",
+            f"Stage 0: Reviewing all {len(tasks)} verified task(s) across {len(batches)} batch(es)...",
+        )
+        batch_sys = (
+            "You are a meticulous Research Synthesizer preparing a complete inventory for an academic paper.\n"
+            "You MUST review EVERY task in the batch below — do not skip any task.\n"
+            "Produce a dense, structured digest preserving:\n"
+            "1. Key theorems, lemmas, closed-form formulas, exact constants, and bounds.\n"
+            "2. Novel algorithms, constructions, and formal specifications.\n"
+            "3. Concrete benchmark numbers, scaling results, and empirical measurements.\n"
+            "4. Falsified claims, counterexamples, negative findings, and caveats.\n"
+            "5. Verified bibliographic citations (authors, year, title, arXiv/DOI/venue).\n"
+            "Cite source task IDs as [#id] for traceability (the final paper author will strip them)."
+        )
+
+        def _summarize_batch(idx_batch: tuple[int, list[dict[str, Any]]]) -> tuple[int, str, list[int]]:
+            b_idx, batch = idx_batch
+            tids = [int(t["id"]) for t in batch]
+            blocks = [
+                f"### Task #{t['id']}: {t['title']}\n{t['result']}"
+                for t in batch
+            ]
+            user_msg = (
+                f"Research Question: {self.question or 'See tasks'}\n"
+                f"Batch {b_idx}/{len(batches)} covering {len(batch)} verified task(s) "
+                f"({', '.join(f'#{i}' for i in tids)}):\n\n" + "\n\n---\n\n".join(blocks)
+            )
+            digest = self.llm.chat(
+                [
+                    {"role": "system", "content": batch_sys},
+                    {"role": "user", "content": user_msg},
+                ],
+                temperature=0.1,
+            )
+            self._emit(
+                "review_corpus",
+                f"Reviewed batch {b_idx}/{len(batches)} ({len(batch)} task(s): #{tids[0]}..#{tids[-1]})",
+            )
+            return b_idx, (digest or "").strip(), tids
+
+        workers = min(4, max(1, len(batches)))
+        results: list[tuple[int, str, list[int]]] = []
+        if workers == 1:
+            results.append(_summarize_batch((1, batches[0])))
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for res in pool.map(_summarize_batch, enumerate(batches, 1)):
+                    results.append(res)
+
+        results.sort(key=lambda x: x[0])
+        parts: list[str] = []
+        for b_idx, text, tids in results:
+            self.reviewed_task_ids.update(tids)
+            if text:
+                parts.append(f"## Batch {b_idx} (Tasks {', '.join(f'#{i}' for i in tids)})\n{text}")
+        combined = "\n\n".join(parts)
+
+        # If combined digest still exceeds our target budget, run one recursive reduce pass so
+        # the authoring loop starts with a context-safe master digest covering all 100% of tasks.
+        max_digest_chars = self._batch_char_budget()
+        if len(combined) > max_digest_chars:
+            self._emit(
+                "review_corpus",
+                f"Consolidating {len(batches)} batch digests ({len(combined):,} chars) into master digest...",
+            )
+            combined = (
+                self.llm.chat(
+                    [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Consolidate the batch digests below into one unified, deduplicated Master Research Digest "
+                                "covering EVERY major finding, theorem, formula, algorithm, benchmark table, falsification, "
+                                "and verified citation across all batches. Preserve exact numbers and formulas; drop repetition."
+                            ),
+                        },
+                        {"role": "user", "content": combined},
+                    ],
+                    temperature=0.1,
+                )
+                or combined[:max_digest_chars]
+            ).strip()
+
+        self.corpus_digest = combined
+        # Harvest any newly surfaced references from the full corpus digest
+        extra_refs = _extract_references(combined)
+        if extra_refs:
+            seen = {r.strip().lower() for r in self.source_refs}
+            for r in extra_refs:
+                if r.strip().lower() not in seen:
+                    seen.add(r.strip().lower())
+                    self.source_refs.append(r)
+        self._emit(
+            "review_corpus",
+            f"Completed full review of all {len(self.reviewed_task_ids)}/{len(tasks)} verified task(s) "
+            f"({len(self.corpus_digest):,} char master digest)",
+        )
+        return self.corpus_digest
+
+    def _build_kg_structural_brief(self, max_chars: int = 6000) -> str:
+        """Build a compact Knowledge Graph Structural Brief (contradictions, canonical symbols, proof/benchmark links)."""
+        if self.store is None or not hasattr(self.store, "query_kg"):
+            return ""
+        try:
+            stats = self.store.kg_stats() if hasattr(self.store, "kg_stats") else {}
+        except Exception:  # noqa: BLE001
+            stats = {}
+        total_nodes = int((stats or {}).get("nodes") or 0)
+        total_edges = int((stats or {}).get("edges") or 0)
+        if total_nodes == 0 and total_edges == 0:
+            return ""
+
+        sections: list[str] = []
+        by_kind = (stats or {}).get("by_kind") or {}
+        by_rel = (stats or {}).get("by_relation") or {}
+        kind_str = ", ".join(f"{k}={v}" for k, v in sorted(by_kind.items()))
+        rel_str = ", ".join(f"{k}={v}" for k, v in sorted(by_rel.items(), key=lambda x: -x[1]))
+        sections.append(
+            f"Graph totals: {total_nodes} nodes ({kind_str or 'n/a'}), {total_edges} edges ({rel_str or 'n/a'})."
+        )
+
+        def _extract_triples(relation: str, limit: int) -> list[str]:
+            try:
+                res = self.store.query_kg(relation=relation, limit=limit)
+            except TypeError:
+                return []
+            except Exception:  # noqa: BLE001
+                return []
+            seen: set[tuple[str, str]] = set()
+            lines: list[str] = []
+            for node in (res or {}).get("nodes") or []:
+                src_label = f"{node.get('kind', '')}:{node.get('name', '')}".strip(":")
+                for edge in node.get("outgoing") or []:
+                    if str(edge.get("relation") or "").upper() != relation.upper():
+                        continue
+                    dst_label = f"{edge.get('target_kind', '')}:{edge.get('target', '')}".strip(":")
+                    key = (src_label.lower(), dst_label.lower())
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    detail = str(edge.get("detail") or "").strip()
+                    tid = edge.get("task_id")
+                    tid_tag = f" [#{tid}]" if tid is not None else ""
+                    det_tag = f" — {detail[:120]}" if detail else ""
+                    lines.append(f"- {src_label} --[{relation}]--> {dst_label}{det_tag}{tid_tag}")
+                    if len(lines) >= limit:
+                        return lines
+            return lines
+
+        contradictions = _extract_triples("CONTRADICTS", 25)
+        if contradictions:
+            sections.append(
+                f"### Explicit Contradictions / Refutations ({len(contradictions)} shown — ensure all major conflicts are resolved or noted):\n"
+                + "\n".join(contradictions)
+            )
+
+        try:
+            sym_res = self.store.query_kg(kind="Symbol", limit=60)
+            sym_nodes = list((sym_res or {}).get("nodes") or [])
+            sym_nodes.sort(
+                key=lambda n: len(n.get("incoming") or []) + len(n.get("outgoing") or []),
+                reverse=True,
+            )
+            sym_lines: list[str] = []
+            for n in sym_nodes[:25]:
+                name = str(n.get("name") or "").strip()
+                summ = str(n.get("summary") or "").strip()
+                deg = len(n.get("incoming") or []) + len(n.get("outgoing") or [])
+                if name:
+                    sym_lines.append(f"- `{name}` (deg={deg}): {summ[:120]}" if summ else f"- `{name}` (deg={deg})")
+            if sym_lines:
+                sections.append(
+                    f"### Canonical Symbols (top {len(sym_lines)} by graph degree — keep notation consistent):\n"
+                    + "\n".join(sym_lines)
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+        proves = _extract_triples("PROVES", 15)
+        if proves:
+            sections.append(f"### Key Proof Links (PROVES, {len(proves)} shown):\n" + "\n".join(proves))
+
+        benchmarks = _extract_triples("BENCHMARKS", 15)
+        if benchmarks:
+            sections.append(f"### Key Empirical Benchmarks (BENCHMARKS, {len(benchmarks)} shown):\n" + "\n".join(benchmarks))
+
+        brief = "\n\n".join(sections)
+        if len(brief) > max_chars:
+            brief = brief[: max_chars - 24].rstrip() + "\n... (use `query_graph` for more)"
+        self._emit(
+            "kg_brief",
+            f"Compiled Knowledge Graph structural brief ({total_nodes} nodes, {total_edges} edges, "
+            f"{len(contradictions)} contradiction(s), {len(brief):,} chars)",
+        )
+        return brief
+
     def run(self) -> str:
         """Execute the multi-turn agentic paper creation loop."""
         if not self.report_text.strip():
@@ -423,8 +693,16 @@ class PaperAgentLoop:
         tasks = self._verified_tasks_list()
         self._emit("init", f"Indexed {len(tasks)} verified tasks/sections and {len(self.source_refs)} references")
 
-        toc = "\n".join(f"- [#{t['id']}] {t['title']}: {t['preview'][:140]}..." for t in tasks[:25])
-        refs_preview = "\n".join(f"- {r}" for r in self.source_refs[:15])
+        # Stage 0: Review 100% of verified tasks in dynamic context-safe batches before authoring.
+        if hasattr(self.llm, "chat") and tasks:
+            try:
+                self._review_all_tasks(tasks)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("paper-agent Stage 0 corpus review failed (%s); continuing with direct tools", exc)
+                self._emit("review_corpus", f"Corpus review error ({type(exc).__name__}); continuing with direct tools")
+
+        toc = "\n".join(f"- [#{t['id']}] {t['title']}" for t in tasks)
+        refs_preview = "\n".join(f"- {r}" for r in self.source_refs[:40])
 
         initial_user_prompt = PAPER_INITIAL_USER_TEMPLATE.format(
             question=self.question or "See report summary",
@@ -433,6 +711,27 @@ class PaperAgentLoop:
             toc=toc,
             refs_preview=refs_preview or "(inspect tasks for citations)",
         )
+        if self.corpus_digest:
+            initial_user_prompt += (
+                f"\n\n=== COMPLETE VERIFIED CORPUS REVIEW (all {len(self.reviewed_task_ids)}/{len(tasks)} tasks reviewed) ===\n"
+                f"{self.corpus_digest}\n\n"
+                "You have the complete synthesis of ALL verified tasks above so no branch or finding is missed. "
+                "Call `set_outline` right away. Then, when drafting core technical, theoretical, and benchmark sections, "
+                "call `read_task_results(task_ids=[...])` on the key source tasks so you include full proofs, display-math "
+                "equations (`$$...$$`), and complete empirical tables rather than high-level summaries. "
+                "Use `arxiv_search` / `web_search` to complete any citation missing full venue/author metadata."
+            )
+
+        kg_brief = self._build_kg_structural_brief()
+        if kg_brief:
+            initial_user_prompt += (
+                "\n\n=== KNOWLEDGE GRAPH STRUCTURAL BRIEF ===\n"
+                f"{kg_brief}\n\n"
+                "Use this structural map to keep canonical `Symbol` notation unified, address explicit `CONTRADICTS` "
+                "refutations, and distinguish formally proved (`PROVES`/`ASSUMES`) vs. empirically benchmarked "
+                "(`BENCHMARKS`) claims. You can also call `query_graph(relation='CONTRADICTS'|'PROVES'|'ASSUMES'|'BENCHMARKS'|'USES_SYMBOL', ...)` "
+                "for deeper relational queries."
+            )
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": resolve_paper_prompt("system")},
@@ -440,8 +739,23 @@ class PaperAgentLoop:
         ]
 
         critique_prompt_sent = False
+        outline_nudged = False
+        draft_nudged = False
         no_tool_streak = 0
         last_exc: Exception | None = None
+        outline_deadline = max(4, self.max_turns // 3)
+        draft_deadline = max(outline_deadline + 2, self.max_turns // 2)
+        eff_max_tokens: int | None = None
+        eff_reasoning: str | None = None
+
+        def _adapt_for_length() -> str:
+            nonlocal eff_max_tokens, eff_reasoning
+            llm_cfg = getattr(self.llm, "config", None)
+            cur_r = eff_reasoning if eff_reasoning is not None else str(getattr(llm_cfg, "reasoning_effort", "") or "")
+            cur_m = eff_max_tokens if eff_max_tokens is not None else int(getattr(llm_cfg, "max_output_tokens", 8192) or 8192)
+            eff_reasoning = "medium" if cur_r.strip().lower() == "high" else "low"
+            eff_max_tokens = min(32_768, max(8192, cur_m) * 2)
+            return f"reasoning_effort={eff_reasoning} max_tokens={eff_max_tokens}"
 
         try:
             for turn in range(1, self.max_turns + 1):
@@ -451,7 +765,15 @@ class PaperAgentLoop:
                 content = ""
                 if hasattr(self.llm, "chat_tools"):
                     try:
-                        cr = self.llm.chat_tools(messages, PAPER_TOOLS)
+                        from ..agent_loop import _call_with_llm_overrides
+
+                        cr = _call_with_llm_overrides(
+                            self.llm.chat_tools,
+                            messages,
+                            PAPER_TOOLS,
+                            max_tokens=eff_max_tokens,
+                            reasoning_effort=eff_reasoning,
+                        )
                         content = cr.content or ""
                         tool_calls = cr.tool_calls or []
                     except Exception as tool_exc:
@@ -464,6 +786,7 @@ class PaperAgentLoop:
                     return self._run_staged_llm_loop()
 
                 elapsed = time.time() - t0
+                finish = str(getattr(self.llm, "last_finish_reason", "") or "")
                 self._emit("llm_done", f"Turn {turn} responded in {elapsed:.1f}s ({len(tool_calls)} tool call(s))")
 
                 if tool_calls:
@@ -486,6 +809,32 @@ class PaperAgentLoop:
                         out = self._dispatch_tool(tc.name, tc.arguments)
                         messages.append({"role": "tool", "tool_call_id": tc.id, "content": out})
 
+                    if not self.manuscript.outline and turn >= outline_deadline and not outline_nudged:
+                        outline_nudged = True
+                        self._emit("nudge", f"Turn {turn}/{self.max_turns}: nudging agent to call set_outline and begin drafting")
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"BUDGET CHECK: You have used {turn}/{self.max_turns} turns and have NOT called `set_outline` yet. "
+                                    "STOP reading more tasks and STOP searching the web. Call `set_outline` NOW and begin drafting sections "
+                                    "with `write_section` using the verified evidence already in context."
+                                ),
+                            }
+                        )
+                    elif len(self.manuscript.sections) == 0 and turn >= draft_deadline and not draft_nudged:
+                        draft_nudged = True
+                        self._emit("nudge", f"Turn {turn}/{self.max_turns}: nudging agent to draft sections immediately")
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"BUDGET CHECK: You have used {turn}/{self.max_turns} turns with 0 sections drafted. "
+                                    "You MUST call `set_outline` (if unset) and `write_section` on your very next turn."
+                                ),
+                            }
+                        )
+
                     if self.manuscript.finalized:
                         if self.manuscript.pending_sections():
                             self.manuscript.finalized = False
@@ -506,6 +855,20 @@ class PaperAgentLoop:
                     continue
 
                 # No tool calls returned on this turn
+                if finish == "length":
+                    adapt_note = _adapt_for_length()
+                    self._emit("retry", f"Turn {turn} hit finish=length with 0 tool calls; adapting ({adapt_note})")
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your previous turn hit the output token limit before emitting a tool call. "
+                                "Keep internal reasoning brief and immediately emit a `set_outline` or `write_section` tool call."
+                            ),
+                        }
+                    )
+                    continue
+
                 no_tool_streak += 1
                 if turn == 1 and not self.manuscript.is_populated():
                     self._emit("fallback", "Model did not emit native tool_calls; switching to staged 4-phase agentic loop...")
@@ -561,7 +924,8 @@ class PaperAgentLoop:
         if self.require_llm:
             if last_exc is not None:
                 raise last_exc
-            raise RuntimeError("LLM paper generation failed without producing a manuscript.")
+            self._emit("fallback", "Tool loop ended without a populated manuscript; falling back to staged 4-phase LLM loop...")
+            return self._run_staged_llm_loop()
 
         return self._run_deterministic_loop()
 

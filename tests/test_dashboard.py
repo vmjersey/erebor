@@ -1001,6 +1001,85 @@ def test_orchestrator_tab_direction_and_qa_boxes(client):
     assert store.get_orchestrator_messages() == []
 
 
+def test_paper_version_history_view_and_download(client):
+    tc, store = client
+    store.add_task("T1", "d", "research", 10, "verified", "o")
+    store.save_paper("# First Draft Paper\n\nInitial findings v1.")
+    store.add_task("T2", "d", "code", 10, "verified", "o")
+    store.save_paper("# Second Revised Paper\n\nUpdated findings v2 with benchmarks.")
+
+    versions = store.list_paper_versions()
+    assert [v["version"] for v in versions] == [2, 1]
+    assert versions[0]["title"] == "Second Revised Paper"
+    assert versions[0]["verified_tasks"] == 2
+    assert versions[1]["title"] == "First Draft Paper"
+    assert versions[1]["verified_tasks"] == 1
+
+    # /paper shows latest (v2) plus Paper History table with v2 and v1
+    r_latest = tc.get("/paper")
+    assert r_latest.status_code == 200
+    assert "Paper History" in r_latest.text
+    assert "Updated findings v2 with benchmarks." in r_latest.text
+    assert "First Draft Paper" in r_latest.text
+    assert "/paper?v=1" in r_latest.text
+    assert "/paper/download?v=1" in r_latest.text
+
+    # /paper?v=1 displays the archived v1 paper with Back to latest link
+    r_v1 = tc.get("/paper?v=1")
+    assert r_v1.status_code == 200
+    assert "Initial findings v1." in r_v1.text
+    assert "v1 (archived)" in r_v1.text
+    assert "Back to latest" in r_v1.text
+
+    # /paper/download?v=1 downloads v1 as paper-v1.md; /paper/download downloads latest as paper.md
+    dl_v1 = tc.get("/paper/download?v=1")
+    assert dl_v1.status_code == 200
+    assert "Initial findings v1." in dl_v1.text
+    assert dl_v1.headers["content-disposition"] == 'attachment; filename="paper-v1.md"'
+
+    dl_latest = tc.get("/paper/download")
+    assert dl_latest.status_code == 200
+    assert "Updated findings v2" in dl_latest.text
+    assert dl_latest.headers["content-disposition"] == 'attachment; filename="paper.md"'
+
+    # /paper/api includes versions metadata and supports ?v=N for in-place loading; unknown version returns 404
+    papi = tc.get("/paper/api").json()
+    assert len(papi["versions"]) == 2
+    assert papi["is_latest"] is True
+    papi_v1 = tc.get("/paper/api?v=1").json()
+    assert papi_v1["version"] == 1
+    assert papi_v1["is_latest"] is False
+    assert "Initial findings v1." in papi_v1["paper"]
+    assert "Initial findings v1." in papi_v1["paper_html"]
+    assert tc.get("/paper/api?v=99").status_code == 404
+    assert tc.get("/paper?v=99").status_code == 404
+    assert tc.get("/paper/download?v=99").status_code == 404
+
+    # Partial progress saves (archive=False) update live preview without creating extra version rows
+    store.save_paper("# Partial draft...", archive=False)
+    assert len(store.list_paper_versions()) == 2
+
+
+def test_memory_page_displays_verified_memory_tokens_card(client):
+    tc, store = client
+    t1 = store.add_task("Verified 1", "Desc 1", "research", 10, "verified", "o")
+    store.set_result(t1.id, "A" * 400)
+    t2 = store.add_task("Queued 2", "Desc 2", "research", 10, "queued", "o")
+    store.set_result(t2.id, "B" * 4000)  # not verified -> must NOT be counted
+
+    expected_chars = len(f"Verified 1\nDesc 1\n===RESULT===\n{'A' * 400}")
+    expected_tokens = max(1, expected_chars // 4)
+
+    r = tc.get("/memory")
+    assert r.status_code == 200
+    assert "Memory Tokens" in r.text
+    assert f"~{expected_tokens:,}" in r.text
+    assert f"{expected_chars:,} chars across 1 verified" in r.text
+
+
+
+
+
 
 
 

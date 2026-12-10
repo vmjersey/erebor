@@ -108,6 +108,24 @@ PAPER_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "read_task_results",
+            "description": "Read the full verified results for multiple tasks in a single call (batch version of read_task_result).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "List of task IDs to read in one batch.",
+                    }
+                },
+                "required": ["task_ids"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "read_artefact",
             "description": "Read a specific artefact file saved by a task (e.g., code, tables, or markdown notes).",
             "parameters": {
@@ -141,14 +159,18 @@ PAPER_TOOLS: list[dict[str, Any]] = [
             "name": "query_graph",
             "description": (
                 "Query the verified Research Knowledge Graph for canonical symbols, theorems, assumptions, "
-                "algorithms, experiments, citations, and their 1-hop typed relations."
+                "algorithms, experiments, citations, and their typed directed relations "
+                "(e.g., CONTRADICTS, PROVES, ASSUMES, BENCHMARKS, IMPLEMENTS, DEFINES, USES_SYMBOL, CITES)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Optional keyword/symbol filter."},
-                    "kind": {"type": "string", "description": "Optional kind: Symbol, Theorem, Algorithm, Assumption, Experiment, Citation."},
-                    "limit": {"type": "integer", "description": "Max entities to return (default 20)."},
+                    "kind": {"type": "string", "description": "Optional entity kind: Symbol, Theorem, Algorithm, Assumption, Experiment, Citation."},
+                    "src_kind": {"type": "string", "description": "Optional source entity kind for directed triple filtering."},
+                    "relation": {"type": "string", "description": "Optional edge relation: CONTRADICTS, PROVES, ASSUMES, BENCHMARKS, IMPLEMENTS, DEFINES, USES_SYMBOL, CITES."},
+                    "dst_kind": {"type": "string", "description": "Optional target entity kind for directed triple filtering."},
+                    "limit": {"type": "integer", "description": "Max entities/triples to return (default 20)."},
                 },
                 "required": [],
             },
@@ -225,8 +247,17 @@ PAPER_TOOLS: list[dict[str, Any]] = [
 class PaperToolDispatcher:
     """Dispatches paper-agent tool calls against a ``PaperAgentLoop`` instance."""
 
+    MAX_EXTERNAL_SEARCHES = 8
+
     def __init__(self, loop: PaperAgentLoop) -> None:
         self._loop = loop
+        self._seen_searches: set[tuple[str, str]] = set()
+        self._seen_task_reads: set[int] = set()
+        self._external_search_count: int = 0
+
+    @staticmethod
+    def _norm_query(q: str) -> str:
+        return " ".join((q or "").strip().lower().split())
 
     def _tool_set_outline(self, args: dict[str, Any]) -> str:
         loop = self._loop
@@ -290,9 +321,17 @@ class PaperToolDispatcher:
     def _tool_read_task_result(self, args: dict[str, Any]) -> str:
         loop = self._loop
         tid = int(args.get("task_id") or 0)
+        if tid in self._seen_task_reads:
+            return json.dumps(
+                {
+                    "id": tid,
+                    "note": f"ALREADY READ task #{tid} earlier in this session. Reuse the content already in context.",
+                }
+            )
         if loop.store is not None:
             detail = loop.store.task_detail(tid)
             if detail and detail.get("task"):
+                self._seen_task_reads.add(tid)
                 t_dict = detail["task"]
                 arts = [a["name"] for a in (detail.get("artefacts") or [])]
                 loop._emit("read_task_result", f"Read task #{tid} '{t_dict.get('title')}'")
@@ -300,15 +339,28 @@ class PaperToolDispatcher:
                     {
                         "id": tid,
                         "title": t_dict.get("title"),
-                        "result": _clean_scaffolding(t_dict.get("result") or ""),
+                        "result": _clean_scaffolding(t_dict.get("result") or "")[:8000],
                         "artefacts": arts,
                     }
                 )
         for t in loop._verified_tasks_list():
             if t["id"] == tid:
+                self._seen_task_reads.add(tid)
                 loop._emit("read_task_result", f"Read section #{tid} '{t['title']}'")
-                return json.dumps({"id": tid, "title": t["title"], "result": t["result"], "artefacts": []})
+                return json.dumps({"id": tid, "title": t["title"], "result": str(t["result"])[:8000], "artefacts": []})
         return json.dumps({"error": f"No task or section found with id={tid}"})
+
+    def _tool_read_task_results(self, args: dict[str, Any]) -> str:
+        raw_ids = args.get("task_ids") or []
+        results: list[dict[str, Any]] = []
+        for raw in raw_ids:
+            try:
+                tid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            item = json.loads(self._tool_read_task_result({"task_id": tid}))
+            results.append(item)
+        return json.dumps({"count": len(results), "tasks": results})
 
     def _tool_read_artefact(self, args: dict[str, Any]) -> str:
         loop = self._loop
@@ -354,11 +406,34 @@ class PaperToolDispatcher:
         loop = self._loop
         query = str(args.get("query") or "").strip()
         kind = str(args.get("kind") or "").strip()
+        src_kind = str(args.get("src_kind") or "").strip()
+        relation = str(args.get("relation") or "").strip()
+        dst_kind = str(args.get("dst_kind") or "").strip()
         limit = int(args.get("limit") or 20)
         if loop.store is None or not hasattr(loop.store, "query_kg"):
             return json.dumps({"count": 0, "nodes": []})
-        res = loop.store.query_kg(query=query, kind=kind, limit=limit)
-        loop._emit("query_graph", f"KG query '{query[:40]}' (kind={kind or 'all'}) -> {res.get('count', 0)} node(s)")
+        try:
+            res = loop.store.query_kg(
+                query=query,
+                kind=kind,
+                limit=limit,
+                src_kind=src_kind,
+                relation=relation,
+                dst_kind=dst_kind,
+            )
+        except TypeError:
+            res = loop.store.query_kg(query=query, kind=kind, limit=limit)
+        flt = ", ".join(
+            p
+            for p in (
+                f"kind={kind}" if kind else "",
+                f"src={src_kind}" if src_kind else "",
+                f"rel={relation}" if relation else "",
+                f"dst={dst_kind}" if dst_kind else "",
+            )
+            if p
+        ) or "all"
+        loop._emit("query_graph", f"KG query '{query[:40]}' ({flt}) -> {res.get('count', 0)} node(s)")
         return json.dumps(res, default=str)[:8000]
 
     def _tool_read_report_section(self, args: dict[str, Any]) -> str:
@@ -375,7 +450,20 @@ class PaperToolDispatcher:
     def _tool_arxiv_search(self, args: dict[str, Any]) -> str:
         loop = self._loop
         q = str(args.get("query") or "")
-        loop._emit("arxiv_search", f"Querying arXiv for '{q[:50]}'")
+        norm = self._norm_query(q)
+        if ("arxiv_search", norm) in self._seen_searches:
+            return (
+                f"ALREADY SEARCHED (arxiv_search) for {q!r}. "
+                "Reuse the earlier results already in context and proceed to drafting with `set_outline` / `write_section`."
+            )
+        if self._external_search_count >= self.MAX_EXTERNAL_SEARCHES:
+            return (
+                f"EXTERNAL SEARCH BUDGET REACHED ({self.MAX_EXTERNAL_SEARCHES} calls used). "
+                "Stop searching and use the verified tasks, KG Citation nodes, and prior search results to draft sections now."
+            )
+        self._seen_searches.add(("arxiv_search", norm))
+        self._external_search_count += 1
+        loop._emit("arxiv_search", f"Querying arXiv for '{q[:50]}' ({self._external_search_count}/{self.MAX_EXTERNAL_SEARCHES})")
         pkg = sys.modules.get("erebor.paper")
         search_fn = getattr(pkg, "run_arxiv_search", _default_arxiv_search) if pkg is not None else _default_arxiv_search
         out = search_fn(loop._tool_ctx, args)
@@ -385,7 +473,20 @@ class PaperToolDispatcher:
     def _tool_web_search(self, args: dict[str, Any]) -> str:
         loop = self._loop
         q = str(args.get("query") or "")
-        loop._emit("web_search", f"Querying web for '{q[:50]}'")
+        norm = self._norm_query(q)
+        if ("web_search", norm) in self._seen_searches:
+            return (
+                f"ALREADY SEARCHED (web_search) for {q!r}. "
+                "Reuse the earlier results already in context and proceed to drafting with `set_outline` / `write_section`."
+            )
+        if self._external_search_count >= self.MAX_EXTERNAL_SEARCHES:
+            return (
+                f"EXTERNAL SEARCH BUDGET REACHED ({self.MAX_EXTERNAL_SEARCHES} calls used). "
+                "Stop searching and use the verified tasks, KG Citation nodes, and prior search results to draft sections now."
+            )
+        self._seen_searches.add(("web_search", norm))
+        self._external_search_count += 1
+        loop._emit("web_search", f"Querying web for '{q[:50]}' ({self._external_search_count}/{self.MAX_EXTERNAL_SEARCHES})")
         pkg = sys.modules.get("erebor.paper")
         search_fn = getattr(pkg, "run_web_search", _default_web_search) if pkg is not None else _default_web_search
         out = search_fn(loop._tool_ctx, args)
@@ -426,6 +527,7 @@ class PaperToolDispatcher:
         "read_manuscript": _tool_read_manuscript,
         "list_verified_tasks": _tool_list_verified_tasks,
         "read_task_result": _tool_read_task_result,
+        "read_task_results": _tool_read_task_results,
         "read_artefact": _tool_read_artefact,
         "search_context": _tool_search_context,
         "query_graph": _tool_query_graph,

@@ -563,11 +563,21 @@ def build_memory_router(ctx: DashboardContext) -> APIRouter:
         default_dist = getattr(vectors, "max_distance", None) if vectors is not None else None
         chunk_chars = getattr(vectors, "chunk_chars", 1500) if vectors is not None else 0
         chunk_overlap = getattr(vectors, "chunk_overlap", 200) if vectors is not None else 0
+        verified_chars = sum(
+            len(f"{t.title or ''}\n{t.description or ''}\n===RESULT===\n{t.result or ''}")
+            for t in verified_tasks
+        )
+        verified_tokens = sum(
+            max(1, len(f"{t.title or ''}\n{t.description or ''}\n===RESULT===\n{t.result or ''}") // 4)
+            for t in verified_tasks
+        )
 
         kpi_strip = (
             f"<div class='sw-kpi-grid'>"
             f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>Indexed Chunks</div>"
             f"<div class='sw-stat-value ok'>{chunk_count:,}</div><small>in ChromaDB vector store</small></div>"
+            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Memory Tokens</div>"
+            f"<div class='sw-stat-value'>~{verified_tokens:,}</div><small>{verified_chars:,} chars across {len(verified_tasks):,} verified</small></div>"
             f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Verified Tasks</div>"
             f"<div class='sw-stat-value'>{len(verified_tasks):,}</div><small>eligible for semantic memory</small></div>"
             f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Chunking</div>"

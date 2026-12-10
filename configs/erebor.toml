@@ -58,6 +58,9 @@ code = "python:3.12-slim"
 max_tokens = 0          # 0 = unlimited
 max_money = 0.0         # 0 = unlimited
 
+[paper]
+max_turns = 200          # max LLM tool-calling turns for agentic research paper generation
+
 # Per-model pricing (USD per 1M tokens), used when the API doesn't return cost.
 [pricing."gpt-4o-mini"]
 input = 0.15

@@ -362,6 +362,17 @@ def test_mcp_api_key_config_and_env_fallback(tmp_path, monkeypatch):
     assert load_agent_config(a2).daemon_api_key == "env-secret"
 
 
+def test_paper_max_turns_config(tmp_path):
+    p_default = tmp_path / "default.toml"
+    p_default.write_text("[mcp]\nport = 8000\n")
+    assert load_erebor_config(p_default).paper.max_turns == 30
+
+    p_custom = tmp_path / "custom.toml"
+    p_custom.write_text("[paper]\nmax_turns = 75\n")
+    assert load_erebor_config(p_custom).paper.max_turns == 75
+
+
+
 
 
 

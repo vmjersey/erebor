@@ -22,11 +22,13 @@ class PaperJobRunner:
         vectors: VectorStore | None,
         llm: LLMClient | None,
         artefacts_path: str,
+        max_turns: int = 30,
     ) -> None:
         self._store = store
         self._vectors = vectors
         self._llm = llm
         self._artefacts_path = artefacts_path
+        self._max_turns = max(1, int(max_turns or 30))
         self._lock = threading.Lock()
         self._state: dict[str, Any] = {
             "running": False,
@@ -55,7 +57,7 @@ class PaperJobRunner:
             if len(self._state["activity"]) > 100:
                 self._state["activity"] = self._state["activity"][-100:]
         if partial_md and partial_md.strip():
-            self._store.save_paper(partial_md)
+            self._store.save_paper(partial_md, archive=False)
 
     def has_report_source(self, rs: RunState) -> bool:
         if rs.final_report and rs.final_report.strip():
@@ -112,6 +114,7 @@ class PaperJobRunner:
                     store=self._store,
                     vectors=self._vectors,
                     artefacts_path=self._artefacts_path,
+                    max_turns=self._max_turns,
                     on_progress=self.record_progress,
                     require_llm=True,
                 )
@@ -141,6 +144,7 @@ class DashboardContext:
     artefacts_path: str = "artefacts"
     orchestrator_stale_seconds: float = 60.0
     llm: LLMClient | None = None
+    paper_max_turns: int = 30
     paper_runner: PaperJobRunner = field(init=False)
 
     def __post_init__(self) -> None:
@@ -149,6 +153,7 @@ class DashboardContext:
             vectors=self.vectors,
             llm=self.llm,
             artefacts_path=self.artefacts_path,
+            max_turns=self.paper_max_turns,
         )
 
     def artefact_path(self, relpath: str) -> Path:
