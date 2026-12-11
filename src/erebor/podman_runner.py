@@ -10,6 +10,7 @@ import re
 import subprocess
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -254,6 +255,25 @@ class PodmanRunner:
                 stderr=stderr,
             )
 
+    @staticmethod
+    def _new_container_name() -> str:
+        return f"erebor-{uuid.uuid4().hex[:12]}"
+
+    @staticmethod
+    def _force_remove_container(name: str) -> None:
+        """Force-kill and remove a container by name (prevents orphan containers after TimeoutExpired/SIGINT)."""
+        if not name:
+            return
+        try:
+            subprocess.run(
+                ["podman", "rm", "-f", name],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("podman rm -f %s failed: %s", name, exc)
+
     def run_script(
         self,
         code: str,
@@ -279,8 +299,10 @@ class PodmanRunner:
             tmp = Path(fh.name)
         os.chmod(tmp, 0o644)
         image = self._image_for(agent_type)
+        timeout = int(getattr(self.config, "timeout", 120) or 120)
+        cname = self._new_container_name()
         try:
-            cmd = ["podman", "run", "--rm"]
+            cmd = ["podman", "run", "--rm", "--name", cname]
             if workdir:
                 wpath = Path(workdir).resolve()
                 wpath.mkdir(parents=True, exist_ok=True)
@@ -294,11 +316,12 @@ class PodmanRunner:
                 if ppath.is_dir():
                     cmd += ["-v", f"{ppath}:/work/parents/task-{pid}:ro,z"]
             flags = self._effective_flags()
+            if not any(f == "--timeout" or f.startswith("--timeout=") for f in flags):
+                flags.append(f"--timeout={timeout + 10}")
             cmd += flags
             cmd += [image, "python", script_target]
-            timeout = int(getattr(self.config, "timeout", 120) or 120)
             t0 = time.monotonic()
-            log.info("podman run %s (flags=%s workdir=%s timeout=%ss)", image, " ".join(flags), workdir or "-", timeout)
+            log.info("podman run %s (name=%s flags=%s workdir=%s timeout=%ss)", image, cname, " ".join(flags), workdir or "-", timeout)
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
             elapsed = time.monotonic() - t0
             msg = (
@@ -312,9 +335,9 @@ class PodmanRunner:
                 log.info(msg)
             return self._classify_and_raise(image, proc.returncode, proc.stdout, proc.stderr)
         except subprocess.TimeoutExpired:
-            timeout = int(getattr(self.config, "timeout", 120) or 120)
-            log.warning("podman run %s timed out after %ss", image, timeout)
-            console(f"  -> podman run {image} timed out ({timeout}s)", to_log=False)
+            self._force_remove_container(cname)
+            log.warning("podman run %s (%s) timed out after %ss; force-removed container", image, cname, timeout)
+            console(f"  -> podman run {image} timed out ({timeout}s; container killed)", to_log=False)
             return RunResult(-1, "", f"container execution timed out after {timeout}s", image=image)
         except FileNotFoundError as exc:
             log.error("podman binary not found")
@@ -326,17 +349,25 @@ class PodmanRunner:
                 stderr="podman binary not found",
                 is_infra_error=True,
             ) from exc
+        except BaseException:
+            self._force_remove_container(cname)
+            raise
         finally:
             tmp.unlink(missing_ok=True)
 
     def run_container(self, agent_type: str | None = None, args: list[str] | None = None) -> RunResult:
         image = self._image_for(agent_type)
-        cmd = ["podman", "run", "--rm"] + self._effective_flags() + [image] + (args or [])
         timeout = int(getattr(self.config, "timeout", 120) or 120)
+        cname = self._new_container_name()
+        flags = self._effective_flags()
+        if not any(f == "--timeout" or f.startswith("--timeout=") for f in flags):
+            flags.append(f"--timeout={timeout + 10}")
+        cmd = ["podman", "run", "--rm", "--name", cname] + flags + [image] + (args or [])
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
-            log.warning("podman run %s timed out after %ss", image, timeout)
+            self._force_remove_container(cname)
+            log.warning("podman run %s (%s) timed out after %ss; force-removed container", image, cname, timeout)
             return RunResult(-1, "", f"container execution timed out after {timeout}s", image=image)
         except FileNotFoundError as exc:
             log.error("podman binary not found")
@@ -347,6 +378,9 @@ class PodmanRunner:
                 stderr="podman binary not found",
                 is_infra_error=True,
             ) from exc
+        except BaseException:
+            self._force_remove_container(cname)
+            raise
         return self._classify_and_raise(image, proc.returncode, proc.stdout, proc.stderr)
 
     def available(self) -> bool:

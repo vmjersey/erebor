@@ -373,5 +373,34 @@ def test_podman_available_and_check_image_treat_nonzero_as_failure(monkeypatch):
     assert PodmanRunner(PodmanConfig(images={"code": " localhost/erebor-sandbox:latest "}))._image_for("code") == "localhost/erebor-sandbox:latest"
 
 
+def test_podman_runner_force_removes_container_on_timeout(tmp_path, monkeypatch):
+    import subprocess
+    from erebor.config import PodmanConfig
+    from erebor.podman_runner import PodmanRunner
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        if cmd[:2] == ["podman", "run"]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=kw.get("timeout", 30))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    runner = PodmanRunner(PodmanConfig(timeout=30, images={"default": "localhost/erebor-sandbox:latest"}))
+    res = runner.run_script("while True: pass", workdir=str(tmp_path))
+
+    assert res.exit_code == -1
+    assert "timed out after 30s" in res.stderr
+    assert len(seen_cmds) == 2
+    run_cmd, rm_cmd = seen_cmds
+    assert "--name" in run_cmd
+    cname = run_cmd[run_cmd.index("--name") + 1]
+    assert cname.startswith("erebor-")
+    assert "--timeout=40" in run_cmd
+    assert rm_cmd == ["podman", "rm", "-f", cname]
+
+
+
 
 

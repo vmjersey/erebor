@@ -16,9 +16,9 @@ The primary control room for the active run:
   - **Stop (`POST /run/stop`):** Ends the run (`ended`) with a confirmation prompt, stopping further claiming and orchestration.
   - **Publish Report (`POST /publish-report`):** Compiles and publishes the final report from verified tasks and redirects to `/report`.
 - **Clickable Sidebar:** Instant filters for every state (`All`, `In queue`, `Ready`, `Blocked`, `Running`, `Awaiting verification`, `Verified`, `Failed`, `Removed`) and difficulty (`Easy`, `Medium`, `Hard`), each with hover tooltip definitions.
-- **Search & Filters:** Filter by `#id`, title, or description text, agent role, state, difficulty, and sort order.
+- **Search & Filters:** Filter by `#id`, title, or description text, agent role, state, difficulty, and sort order (including **Completed** timestamp).
 - **`+ Propose Task` Drawer:** Inject a new research task mid-run into `proposed` state (vetted and queued by the orchestrator).
-- **Task Table:** Displays `Blocked by` parent links (flagging permanently blocked tasks as `never runs`), requeue counts, stale unverified markers, and a quick `End` button.
+- **Task Table:** Displays `Blocked by` parent links (flagging permanently blocked tasks as `never runs`), requeue counts, **`Completed (UTC)`** timestamps for finished tasks, stale unverified markers, and a quick `End` button.
 
 ![Queue Dashboard](../assets/queue_dashboard.png)
 
@@ -40,7 +40,7 @@ Complete audit view for a single task:
 - **Result:** Full deliverable with one-click **Copy**.
 - **Usage:** Per-model token and cost attribution for this task.
 - **Live Activity & Raw Transcript:** Server-Sent Events (`/task/{id}/stream`) streaming tool calls, Podman executions, nudges, verification verdicts, and raw LLM tokens in real time.
-- **Review History & Artefacts:** Full orchestrator verdict log and inline viewer/downloader for every saved artefact (`result.md`, `last_execute.log`, Python scripts, plots, and nested subdirectory files).
+- **Review History & Artefacts:** Full orchestrator verdict log plus a collapsible, scrollable **Artefacts** card sorted newest-first with **`Completed (UTC)`** timestamps and inline viewer/downloader for every saved artefact (`result.md`, `last_execute.log`, Python scripts, plots, and nested subdirectory files).
 
 ### 4. Agents (`/agents`)
 Live worker fleet view:
@@ -49,11 +49,13 @@ Live worker fleet view:
 
 ### 5. Orchestrator (`/orchestrator`)
 - Displays orchestrator liveness (`active` vs `stuck`, based on `orchestrator_stale_seconds`), heartbeat age, current action, and a live-polling activity log (`/orchestrator/api`).
+- **Active Direction (`POST /orchestrator/direction`):** Persist steering guidance injected into future orchestrator decomposition, expansion, and verification prompts, or specify a custom **`Tasks: N`** count (`1–100`) and click **Save & Create Tasks** to spawn `N` new tasks immediately (bypassing `max_decomposition_tasks`).
+- **Ask About the Swarm (`POST /orchestrator/ask`):** Interactive Q&A panel backed by `orchestrator_messages` where you can ask about queue progress, bottlenecks, findings, or request targeted tasks; responses and created task links poll in live.
 
 ### 6. Verified Memory Explorer (`/memory`)
 Two tabs for inspecting verified-only memory:
-- **Semantic Search (`/memory`):** Query ChromaDB directly with agent-type, Top-K, and cosine-distance cutoff filters, similarity percentage bars, and highlighted matching terms (`/memory/api`).
-- **Knowledge Graph (`/memory?tab=graph`):** Interactive force-directed `<canvas>` plot with drag/pan/zoom, hover neighborhood isolation, entity-kind toggles (`Symbol`, `Theorem`, `Algorithm`, `Assumption`, `Experiment`, `Citation`), live Node Inspector, and entity cards (`/memory/kg/api`, `/memory/kg/graph`).
+- **Semantic Search (`/memory`):** KPI strip including **Memory Tokens** (estimated total tokens across all verified tasks), plus direct ChromaDB search with agent-type, Top-K, and cosine-distance cutoff filters, similarity percentage bars, and highlighted matching terms (`/memory/api`).
+- **Knowledge Graph (`/memory?tab=graph`):** Interactive force-directed `<canvas>` plot with drag/pan/zoom, hover neighborhood isolation, a directional triple filter bar (`From entity — Relation → To entity`), live Node Inspector, and entity cards (`/memory/kg/api`, `/memory/kg/graph`).
 
 <table>
   <tr>
@@ -71,11 +73,11 @@ Two tabs for inspecting verified-only memory:
 </table>
 
 ### 7. Report & Paper (`/report`, `/paper`)
-Switch between **Final Report** (`/report`) and **Research Paper** (`/paper`) via sub-tabs under the **Report** nav item — includes rendered Markdown views, `.md` downloads (`/report/download`, `/paper/download`), and live background paper generation (`/create-paper`, `/paper/api`). `POST /create-paper` requires a configured live LLM API key on the daemon (returning `HTTP 503` otherwise) and automatically writes `<artefacts_path>/paper.md` on completion. (`/run` redirects to `/`.)
+Switch between **Final Report** (`/report`) and **Research Paper** (`/paper`) via sub-tabs under the **Report** nav item — includes rendered Markdown views, `.md` downloads (`/report/download`, `/paper/download`), a **Max loops** (`max_turns`) input beside **Create / Re-generate Paper** (`POST /create-paper`), a persistent **Paper History** table (`paper_versions`) with in-place version switching (`/paper/api?v=N`, `/paper/download?v=N`), and live background paper generation. `POST /create-paper` requires a configured live LLM API key on the daemon (returning `HTTP 503` otherwise) and automatically writes `<artefacts_path>/paper.md` on completion. (`/run` redirects to `/`.)
 
 ### 8. Analytics & Usage (`/analytics`)
 Unified observability and spend page (`/usage` redirects to `/analytics`):
-- **Budget & Usage KPIs:** Total tokens in/out, total tokens and USD spend with `[budget]` cap progress gauges, SVG **Cost Share by Model** donut chart, and **By model** / **By task** spend tables.
+- **Budget & Usage KPIs:** Total tokens in/out, total tokens and USD spend with `[budget]` cap progress gauges, SVG **Cost Share by Model** donut chart, **Tasks Solved by Model** card (solved/verified count, share bar, failed, verify rate, 1st-pass rate, total tasks, and attributed cost per winning model), and **By model** / **By task** spend tables.
 - **Run Efficiency & Diagnostics:** Verification pass rate, 1st-pass verified rate, throughput (`verified/hr`), average task duration, cost per verified task, productive vs. failed spend, SVG **Task State Distribution** and **Cost by Agent Type** donuts, actual vs. target difficulty mix bar, **Skill Effectiveness (On-Demand `load_skill`)** table (loads, tasks, verify rate, 1st-pass rate, avg requeues, and attributed cost per skill), slow/stuck task detector, and recent retries/issues table.
 
 ![Analytics Dashboard](../assets/analytics_dashboard.png)

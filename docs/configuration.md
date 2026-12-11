@@ -76,6 +76,7 @@ Sample: [`configs/erebor.toml`](../configs/erebor.toml).
 | `[pricing."<model>"]` | *(built-in fallback)* | `input` and `output` USD per 1M tokens when API omits `total_cost` |
 | `[mcp]` | `127.0.0.1:8000` | Streamable HTTP MCP bind `host`, `port` (`0.0.0.0` for remote workers), and optional `api_key` (enforces `Authorization: Bearer` / `X-API-Key`; falls back to `EREBOR_MCP_API_KEY`) |
 | `[dashboard]` | `127.0.0.1:8080` | FastAPI web dashboard bind host & port |
+| `[paper].max_turns` | `30` | Default maximum tool-calling turns for agentic paper generation (overridable per run via `/paper` **Max loops** input or MCP `create_paper(max_turns=...)`) |
 
 ---
 

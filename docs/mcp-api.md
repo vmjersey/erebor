@@ -47,7 +47,7 @@ The MCP endpoint accepts optional API-key authentication. When unset/empty, the 
 | `erebor://tasks` | `application/json` | Lean list of all tasks (omits heavy `result`/`resume_context` bodies and caps `title`/`description` to stay well under MCP SSE limits; includes `dependencies`, `ready`, `unsatisfiable`, `followups`, `dag_depth`, `has_result`). |
 | `erebor://agents` | `application/json` | All registered worker harnesses and the orchestrator with derived live status (`working` while holding an unexpired lease, else `idle`), `pid`, `uid`, `workdir`, `hostname`, `last_seen`, `status_message`. |
 | `erebor://orchestrator` | `application/json` | Orchestrator liveness object (`agent`: `active`/`stale`/`stopped`, heartbeat age) and rolling `activity` log. |
-| `erebor://run` | `application/json` | Run state: `status`, `question`, `started_at`, `report_link`, `has_report`, `paper_link`, `has_paper`, `awaiting_steering`, `expand_request`. |
+| `erebor://run` | `application/json` | Run state: `status`, `question`, `started_at`, `report_link`, `has_report`, `paper_link`, `has_paper`, `awaiting_steering`, `expand_request`, `steering_direction`, `auto_paused`, `pause_reason`. |
 | `erebor://paper` | `text/markdown` | Full generated research paper Markdown (empty string if not yet generated). |
 | `erebor://kg` | `application/json` | Verified Research Knowledge Graph (`stats`, `count`, `nodes` with 1-hop `outgoing`/`incoming` edges, up to 100 nodes). |
 | `erebor://usage` | `application/json` | Global & per-model usage: `tokens_in`, `tokens_out`, `cost`, `max_tokens`, `max_money`, `exhausted`, `by_model`. |
@@ -77,7 +77,8 @@ The MCP endpoint accepts optional API-key authentication. When unset/empty, the 
 | Tool | Parameters | Description |
 | --- | --- | --- |
 | `search_context` | `query`, `k=5`, `agent_type=""` | Semantic search over verified ChromaDB chunks. |
-| `query_graph` | `query=""`, `kind=""`, `limit=15` | Ranked OR-search over verified KG entities (`Symbol`, `Theorem`, `Algorithm`, `Assumption`, `Experiment`, `Citation`) with 1-hop typed relations. |
+| `query_graph` | `query=""`, `kind=""`, `limit=15`, `src_kind=""`, `relation=""`, `dst_kind=""`, `hops=1` | Ranked OR-search over verified KG entities (`Symbol`, `Theorem`, `Algorithm`, `Assumption`, `Experiment`, `Citation`) with optional directional triple filtering (`src_kind --[relation]--> dst_kind`) and 1-hop or 2-hop (`hops=2`) typed relations. |
+| `get_kg_bridges` | `limit=12` | Returns deterministic 2-hop cross-task KG bridges (shared symbols/assumptions spanning multiple tasks, contradiction propagation chains, and theory-vs-empirical coverage). |
 
 ### Orchestrator & Queue Management Tools
 
@@ -100,6 +101,8 @@ The MCP endpoint accepts optional API-key authentication. When unset/empty, the 
 | `replace_dependencies` | `task_id`, `old_parent_ids: list[int]`, `new_parent_ids: list[int]` | Atomically re-wires a task's parent dependencies (used after failed-task rewrites). |
 | `set_children_generated` | `task_id` | Marks a task as expanded (`children_generated = 1`). |
 | `set_run_steering` | `awaiting_steering=False`, `consume_expand=0` | Sets `awaiting_steering` flag and optionally decrements human-requested `expand_request`. |
+| `get_pending_orchestrator_messages` | `limit=10` | Returns pending human Q&A or direction-spawn messages submitted from `/orchestrator` (including `requested_count`). |
+| `reply_orchestrator_message` | `message_id`, `response`, `status="answered"`, `tasks_created=None` | Records the orchestrator's reply and any newly created task IDs for a human message. |
 
 ### Run Control & Inspection Tools
 
@@ -109,10 +112,11 @@ The MCP endpoint accepts optional API-key authentication. When unset/empty, the 
 | `set_priority` | `task_id`, `priority` | Updates a task's numeric priority. |
 | `edit_task_description` | `task_id`, `description` | Updates a task's description. |
 | `start_run` | `question` | Sets the research question and marks run `running`. |
-| `pause_run` | `reason=""` | Soft-pauses a `running` run (`paused`), blocking new task claims while active tasks finish and recording `reason` in the audit log. |
+| `pause_run` | `reason=""`, `auto=False` | Soft-pauses a `running` run (`paused`), blocking new task claims while active tasks finish and recording `reason` in the audit log (`auto=True` marks an automatic LLM-error pause eligible for recovery auto-resume). |
+| `resume_run` | `reason=""`, `auto_only=False` | Resumes a `paused` run (`running`). When `auto_only=True`, only resumes runs where `auto_paused=True` (never overrides a manual operator pause). |
 | `publish_report` | `markdown` | Saves `final_report` and marks run `answered`. |
 | `finalize_report` | *(none)* | Deterministically compiles `final_report` from all `verified` tasks and marks run `answered`. |
-| `create_paper` | *(none)* | Runs `generate_research_paper()` (falling back to verified tasks if no report is published yet) and saves `final_paper`. |
+| `create_paper` | `max_turns=None` | Runs `generate_research_paper()` (falling back to verified tasks if no report is published yet, using `max_turns` or `[paper].max_turns`), saves `final_paper`, and appends a `paper_versions` row. |
 | `end_erebor` | `reason="ended"` | Marks the run `ended` (or `budget_exhausted`). |
 
 ---

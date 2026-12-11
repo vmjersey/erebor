@@ -271,6 +271,9 @@ LLM-generated Python code is **never** executed on the host. Every `execute` too
 5. **Execute-After-Write & Failing-Stdout Nudges:**
    - Nudges `code` agents if they finish without calling `execute` or after modifying files with `write` after their last `execute`.
    - Scans `last_execute.log` for explicit failure markers (`AssertionError`, `Traceback`, `: False`, `= False`, `ALL PASS ... False`, `FAIL`, `✗`) and nudges the agent once to fix the bug or report the counterexample before submitting.
+6. **Fatal LLM Auto-Pause & Automatic Recovery Polling:**
+   - When a worker hits a fatal auth/quota LLM error (`401`/`402`/`403`, e.g., OpenRouter insufficient credits or in-flight credit reservation limits), it releases its task back to `queued` and calls `pause_run(auto=True)` so queued tasks don't fail in a loop.
+   - While `status == "paused"` and `auto_paused == True`, `_maybe_poll_llm_recovery()` pings the failing LLM (`client.ping()`, a 1-token completion check) every `30s`; as soon as the endpoint responds cleanly, it calls `resume_run(auto_only=True)`, clears worker backoff, and resumes claiming tasks automatically (never overriding a manual human pause).
 
 ---
 

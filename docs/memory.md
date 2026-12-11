@@ -55,9 +55,10 @@ timeout = 60
 - If no daemon `[llm].api_key` is configured (or the LLM call fails), `extract_kg_from_task` falls back to deterministic regex extraction of `arXiv:` citations.
 - **Canonical normalization & provenance preservation:** Entities are deduplicated by `(norm_name, kind)` using canonical normalization: `Citation` nodes deduplicate by `arxiv:<id>` (stripping `vN`) or `doi:<id>`, `Symbol` nodes unify Greek Unicode / LaTeX / ASCII aliases (`α` / `\alpha` / `alpha`, `ρ_t` / `rho_t`), and concept names unify CamelCase / snake_case / spacing. When a later verified task references an already-defined entity, `upsert_kg_node` refreshes empty summaries while **preserving the original defining `source_task_id`**, preventing a later task's requeue from accidentally deleting an earlier task's canonical symbol.
 
-### Ranked OR-Matching & Compact Formatting (`query_graph`)
-- `query_kg(query, kind, limit)` tokenizes `query` on whitespace and performs **ranked OR-matching** across `name`, `summary`, and `metadata_json`.
-- Exact query matches in `name` (+6) and individual token matches in `name` (+3) are weighted higher than `summary`/`metadata` matches (+1), returning the highest-scoring entities with 1-hop incoming and outgoing typed edges attached.
+### Ranked OR-Matching, Relational Triples & Multi-Hop Discovery (`query_graph`, `find_kg_paths`, `kg_cross_task_bridges`)
+- `query_kg(query, kind, limit, src_kind, relation, dst_kind, hops=1)` tokenizes `query` on whitespace and performs **ranked OR-matching** across `name`, `summary`, and `metadata_json`, with optional **directional triple filtering** (`(src_kind) --[relation]--> (dst_kind)`) and **2-hop neighborhood attachment** (`hops=2`, prioritizing cross-task bridges).
+- `find_kg_paths(source, target, max_hops=4, limit=8)` runs undirected BFS over `kg_edges` to discover multi-hop connecting chains between any two concepts, symbols, theorems, or algorithms.
+- `kg_cross_task_bridges(limit=12)` deterministically extracts 2-hop cross-task shared-symbol/shared-assumption bridges, contradiction propagation chains (`X --[CONTRADICTS]--> Y --/<- Z`), and theory-vs-empirical coverage (used by both the Paper Author's Stage 0 KG Structural Brief and the Orchestrator's periodic cross-pollination).
 - Worker harnesses format `query_graph` responses compactly (capping edges per node to 6 with `(+N more)` summaries and breaking cleanly on node boundaries within 4,000 chars) so hub nodes never truncate mid-JSON.
 
 ---
@@ -67,6 +68,6 @@ timeout = 60
 | Consumer | How It Uses Memory |
 | --- | --- |
 | **Worker Agents** | `query_graph` and `search_context` are universally available to every role (and prompted via `prior_context_check`) to keep notation, assumptions, and baselines consistent across branches. |
-| **Orchestrator** | Queries `query_graph` during verification (`_verify_completed_tasks`) to catch cross-branch notation drift or contradicted assumptions, during grounded expansion (`_expand_work`) to target open gaps/`CONTRADICTS` links, and during early-stop checks (`_maybe_early_stop`). Uses `search_context` during task vetting (`_vet_proposed_tasks`). |
-| **Paper Author** | Queries both `query_graph` and `search_context` (ChromaDB when `vectors.enabled` is true, plus keyword fallback) to keep notation, theorem statements, and citations consistent across every drafted section. |
-| **Dashboard (`/memory`)** | Lets researchers search ChromaDB chunks live and explore the interactive force-directed Knowledge Graph canvas with kind toggles, hover neighborhood isolation, and the Node Inspector. |
+| **Orchestrator** | Queries `query_graph` during verification (`_verify_completed_tasks`) to catch cross-branch notation drift or contradicted assumptions, during grounded expansion (`_expand_work`), during early-stop checks (`_maybe_early_stop`), and calls `get_kg_bridges` periodically to spawn cross-branch synthesis/conjecture-testing tasks (`_maybe_cross_pollinate`). Uses `search_context` during task vetting (`_vet_proposed_tasks`). |
+| **Paper Author** | Injects a deterministic **KG Structural Brief** (contradictions, top-degree symbols, 2-hop cross-task bridges, contradiction chains, theory-vs-empirical coverage) into Stage 0 and Stage 0.5, and exposes relational/2-hop `query_graph` plus `find_graph_paths` alongside `search_context`. |
+| **Dashboard (`/memory`)** | Shows a **Memory Tokens** KPI card (estimated tokens across all verified tasks), live ChromaDB search, and an interactive force-directed Knowledge Graph canvas with a directional triple filter bar (`From entity — Relation → To entity`), hover neighborhood isolation, and the Node Inspector. |
