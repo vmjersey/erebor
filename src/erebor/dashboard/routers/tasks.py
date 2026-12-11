@@ -38,15 +38,27 @@ def build_tasks_router(ctx: DashboardContext) -> APIRouter:
             )
         activity = store.get_activity(task_id)
         verdicts = store.get_verdicts(task_id)
-        artefacts = store.get_artefacts(task_id)
+        artefacts = sorted(
+            store.get_artefacts(task_id),
+            key=lambda a: (str(a.get("created_at") or ""), int(a.get("id") or 0)),
+            reverse=True,
+        )
+
+        def _fmt_ts(ts: str | None) -> str:
+            raw = str(ts or "").strip()
+            if not raw:
+                return "-"
+            short = raw[:19].replace("T", " ")
+            return f"<code title='{_escape(raw)}' style='white-space:nowrap'>{_escape(short)}</code>"
 
         activity_html = "".join(_activity_line(a) for a in activity) or "<div class='sw-empty'>no activity yet</div>"
         artefact_rows = "".join(
             f"<tr><td><a href='/task/{task_id}/artefacts/{_escape(a['name'])}'>{_escape(a['name'])}</a></td>"
             f"<td title='{int(a['size'] or 0):,} B'>{_fmt_bytes(a['size'])}</td><td>{_escape(a['kind'] or 'text')}</td>"
+            f"<td>{_fmt_ts(a.get('created_at'))}</td>"
             f"<td><a href='/task/{task_id}/artefacts/{_escape(a['name'])}/download'>(download)</a></td></tr>"
             for a in artefacts
-        ) or _empty_row(4)
+        ) or _empty_row(5)
 
         awaiting = t.id in {x.id for x in store.get_completed_unverified(older_than_seconds=60)}
         state_marker = ' <span class="pill bad">awaiting verification</span>' if awaiting else ''
@@ -163,10 +175,10 @@ def build_tasks_router(ctx: DashboardContext) -> APIRouter:
           {review_html}
         </div>
 
-        <div class='sw-card'>
-          <h3>Artefacts</h3>
-          <div class='sw-table-wrap'><table><thead><tr><th>Name</th><th>Size</th><th>Kind</th><th>Get</th></tr></thead><tbody>{artefact_rows}</tbody></table></div>
-        </div>
+        <details class='sw-card sw-drawer' open>
+          <summary>Artefacts ({len(artefacts)})</summary>
+          <div class='sw-table-wrap' style='max-height:320px; overflow-y:auto'><table><thead><tr><th>Name</th><th>Size</th><th>Kind</th><th>Completed (UTC)</th><th>Get</th></tr></thead><tbody>{artefact_rows}</tbody></table></div>
+        </details>
         <p><a href='/'>&larr; back to queue</a></p>
         <script>
         var taskId = {task_id};

@@ -63,6 +63,7 @@ def build_queue_router(ctx: DashboardContext) -> APIRouter:
             "state": lambda t: t.state,
             "agent": lambda t: t.required_agent_type or "",
             "difficulty": lambda t: DIFF_ORDER.get(t.difficulty or "medium", 1),
+            "completed": lambda t: (t.updated_at or "") if t.state in ("completed", "verified", "failed") else "",
             "id": lambda t: t.id,
         }
         if sort in keys:
@@ -107,6 +108,15 @@ def build_queue_router(ctx: DashboardContext) -> APIRouter:
                     pieces.append(f"<a href='/task/{b.id}'>#{b.id} {_escape(b.title)}</a> {_pill(b.state)}")
             return "<br>".join(pieces)
 
+        def _completed_cell(t) -> str:
+            if t.state not in ("completed", "verified", "failed"):
+                return "-"
+            raw = str(t.updated_at or "").strip()
+            if not raw:
+                return "-"
+            short = raw[:19].replace("T", " ")
+            return f"<code title='{_escape(raw)}' style='white-space:nowrap'>{_escape(short)}</code>"
+
         rows = "".join(
             f"<tr><td>{t.id}</td><td><a href='/task/{t.id}' style='font-weight:600'>{_escape(t.title)}</a>"
             f"{' <span class=&quot;pill bad&quot;>(awaiting verification)</span>' if t.id in stale_completed else ''}</td>"
@@ -116,12 +126,13 @@ def build_queue_router(ctx: DashboardContext) -> APIRouter:
             f"<td>{_state_cell(t)}</td>"
             f"<td>{_blocked_by(t)}</td>"
             f"<td>{t.requeue_count}</td>"
+            f"<td>{_completed_cell(t)}</td>"
             f"<td><form class='sw-form' method='post' action='/end' "
             f"onsubmit=\"return confirm('Remove task #{t.id}? This marks it as removed.')\">"
             f"<input type='hidden' name='id' value='{t.id}'>"
             f"<button class='sw-btn sw-btn-danger'>End</button></form></td></tr>"
             for t in tasks
-        ) or _empty_row(9)
+        ) or _empty_row(10)
         states = sorted({t.state for t in all_tasks})
         opts = "".join(
             f"<option value='{s}'{' selected' if s == state else ''}>{s}</option>" for s in states
@@ -138,6 +149,7 @@ def build_queue_router(ctx: DashboardContext) -> APIRouter:
             "state": "State",
             "agent": "Agent type",
             "difficulty": "Difficulty",
+            "completed": "Completed",
             "id": "ID",
         }
         sort_sel = "".join(
@@ -354,7 +366,7 @@ def build_queue_router(ctx: DashboardContext) -> APIRouter:
             f"<button class='sw-btn sw-btn-primary'>Propose</button>"
             f"</form></details>"
             f"<div class='sw-table-wrap'><table><thead><tr><th>ID</th><th>Title</th><th>Desc</th>"
-            f"<th>Agent</th><th>Difficulty</th><th>State</th><th>Blocked by</th><th>Requeues</th><th>End</th></tr></thead>"
+            f"<th>Agent</th><th>Difficulty</th><th>State</th><th>Blocked by</th><th>Requeues</th><th>Completed (UTC)</th><th>End</th></tr></thead>"
             f"<tbody>{rows}</tbody></table></div>"
             f"</div>"
             f"{controls_panel}"

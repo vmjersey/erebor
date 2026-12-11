@@ -1099,6 +1099,110 @@ def test_orchestrator_direction_custom_task_count(client):
     assert "Direction &rarr; 12 Tasks" in r2.text
 
 
+def test_analytics_tasks_solved_by_model_card(client):
+    tc, store = client
+    t1 = store.add_task("Easy task", "d1", "research", 10, "verified", "o")
+    t2 = store.add_task("Escalated task", "d2", "code", 10, "verified", "o")
+    store.incr_requeue_count(t2.id)
+    t3 = store.add_task("Failed task", "d3", "code", 10, "failed", "o")
+
+    # t1 solved by fast-model via task_usage
+    store.record_task_usage(t1.id, "fast-model", 500, 200, 0.01)
+    # t2 first attempted by fast-model, then escalated & solved by pro-model (latest claim wins!)
+    store.add_activity(t2.id, "claim", "w1 claimed task (model=fast-model)")
+    store.record_task_usage(t2.id, "fast-model", 400, 100, 0.01)
+    store.add_activity(t2.id, "claim", "w2 claimed task (model=pro-model)")
+    store.record_task_usage(t2.id, "pro-model", 800, 400, 0.05)
+    # t3 failed on fast-model
+    store.record_task_usage(t3.id, "fast-model", 300, 100, 0.005)
+
+    stats = {s["model"]: s for s in store.get_model_task_stats()}
+    assert stats["pro-model"]["verified"] == 1
+    assert stats["pro-model"]["first_pass"] == 0
+    assert stats["fast-model"]["verified"] == 1
+    assert stats["fast-model"]["failed"] == 1
+
+    r = tc.get("/analytics")
+    assert r.status_code == 200
+    assert "Tasks Solved by Model" in r.text
+    assert "<b>pro-model</b>" in r.text
+    assert "<b>fast-model</b>" in r.text
+    assert "50%" in r.text  # each solved 1 of 2 verified tasks
+
+
+def test_create_paper_custom_max_turns_override(tmp_path, monkeypatch):
+    store = TaskStore(tmp_path / "mt.db")
+    vectors = VectorStore(tmp_path / "vs")
+    art_dir = tmp_path / "art"
+    store.start_run("Custom max turns Q?")
+    t = store.add_task("Verified finding", "d", "research", 10, "verified", "o")
+    store.set_result(t.id, "Evidence.")
+    store.finalize_report()
+
+    seen_max_turns: list[int] = []
+
+    def _fake_gen(report_text, **kw):
+        seen_max_turns.append(int(kw.get("max_turns") or 0))
+        return "# Custom Turns Paper\n\n## Abstract\n\nDone."
+
+    monkeypatch.setattr("erebor.dashboard.context.generate_research_paper", _fake_gen)
+    tc = TestClient(
+        build_app(
+            store,
+            vectors,
+            Budget(),
+            artefacts_path=str(art_dir),
+            llm=_FakeLivePaperLLM(),
+            paper_max_turns=40,
+        )
+    )
+
+    r_page = tc.get("/paper")
+    assert r_page.status_code == 200
+    assert "name='max_turns'" in r_page.text
+    assert "value='40'" in r_page.text
+
+    r_post = tc.post("/create-paper", data={"max_turns": "75"}, follow_redirects=False)
+    assert r_post.status_code == 303
+    snap = _wait_paper_done(tc)
+    assert not snap.get("error")
+    assert seen_max_turns == [75]
+
+
+def test_queue_and_task_artefacts_show_completion_timestamps(tmp_path):
+    store = TaskStore(tmp_path / "ts.db")
+    vectors = VectorStore(tmp_path / "vs")
+    art_dir = tmp_path / "art"
+    t_done = store.add_task("Finished task", "d1", "code", 10, "verified", "o")
+    t_queued = store.add_task("Pending task", "d2", "code", 5, "queued", "o")
+    store.save_artefact(t_done.id, "older.csv", "a,b\n1,2\n", "text", base_dir=str(art_dir))
+    store.save_artefact(t_done.id, "newer.csv", "a,b\n3,4\n", "text", base_dir=str(art_dir))
+
+    tc = TestClient(build_app(store, vectors, Budget(), artefacts_path=str(art_dir)))
+
+    r_q = tc.get("/?sort=completed&order=desc")
+    assert r_q.status_code == 200
+    assert "<th>Completed (UTC)</th>" in r_q.text
+    done_ts = (store.get_task(t_done.id).updated_at or "")[:19].replace("T", " ")
+    assert done_ts in r_q.text
+    assert "Pending task" in r_q.text
+
+    r_t = tc.get(f"/task/{t_done.id}")
+    assert r_t.status_code == 200
+    assert "<details class='sw-card sw-drawer' open>" in r_t.text
+    assert "<summary>Artefacts (2)</summary>" in r_t.text
+    assert "max-height:320px; overflow-y:auto" in r_t.text
+    assert "<th>Completed (UTC)</th>" in r_t.text
+    # Newest artefact appears before older artefact
+    assert r_t.text.index("newer.csv") < r_t.text.index("older.csv")
+    stored_art = store.get_artefacts(t_done.id)[-1]
+    art_ts = (stored_art["created_at"] or "")[:19].replace("T", " ")
+    assert art_ts in r_t.text
+
+
+
+
+
 
 
 

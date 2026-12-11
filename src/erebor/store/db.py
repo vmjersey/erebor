@@ -169,6 +169,8 @@ class RunState:
     awaiting_steering: bool = False
     expand_request: int = 0
     steering_direction: str = ""
+    auto_paused: bool = False
+    pause_reason: str = ""
 
 
 class TaskStore:
@@ -220,6 +222,8 @@ class TaskStore:
                 "awaiting_steering": "1" if state.awaiting_steering else "0",
                 "expand_request": str(max(0, int(state.expand_request or 0))),
                 "steering_direction": state.steering_direction or "",
+                "auto_paused": "1" if state.auto_paused else "0",
+                "pause_reason": state.pause_reason or "",
             }
             for k, v in data.items():
                 self._conn.execute(
@@ -244,6 +248,8 @@ class TaskStore:
             awaiting_steering=rows.get("awaiting_steering") == "1",
             expand_request=exp_req,
             steering_direction=rows.get("steering_direction", "") or "",
+            auto_paused=rows.get("auto_paused") == "1",
+            pause_reason=rows.get("pause_reason", "") or "",
         )
 
     def set_steering_direction(self, direction: str) -> RunState:
@@ -537,27 +543,38 @@ class TaskStore:
             self.set_run(rs)
             return True, rs
 
-    def pause_run(self) -> tuple[bool, RunState]:
+    def pause_run(self, *, auto: bool = False, reason: str = "") -> tuple[bool, RunState]:
         """Soft-pause a running run (blocks new claims & orchestrator ticks; running tasks finish naturally)."""
         with self._lock:
             rs = self.get_run()
             if rs.status != "running":
                 return False, rs
             rs.status = "paused"
+            rs.auto_paused = bool(auto)
+            rs.pause_reason = (reason or "").strip()[:300]
             self.set_run(rs)
             return True, rs
 
-    def resume_or_start_run(self) -> tuple[bool, RunState]:
-        """Resume a `paused` run or start an `idle` run that already has a question."""
+    def resume_or_start_run(self, *, auto_only: bool = False) -> tuple[bool, RunState]:
+        """Resume a `paused` run or start an `idle` run that already has a question.
+
+        When `auto_only=True`, only resumes a run that was auto-paused (never overrides a manual pause).
+        """
         with self._lock:
             rs = self.get_run()
             if rs.status == "paused":
+                if auto_only and not rs.auto_paused:
+                    return False, rs
                 rs.status = "running"
+                rs.auto_paused = False
+                rs.pause_reason = ""
                 rs.started_at = rs.started_at or _now()
                 self.set_run(rs)
                 return True, rs
-            if rs.status == "idle" and (rs.question or "").strip():
+            if not auto_only and rs.status == "idle" and (rs.question or "").strip():
                 rs.status = "running"
+                rs.auto_paused = False
+                rs.pause_reason = ""
                 rs.started_at = rs.started_at or _now()
                 self.set_run(rs)
                 return True, rs
@@ -678,6 +695,68 @@ class TaskStore:
                     "FROM task_usage GROUP BY task_id ORDER BY cost DESC"
                 )
             ]
+
+    def get_model_task_stats(self) -> list[dict[str, Any]]:
+        """Per-model task-solving stats (verified/solved, failed, first-pass, total, attributed cost).
+
+        Attributes each task to the model from its latest `claim` activity (`model=...`),
+        falling back to the highest-token model in `task_usage` for that task.
+        """
+        import re
+
+        with self._lock:
+            tasks = self._conn.execute(
+                "SELECT id, state, requeue_count FROM tasks WHERE state != 'removed'"
+            ).fetchall()
+            claim_rows = self._conn.execute(
+                "SELECT task_id, message FROM task_activity WHERE stage='claim' ORDER BY id ASC"
+            ).fetchall()
+            usage_rows = self._conn.execute(
+                "SELECT task_id, model, tokens_in, tokens_out, cost FROM task_usage"
+            ).fetchall()
+
+        claim_model: dict[int, str] = {}
+        for r in claim_rows:
+            m = re.search(r"model=([^\s\)]+)", str(r["message"] or ""))
+            if m:
+                claim_model[int(r["task_id"])] = m.group(1).strip()
+
+        usage_best: dict[int, tuple[int, str]] = {}
+        cost_by_model: dict[str, float] = {}
+        for r in usage_rows:
+            tid = int(r["task_id"])
+            mdl = str(r["model"] or "").strip()
+            if not mdl:
+                continue
+            toks = int(r["tokens_in"] or 0) + int(r["tokens_out"] or 0)
+            cost_by_model[mdl] = cost_by_model.get(mdl, 0.0) + float(r["cost"] or 0.0)
+            prev = usage_best.get(tid)
+            if prev is None or toks >= prev[0]:
+                usage_best[tid] = (toks, mdl)
+
+        stats: dict[str, dict[str, Any]] = {}
+        for t in tasks:
+            tid = int(t["id"])
+            mdl = claim_model.get(tid) or (usage_best[tid][1] if tid in usage_best else "")
+            if not mdl:
+                continue
+            entry = stats.setdefault(
+                mdl,
+                {"model": mdl, "verified": 0, "first_pass": 0, "failed": 0, "total": 0, "cost": 0.0},
+            )
+            entry["total"] += 1
+            st = str(t["state"] or "")
+            if st == "verified":
+                entry["verified"] += 1
+                if int(t["requeue_count"] or 0) == 0:
+                    entry["first_pass"] += 1
+            elif st == "failed":
+                entry["failed"] += 1
+
+        for mdl, entry in stats.items():
+            entry["cost"] = cost_by_model.get(mdl, 0.0)
+
+        return sorted(stats.values(), key=lambda x: (-x["verified"], -x["total"], x["model"]))
 
     # ---- tasks ----
     def add_task(

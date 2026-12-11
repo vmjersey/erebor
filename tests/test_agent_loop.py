@@ -923,6 +923,76 @@ def test_podman_unrecovered_nonzero_exit_marks_task_failed(tmp_path, monkeypatch
         h.shutdown()
 
 
+def test_llm_connection_error_auto_pauses_polls_and_auto_resumes(tmp_path):
+    from erebor.store.db import TaskStore
+
+    store = TaskStore(tmp_path / "recover.db")
+    store.start_run("Test auto-resume?")
+    cfg = AgentConfig(llm=LLMConfig(api_key="x", base_url="http://llm.test/v1", model="test-m"))
+    h = AgentHarness(cfg, name="w-rec", workdir=str(tmp_path / "w-rec"))
+
+    ping_outcomes = iter([LLMConnectionError("http://llm.test/v1", "still 402", status_code=402), None])
+
+    class RecoverLLM:
+        config = cfg.llm
+
+        def ping(self, timeout: float = 8.0) -> None:
+            res = next(ping_outcomes)
+            if isinstance(res, Exception):
+                raise res
+
+    class StoreBackedClient(_FakeClient):
+        async def tool(self, name: str, **kwargs: object) -> str:
+            self.calls.append((name, kwargs))
+            if name == "pause_run":
+                paused, rs = store.pause_run(auto=bool(kwargs.get("auto")), reason=str(kwargs.get("reason") or ""))
+                return json.dumps({"ok": True, "paused": paused, "auto_paused": rs.auto_paused, "status": rs.status})
+            if name == "resume_run":
+                resumed, rs = store.resume_or_start_run(auto_only=bool(kwargs.get("auto_only")))
+                return json.dumps({"ok": True, "resumed": resumed, "status": rs.status})
+            return await super().tool(name, **kwargs)
+
+        async def resource(self, uri: str) -> str:
+            if uri == "erebor://run":
+                rs = store.get_run()
+                return json.dumps({"status": rs.status, "auto_paused": rs.auto_paused, "pause_reason": rs.pause_reason})
+            return "{}"
+
+    llm = RecoverLLM()
+    client = StoreBackedClient()
+    try:
+        err = LLMConnectionError("http://llm.test/v1", "Error code: 402 - insufficient credits", status_code=402)
+        asyncio.run(h._handle_llm_connection_error(client, 7, err, llm_client=llm))  # type: ignore[arg-type]
+
+        rs = store.get_run()
+        assert rs.status == "paused"
+        assert rs.auto_paused is True
+        assert "402" in rs.pause_reason
+
+        # Probe 1: ping still fails -> stays paused
+        h._llm_next_probe_at = 0.0
+        assert asyncio.run(h._maybe_poll_llm_recovery(client)) is False
+        assert store.get_run().status == "paused"
+
+        # Probe 2: ping succeeds -> auto-resumes run and clears backoff
+        h._llm_next_probe_at = 0.0
+        assert asyncio.run(h._maybe_poll_llm_recovery(client)) is True
+        rs2 = store.get_run()
+        assert rs2.status == "running"
+        assert rs2.auto_paused is False
+        assert h._llm_backoff_until == 0.0
+
+        # Manual pause (auto=False) must NEVER be overridden by auto_only resume
+        paused, _ = store.pause_run(auto=False)
+        assert paused is True
+        resumed, rs3 = store.resume_or_start_run(auto_only=True)
+        assert resumed is False
+        assert rs3.status == "paused"
+    finally:
+        h.shutdown()
+
+
+
 
 
 

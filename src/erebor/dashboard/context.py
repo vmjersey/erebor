@@ -90,12 +90,21 @@ class PaperJobRunner:
             return bool(self._llm.has_live_api_key())
         return bool((getattr(getattr(self._llm, "config", None), "api_key", "") or "").strip())
 
-    def start(self, rs: RunState, report_text: str) -> bool:
+    @property
+    def default_max_turns(self) -> int:
+        return self._max_turns
+
+    def start(self, rs: RunState, report_text: str, *, max_turns: int | None = None) -> bool:
         """Start generation if not already running; returns True if launched."""
         if not self.has_live_llm():
             raise RuntimeError(
                 "No configured LLM API key on the daemon. Configure [llm] api_key in erebor.toml and restart the daemon."
             )
+        eff_turns = (
+            max(1, min(200, int(max_turns)))
+            if (max_turns is not None and int(max_turns) > 0)
+            else self._max_turns
+        )
         with self._lock:
             if self._state["running"]:
                 return False
@@ -103,7 +112,7 @@ class PaperJobRunner:
             self._state["error"] = None
             self._state["activity"] = []
 
-        self.record_progress("start", "Starting agentic paper generation loop...")
+        self.record_progress("start", f"Starting agentic paper generation loop (max_turns={eff_turns})...")
 
         def _worker() -> None:
             try:
@@ -114,7 +123,7 @@ class PaperJobRunner:
                     store=self._store,
                     vectors=self._vectors,
                     artefacts_path=self._artefacts_path,
-                    max_turns=self._max_turns,
+                    max_turns=eff_turns,
                     on_progress=self.record_progress,
                     require_llm=True,
                 )

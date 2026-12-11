@@ -564,11 +564,18 @@ class EreborServer:
             return json.dumps({"ok": True, "status": rs.status})
 
         @s.tool(name="pause_run", description="Soft-pause the current run (blocks new task claims while active tasks finish).")
-        def pause_run(reason: str = "") -> str:
-            paused, rs = self.store.pause_run()
+        def pause_run(reason: str = "", auto: bool = False) -> str:
+            paused, rs = self.store.pause_run(auto=bool(auto), reason=reason)
             if paused and reason:
                 self.store.audit.record("agent", None, "running", "paused", detail=reason[:300])
-            return json.dumps({"ok": True, "paused": paused, "status": rs.status})
+            return json.dumps({"ok": True, "paused": paused, "auto_paused": rs.auto_paused, "status": rs.status})
+
+        @s.tool(name="resume_run", description="Resume a paused run (when auto_only=True, only resumes runs auto-paused by LLM errors).")
+        def resume_run(reason: str = "", auto_only: bool = False) -> str:
+            resumed, rs = self.store.resume_or_start_run(auto_only=bool(auto_only))
+            if resumed and reason:
+                self.store.audit.record("agent", None, "paused", "running", detail=reason[:300])
+            return json.dumps({"ok": True, "resumed": resumed, "status": rs.status})
 
         @s.tool(name="set_run_steering", description="Orchestrator: set awaiting_steering flag and optionally consume human-requested expansion quota.")
         def set_run_steering(awaiting_steering: bool = False, consume_expand: int = 0) -> str:
@@ -690,6 +697,8 @@ class EreborServer:
                     "awaiting_steering": bool(rs.awaiting_steering),
                     "expand_request": int(rs.expand_request or 0),
                     "steering_direction": rs.steering_direction or "",
+                    "auto_paused": bool(rs.auto_paused),
+                    "pause_reason": rs.pause_reason or "",
                 }
             )
 

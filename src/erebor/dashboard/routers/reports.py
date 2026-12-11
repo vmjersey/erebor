@@ -1,7 +1,7 @@
 """Final Report and Research Paper views, downloads, and generation triggers."""
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Form, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from ..context import DashboardContext
@@ -48,11 +48,17 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
             if rs.final_report
             else ""
         )
+        def_turns = paper_runner.default_max_turns
+        turns_input = (
+            f"<label class='dim' style='font-size:.82rem; display:inline-flex; align-items:center; gap:.25rem'>"
+            f"Max loops: <input type='number' name='max_turns' value='{def_turns}' min='5' max='200' style='width:64px'></label>"
+        )
         paper_btn = (
-            " <a href='/paper' class='sw-btn'>View Research Paper</a> <form class='sw-form' method='post' action='/create-paper'><button class='sw-btn'>Re-create Paper</button></form>"
+            f" <a href='/paper' class='sw-btn'>View Research Paper</a> "
+            f"<form class='sw-form' method='post' action='/create-paper' style='display:inline-flex; align-items:center; gap:.4rem'>{turns_input}<button class='sw-btn'>Re-create Paper</button></form>"
             if rs.final_paper
             else (
-                " <form class='sw-form' method='post' action='/create-paper'><button class='sw-btn sw-btn-primary'>Create research paper</button></form>"
+                f" <form class='sw-form' method='post' action='/create-paper' style='display:inline-flex; align-items:center; gap:.4rem'>{turns_input}<button class='sw-btn sw-btn-primary'>Create research paper</button></form>"
                 if paper_runner.has_report_source(rs)
                 else ""
             )
@@ -73,7 +79,7 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
         return _markdown_download(rs.final_report, "report.md")
 
     @router.post("/create-paper")
-    def create_paper() -> RedirectResponse:
+    def create_paper(max_turns: int | None = Form(None)) -> RedirectResponse:
         if not paper_runner.has_live_llm():
             raise HTTPException(
                 status_code=503,
@@ -83,7 +89,7 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
         report_text = paper_runner.resolve_report_text(rs)
         if not report_text.strip():
             raise HTTPException(status_code=400, detail="No final report available to create a research paper from.")
-        paper_runner.start(rs, report_text)
+        paper_runner.start(rs, report_text, max_turns=max_turns)
         return RedirectResponse("/paper", status_code=303)
 
     @router.get("/paper/api")
@@ -192,11 +198,16 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
             f"<a id='paper-back-latest' href='/paper' onclick=\"return selectPaperVersion(null, event)\" class='sw-btn sw-btn-primary'"
             f"{'' if viewing_old else ' style=\"display:none\"'}>Back to latest</a>"
         )
+        def_turns = paper_runner.default_max_turns
+        turns_input = (
+            f"<label class='dim' style='font-size:.82rem; display:inline-flex; align-items:center; gap:.25rem'>"
+            f"Max loops: <input type='number' name='max_turns' value='{def_turns}' min='5' max='200' style='width:64px' {'disabled' if is_running else ''}></label>"
+        )
         actions = (
             f"<div style='display:flex; gap:.5rem; align-items:center; flex-wrap:wrap'>"
             f"{back_latest}"
             f"{f'<a id=\"paper-dl\" href=\"{dl_url}\" class=\"sw-btn sw-btn-primary\">{dl_label}</a>' if paper_md else '<a id=\"paper-dl\" href=\"/paper/download\" class=\"sw-btn sw-btn-primary\" style=\"display:none\">Download Paper (.md)</a>'}"
-            f"<form class='sw-form' method='post' action='/create-paper'><button id='paper-gen-btn' class='sw-btn{' sw-btn-primary' if not rs.final_paper else ''}' {btn_disabled}>{btn_label}</button></form>"
+            f"<form class='sw-form' method='post' action='/create-paper' style='display:inline-flex; align-items:center; gap:.4rem'>{turns_input}<button id='paper-gen-btn' class='sw-btn{' sw-btn-primary' if not rs.final_paper else ''}' {btn_disabled}>{btn_label}</button></form>"
             f"<a href='/report' class='sw-btn'>View Report</a>"
             f"</div>"
             if (paper_md or is_running or paper_runner.has_report_source(rs))

@@ -276,17 +276,26 @@ class AgentHarness:
     ) -> None:
         await self._stager.upload_modified(c, tid, stage_dir, initial_mtimes)
 
-    async def _handle_llm_connection_error(self, c: EreborClient, tid: int, exc: LLMConnectionError) -> None:
+    async def _handle_llm_connection_error(
+        self,
+        c: EreborClient,
+        tid: int,
+        exc: LLMConnectionError,
+        llm_client: LLMClient | None = None,
+    ) -> None:
         self._llm_error_streak += 1
         if exc.is_fatal_auth_or_quota:
             backoff = min(300.0, 30.0 * (2 ** (self._llm_error_streak - 1)))
             try:
-                await c.tool("pause_run", reason=str(exc)[:240])
+                await c.tool("pause_run", reason=str(exc)[:240], auto=True)
             except Exception as pause_exc:  # noqa: BLE001
                 log.debug("pause_run after fatal LLM error failed: %s", pause_exc)
+            self._paused_llm_client = llm_client or self.llm
+            self._llm_probe_interval = 30.0
+            self._llm_next_probe_at = time.time() + 30.0
             console(
                 f"erebor-agent {self.name}: FATAL LLM AUTH/QUOTA ERROR ({exc.status_code or '401/402/403'}) — "
-                f"auto-paused run and backing off {backoff:.0f}s: {exc}"
+                f"auto-paused run; polling LLM every 30s to auto-resume: {exc}"
             )
         else:
             backoff = min(120.0, 5.0 * (2 ** (self._llm_error_streak - 1)))
@@ -297,6 +306,52 @@ class AgentHarness:
         self._llm_backoff_until = time.time() + backoff
         log.warning("agent %s could not reach LLM for task %s (backoff=%.0fs): %s", self.name, tid, backoff, exc)
         await self._act(c, tid, "error", f"LLM unreachable: {exc}")
+
+    async def _maybe_poll_llm_recovery(self, c: EreborClient) -> bool:
+        """While auto-paused after an LLM error, periodically ping the LLM and auto-resume once reachable."""
+        client = getattr(self, "_paused_llm_client", None)
+        if client is None:
+            return False
+        now = time.time()
+        if now < getattr(self, "_llm_next_probe_at", 0.0):
+            return False
+        try:
+            run = _loads(await c.resource("erebor://run")) or {}
+        except Exception:  # noqa: BLE001
+            self._llm_next_probe_at = now + 15.0
+            return False
+        if run.get("status") != "paused" or not run.get("auto_paused"):
+            # Already resumed manually, or paused manually by the operator — stop probing.
+            self._paused_llm_client = None
+            return False
+        try:
+            await asyncio.to_thread(client.ping, 10.0)
+        except Exception as exc:  # noqa: BLE001
+            next_iv = min(60.0, max(15.0, float(getattr(self, "_llm_probe_interval", 30.0))))
+            self._llm_next_probe_at = time.time() + next_iv
+            log.info(
+                "agent %s LLM recovery probe still failing (%s); retrying in %.0fs",
+                self.name,
+                exc,
+                next_iv,
+            )
+            return False
+
+        # LLM responded cleanly — auto-resume the run (auto_only=True guards manual pauses).
+        reason = f"LLM recovered ({client.config.model} @ {client.config.base_url})"
+        try:
+            res = _loads(await c.tool("resume_run", reason=reason, auto_only=True)) or {}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("agent %s resume_run after LLM recovery failed: %s", self.name, exc)
+            self._llm_next_probe_at = time.time() + 15.0
+            return False
+        self._paused_llm_client = None
+        self._llm_error_streak = 0
+        self._llm_backoff_until = 0.0
+        if res.get("resumed"):
+            console(f"erebor-agent {self.name}: {reason} — auto-resumed run")
+            log.info("agent %s %s — auto-resumed run", self.name, reason)
+        return bool(res.get("resumed"))
 
     async def _run_once(self, c: EreborClient) -> bool:
         claim_kw: dict = {"agent_id": self.agent_uid}
@@ -364,7 +419,7 @@ class AgentHarness:
                 console(f"erebor-agent {self.name}: completed #{tid} in {elapsed:.1f}s", to_log=False)
                 log.info("agent %s completed task %s in %.1fs", self.name, tid, elapsed)
         except LLMConnectionError as exc:
-            await self._handle_llm_connection_error(c, tid, exc)
+            await self._handle_llm_connection_error(c, tid, exc, llm_client=llm_client)
             llm_failed = True
         except PodmanError as exc:
             if exc.is_image_error or exc.is_infra_error:
@@ -1093,6 +1148,9 @@ class AgentHarness:
             )
             log.info("agent %s connected to daemon at %s", self.name, self.url)
             while not self._stop:
+                if await self._maybe_poll_llm_recovery(c):
+                    await asyncio.sleep(0.1)
+                    continue
                 backoff_until = getattr(self, "_llm_backoff_until", 0.0)
                 if backoff_until > time.time():
                     await asyncio.sleep(min(1.0, max(0.1, backoff_until - time.time())))

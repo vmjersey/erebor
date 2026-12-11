@@ -93,6 +93,35 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             else ""
         )
 
+        model_task_stats = store.get_model_task_stats() if hasattr(store, "get_model_task_stats") else []
+        tot_model_solved = sum(int(m["verified"]) for m in model_task_stats)
+        solved_rows_list: list[str] = []
+        for ms in model_task_stats:
+            m_ver = int(ms["verified"])
+            m_fail = int(ms["failed"])
+            m_tot = int(ms["total"])
+            m_fp = int(ms["first_pass"])
+            m_judged = m_ver + m_fail
+            share_pct = (100.0 * m_ver / tot_model_solved) if tot_model_solved else 0.0
+            ver_rate = f"{(100.0 * m_ver / m_judged):.0f}%" if m_judged else "-"
+            fp_rate = f"{(100.0 * m_fp / m_ver):.0f}%" if m_ver else "-"
+            solved_rows_list.append(
+                f"<tr><td><b>{_escape(ms['model'])}</b></td>"
+                f"<td><div class='sw-hbar-wrap'><span><b>{m_ver}</b></span>"
+                f"<div class='sw-hbar'><div class='sw-hbar-fill ok' style='width:{share_pct:.1f}%'></div></div></div></td>"
+                f"<td>{share_pct:.0f}%</td><td>{m_fail}</td><td>{ver_rate}</td><td>{fp_rate}</td>"
+                f"<td>{m_tot}</td><td>${float(ms['cost']):.4f}</td></tr>"
+            )
+        model_solved_card = (
+            "<div class='sw-card'><h3>Tasks Solved by Model</h3>"
+            "<div class='sw-table-wrap'><table><thead><tr>"
+            "<th>Model</th><th>Solved (Verified)</th><th>Share</th><th>Failed</th>"
+            "<th>Verify Rate</th><th>1st-Pass Rate</th><th>Total Tasks</th><th>Attributed Cost</th>"
+            f"</tr></thead><tbody>{''.join(solved_rows_list)}</tbody></table></div></div>"
+            if solved_rows_list
+            else ""
+        )
+
         all_tasks = store.get_tasks()
         task_by_id = {t.id: t for t in all_tasks}
         by_task_rows = store.get_usage_by_task()
@@ -345,6 +374,7 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             f"{summary_cards}"
             f"{charts_row}"
             f"{model_chart}"
+            f"{model_solved_card}"
             f"{diff_bar_card}"
             f"{slow_card}"
             f"<div class='sw-card'><h3>Performance &amp; Cost by Difficulty</h3>"
