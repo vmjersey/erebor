@@ -825,6 +825,168 @@ def test_stage0_5_cross_task_synthesis_memo_injected(tmp_path):
     assert seen_prompts and "=== STAGE 0.5: CROSS-TASK SYNTHESIS & NOVEL-LINK MEMO ===" in seen_prompts[0]
 
 
+def test_stage0_batching_groups_dag_lineages_and_kg_affinity(tmp_path):
+    store = TaskStore(tmp_path / "batch_group.db")
+    # Wave 1: parent A (prio 10) -> child A2 (prio 1, low priority!)
+    t_a1 = store.add_task("Wall proof parent", "d", "planner", 10, "verified", "o")
+    store.set_result(t_a1.id, "A1 " * 400)
+    t_a2 = store.add_task("Wall proof audit child", "d", "reviewer", 1, "verified", "o")
+    store.set_result(t_a2.id, "A2 " * 400)
+    store.add_dependencies(t_a2.id, [t_a1.id])
+
+    # Unrelated task U (higher priority than A2 and B1!)
+    t_u = store.add_task("Unrelated Hilbert task", "d", "research", 9, "verified", "o")
+    store.set_result(t_u.id, "U " * 900)
+
+    # Wave 2: separate task B1 (prio 2) with NO DAG edge to A1, but shares KG Theorem M*(N)
+    t_b1 = store.add_task("Large-N Wall execution", "d", "code", 2, "verified", "o")
+    store.set_result(t_b1.id, "B1 " * 400)
+
+    store.ingest_kg_payload(
+        t_a1.id,
+        {"nodes": [{"name": "M*(N)", "kind": "Theorem", "summary": "Top-gap wall"}], "edges": []},
+    )
+    store.ingest_kg_payload(
+        t_b1.id,
+        {
+            "nodes": [{"name": "WallBench", "kind": "Experiment", "summary": "Executes M*(N)"}],
+            "edges": [{"src": "WallBench", "src_kind": "Experiment", "relation": "BENCHMARKS", "dst": "M*(N)", "dst_kind": "Theorem"}],
+        },
+    )
+
+    loop = PaperAgentLoop(report_text="# Report\n\nSummary.", question="Q?", store=store)
+    tasks = loop._verified_tasks_list()
+    # Budget fits ~3 small tasks (A1 + A2 + B1 = ~3800 chars) but NOT all 4 (~5700 chars)
+    batches = loop._batch_tasks_by_budget(tasks, char_budget=4200)
+    assert len(batches) == 2
+
+    # Batch 1 must keep DAG lineage [A1, A2] in parent->child order AND pull KG-linked B1 ahead of unrelated U!
+    b1_ids = [t["id"] for t in batches[0]]
+    b2_ids = [t["id"] for t in batches[1]]
+    assert b1_ids == [t_a1.id, t_a2.id, t_b1.id]
+    assert b2_ids == [t_u.id]
+
+
+def test_paper_metadata_files_and_config_options(tmp_path):
+    store = TaskStore(tmp_path / "meta.db")
+    t1 = store.add_task("Theorem A proof", "desc", "research", 10, "verified", "o")
+    store.set_result(t1.id, "Proved Theorem A using Symbol X.")
+    t2 = store.add_task("Experiment B benchmark", "desc", "code", 9, "verified", "o")
+    store.set_result(t2.id, "Verified Symbol X empirically.")
+
+    store.ingest_kg_payload(
+        t1.id,
+        {
+            "nodes": [
+                {"name": "TheoremA", "kind": "Theorem", "summary": "Main theorem"},
+                {"name": "SymbolX", "kind": "Symbol", "summary": "Key invariant"},
+            ],
+            "edges": [
+                {"src": "TheoremA", "src_kind": "Theorem", "relation": "USES_SYMBOL", "dst": "SymbolX", "dst_kind": "Symbol"},
+            ],
+        },
+    )
+    store.ingest_kg_payload(
+        t2.id,
+        {
+            "nodes": [
+                {"name": "ExperimentB", "kind": "Experiment", "summary": "Empirical check"},
+            ],
+            "edges": [
+                {"src": "ExperimentB", "src_kind": "Experiment", "relation": "TESTS", "dst": "SymbolX", "dst_kind": "Symbol"},
+            ],
+        },
+    )
+
+    seen_temps: list[tuple[str, float | None]] = []
+    turn = {"n": 0}
+
+    class MetaLLM:
+        def chat(self, messages, temperature=None, **_kw):
+            seen_temps.append(("chat", temperature))
+            return "Stage 0 digest for tasks."
+
+        def chat_tools(self, messages, tools, temperature=None, **_kw):
+            seen_temps.append(("chat_tools", temperature))
+            turn["n"] += 1
+            if turn["n"] == 1:
+                return ChatResult(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="o1",
+                            name="set_outline",
+                            arguments={"title": "Metadata Paper", "sections": ["Introduction", "Results", "Conclusion"]},
+                        ),
+                        ToolCall(id="s1", name="write_section", arguments={"heading": "Results", "content": "$$X = 1$$"}),
+                        ToolCall(id="s2", name="write_section", arguments={"heading": "Introduction", "content": "Intro."}),
+                        ToolCall(id="s3", name="write_section", arguments={"heading": "Conclusion", "content": "Done."}),
+                        ToolCall(id="a1", name="set_abstract", arguments={"abstract": "Metadata paper abstract."}),
+                    ],
+                )
+            if turn["n"] == 2:
+                return ChatResult(content="", tool_calls=[ToolCall(id="f1", name="finalize_paper", arguments={})])
+            if turn["n"] == 3:
+                return ChatResult(
+                    content="Addressed Reviewer #2: strengthened Results with explicit invariant discussion.",
+                    tool_calls=[
+                        ToolCall(id="s4", name="write_section", arguments={"heading": "Results", "content": "$$X = 1$$\nStrengthened proof."}),
+                    ],
+                )
+            return ChatResult(content="", tool_calls=[ToolCall(id="f2", name="finalize_paper", arguments={})])
+
+    artefacts_dir = tmp_path / "artefacts"
+    loop = PaperAgentLoop(
+        report_text="# Compiled Report\n\nSummary.",
+        question="What is X?",
+        llm=MetaLLM(),
+        store=store,
+        artefacts_path=str(artefacts_dir),
+        max_turns=8,
+        kg_hops=3,
+        thread_num=2,
+        temperature=0.15,
+    )
+    out = loop.run()
+    assert "# Metadata Paper" in out
+    assert loop.kg_hops == 3
+    assert loop.thread_num == 2
+    assert loop.temperature == 0.15
+
+    # Every LLM call should have received the configured temperature override
+    assert seen_temps
+    assert all(t == 0.15 for _, t in seen_temps)
+
+    # All 4 metadata inspection files should exist and be populated
+    meta_dir = artefacts_dir / "paper_metadata"
+    kg_file = meta_dir / "kg_structural_brief.md"
+    outline_file = meta_dir / "outline.md"
+    audit_file = meta_dir / "audit_summary.json"
+    reviewer_file = meta_dir / "mandatory_reviewer.md"
+
+    assert kg_file.exists()
+    kg_txt = kg_file.read_text(encoding="utf-8")
+    assert "Graph totals:" in kg_txt
+    assert "SymbolX" in kg_txt
+
+    assert outline_file.exists()
+    outline_txt = outline_file.read_text(encoding="utf-8")
+    assert "# Metadata Paper" in outline_txt
+    assert "Metadata paper abstract." in outline_txt
+    assert "1. Introduction" in outline_txt
+
+    assert audit_file.exists()
+    audit_data = json.loads(audit_file.read_text(encoding="utf-8"))
+    assert audit_data["latest"]["status"] == "PASS"
+    assert len(audit_data["history"]) >= 1
+
+    assert reviewer_file.exists()
+    rev_txt = reviewer_file.read_text(encoding="utf-8")
+    assert "Mandatory Reviewer #2 Self-Critique" in rev_txt
+    assert "Addressed Reviewer #2" in rev_txt
+
+
+
 
 
 

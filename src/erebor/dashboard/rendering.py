@@ -16,7 +16,7 @@ NAV = [
     ("/agents", "Agents", "agents"),
     ("/orchestrator", "Orchestrator", "orchestrator"),
     ("/memory", "Memory", "memory"),
-    ("/report", "Report", "report"),
+    ("/paper", "Paper", "report"),
     ("/analytics", "Analytics", "analytics"),
 ]
 
@@ -362,9 +362,9 @@ def _base_html(current: str = "queue") -> str:
       .sw-header{{
         background:var(--header-bg); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px);
         border-bottom:1px solid var(--border);
-        padding:.75rem 1.5rem; position:sticky; top:0; z-index:20;
+        padding:.75rem .75rem; position:sticky; top:0; z-index:20;
       }}
-      .sw-header-inner{{max-width:1600px; margin:0 auto; display:flex; align-items:center; gap:1rem; flex-wrap:wrap}}
+      .sw-header-inner{{width:100%; margin:0 auto; display:flex; align-items:center; gap:1rem; flex-wrap:wrap}}
       .sw-brand{{font-weight:700; font-size:1.05rem; color:var(--ink); display:flex; align-items:center; gap:.55rem; margin-right:.5rem}}
       .sw-brand svg{{flex:none}}
       .sw-nav-wrap{{display:flex; gap:.25rem; flex-wrap:wrap; align-items:center}}
@@ -373,7 +373,7 @@ def _base_html(current: str = "queue") -> str:
       .sw-nav[data-active="on"]{{background:var(--accent); color:#0b111b; font-weight:600}}
       html:not([data-theme="dark"]) .sw-nav[data-active="on"]{{color:#fff}}
       .sw-header-controls{{margin-left:auto; display:flex; align-items:center; gap:.5rem}}
-      .sw-main{{max-width:1600px; width:100%; margin:0 auto; padding:1.35rem 1.5rem 2.5rem}}
+      .sw-main{{width:100%; margin:0; padding:1.15rem .75rem 2.5rem}}
       .sw-card{{
         background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
         padding:1.15rem 1.35rem; margin-bottom:1.15rem; box-shadow:var(--shadow);
@@ -493,9 +493,9 @@ def _base_html(current: str = "queue") -> str:
       @media (max-width: 980px){{ .sw-kg-stage{{grid-template-columns:1fr}} .sw-kg-inspector{{max-height:360px}} }}
       @media (max-width: 560px){{ .sw-agent-grid{{grid-template-columns:1fr}} }}
       .sw-table-wrap{{overflow-x:auto; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface)}}
-      .sw-layout{{display:flex; gap:1.35rem; align-items:flex-start}}
-      .sw-sidebar{{flex:0 0 220px; position:sticky; top:72px}}
-      .sw-sidebar-right{{flex:0 0 205px; position:sticky; top:72px}}
+      .sw-layout{{display:flex; gap:1rem; align-items:flex-start; width:100%}}
+      .sw-sidebar{{flex:0 0 210px; position:sticky; top:72px}}
+      .sw-sidebar-right{{flex:0 0 195px; position:sticky; top:72px}}
       .sw-ctrl-card{{
         background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
         padding:1rem; box-shadow:var(--shadow);

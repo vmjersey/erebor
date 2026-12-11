@@ -313,6 +313,7 @@ class PaperToolDispatcher:
             abstract=str(args.get("abstract") or ""),
             sections=list(args.get("sections") or []),
         )
+        loop._write_outline_metadata()
         loop._emit(
             "set_outline",
             f"Title: '{loop.manuscript.title}' ({len(loop.manuscript.outline)} sections)",
@@ -323,6 +324,7 @@ class PaperToolDispatcher:
     def _tool_set_abstract(self, args: dict[str, Any]) -> str:
         loop = self._loop
         out = loop.manuscript.set_abstract(str(args.get("abstract") or ""))
+        loop._write_outline_metadata()
         loop._emit(
             "set_abstract",
             f"Drafted abstract ({len(loop.manuscript.abstract)} chars)",
@@ -466,7 +468,9 @@ class PaperToolDispatcher:
         src_kind = str(args.get("src_kind") or "").strip()
         relation = str(args.get("relation") or "").strip()
         dst_kind = str(args.get("dst_kind") or "").strip()
-        hops = max(1, min(2, int(args.get("hops") or 1)))
+        default_hops = getattr(loop, "kg_hops", 2)
+        raw_hops = args.get("hops")
+        hops = max(1, min(2, int(raw_hops if raw_hops is not None else min(2, default_hops))))
         limit = int(args.get("limit") or 20)
         if loop.store is None or not hasattr(loop.store, "query_kg"):
             return json.dumps({"count": 0, "nodes": []})
@@ -501,7 +505,8 @@ class PaperToolDispatcher:
         loop = self._loop
         source = str(args.get("source") or "").strip()
         target = str(args.get("target") or "").strip()
-        max_hops = max(1, min(5, int(args.get("max_hops") or 4)))
+        default_max_hops = max(2, min(5, int(getattr(loop, "kg_hops", 2) or 2) + 2))
+        max_hops = max(1, min(5, int(args.get("max_hops") or default_max_hops)))
         limit = max(1, min(20, int(args.get("limit") or 8)))
         if loop.store is None or not hasattr(loop.store, "find_kg_paths"):
             return json.dumps({"source": source, "target": target, "count": 0, "paths": []})

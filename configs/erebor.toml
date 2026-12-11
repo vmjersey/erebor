@@ -60,6 +60,9 @@ max_money = 0.0         # 0 = unlimited
 
 [paper]
 max_turns = 200          # max LLM tool-calling turns for agentic research paper generation
+kg_hops = 2              # hops for KG cross-task bridges & default relational graph queries (1-5)
+thread_num = 4           # max worker threads for Stage 0 parallel corpus review (1-32)
+# temperature = 0.2      # optional LLM temperature override for paper authoring requests
 
 # Per-model pricing (USD per 1M tokens), used when the API doesn't return cost.
 [pricing."gpt-4o-mini"]

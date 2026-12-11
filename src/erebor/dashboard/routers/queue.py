@@ -333,14 +333,7 @@ def build_queue_router(ctx: DashboardContext) -> APIRouter:
             f"<input type='hidden' name='next' value='/'>"
             f"<button class='sw-btn sw-btn-danger sw-ctrl-btn' title='{_escape(stop_title)}'{'' if can_stop else ' disabled'}>&#9209; Stop</button>"
             f"</form>"
-            + (
-                "<form method='post' action='/publish-report' style='margin-top:.25rem; padding-top:.55rem; border-top:1px solid var(--border)'>"
-                "<button class='sw-btn sw-btn-primary sw-ctrl-btn' title='Compile and publish the final report from verified tasks now'>Publish Report</button>"
-                "</form>"
-                if rs_top.status != "answered"
-                else ""
-            )
-            + f"</div>"
+            f"</div>"
             f"<div class='sw-ctrl-hint'>{_escape(ctrl_hint)}</div>"
             f"</div>"
             f"</aside>"

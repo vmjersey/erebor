@@ -753,9 +753,10 @@ class KnowledgeGraphStore:
 
         return {"source": source, "target": target, "count": len(paths_out), "paths": paths_out}
 
-    def cross_task_bridges(self, limit: int = 12) -> dict[str, Any]:
-        """Compute deterministic 2-hop cross-task bridges, contradiction chains, and theory-vs-empirical links."""
+    def cross_task_bridges(self, limit: int = 12, *, max_hops: int = 2) -> dict[str, Any]:
+        """Compute deterministic cross-task bridges (up to `max_hops`), contradiction chains, and theory-vs-empirical links."""
         lim = max(1, min(30, int(limit or 12)))
+        eff_hops = max(1, min(5, int(max_hops or 2)))
         with self._lock:
             node_rows = self._conn.execute("SELECT id, name, kind, summary, source_task_id FROM kg_nodes").fetchall()
             edge_rows = self._conn.execute("SELECT src_id, dst_id, relation, detail, source_task_id FROM kg_edges").fetchall()
@@ -871,6 +872,7 @@ class KnowledgeGraphStore:
                 empirical_only.append(label)
 
         return {
+            "max_hops": eff_hops,
             "shared_bridges": shared_bridges,
             "contradiction_chains": contra_chains,
             "theory_vs_empirical": {

@@ -365,11 +365,37 @@ def test_mcp_api_key_config_and_env_fallback(tmp_path, monkeypatch):
 def test_paper_max_turns_config(tmp_path):
     p_default = tmp_path / "default.toml"
     p_default.write_text("[mcp]\nport = 8000\n")
-    assert load_erebor_config(p_default).paper.max_turns == 30
+    default_paper = load_erebor_config(p_default).paper
+    assert default_paper.max_turns == 30
+    assert default_paper.kg_hops == 2
+    assert default_paper.thread_num == 4
+    assert default_paper.temperature is None
 
     p_custom = tmp_path / "custom.toml"
-    p_custom.write_text("[paper]\nmax_turns = 75\n")
-    assert load_erebor_config(p_custom).paper.max_turns == 75
+    p_custom.write_text(
+        "[paper]\n"
+        "max_turns = 75\n"
+        "kg_hops = 3\n"
+        "thread_num = 8\n"
+        "temperature = 0.25\n"
+    )
+    custom_paper = load_erebor_config(p_custom).paper
+    assert custom_paper.max_turns == 75
+    assert custom_paper.kg_hops == 3
+    assert custom_paper.thread_num == 8
+    assert custom_paper.temperature == 0.25
+
+    p_clamped = tmp_path / "clamped.toml"
+    p_clamped.write_text(
+        "[paper]\n"
+        "max_turns = 0\n"
+        "kg_hops = 99\n"
+        "thread_num = 0\n"
+    )
+    clamped_paper = load_erebor_config(p_clamped).paper
+    assert clamped_paper.max_turns == 1
+    assert clamped_paper.kg_hops == 5
+    assert clamped_paper.thread_num == 1
 
 
 

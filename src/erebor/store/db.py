@@ -1730,8 +1730,60 @@ class TaskStore:
     ) -> dict[str, Any]:
         return self._kg.find_paths(source, target, max_hops=max_hops, limit=limit)
 
-    def kg_cross_task_bridges(self, limit: int = 12) -> dict[str, Any]:
-        return self._kg.cross_task_bridges(limit=limit)
+    def kg_cross_task_bridges(self, limit: int = 12, *, max_hops: int = 2) -> dict[str, Any]:
+        return self._kg.cross_task_bridges(limit=limit, max_hops=max_hops)
+
+    def get_task_grouping_signals(self, task_ids: Iterable[int]) -> dict[str, Any]:
+        """Return DAG parent edges (`depends_on` + `followup_of`) and weighted KG entity affinities per task."""
+        id_set = {int(i) for i in task_ids}
+        if not id_set:
+            return {"parents": {}, "kg_entities": {}}
+        id_list = sorted(id_set)
+        marks = _placeholders(len(id_list))
+        parents: dict[int, list[int]] = {tid: [] for tid in id_list}
+        kg_entities: dict[int, dict[int, int]] = {tid: {} for tid in id_list}
+
+        with self._lock:
+            dep_rows = self._conn.execute(
+                f"SELECT task_id, depends_on FROM task_dependencies WHERE task_id IN ({marks})",
+                tuple(id_list),
+            ).fetchall()
+            fu_rows = self._conn.execute(
+                f"SELECT id, followup_of FROM tasks WHERE id IN ({marks}) AND followup_of IS NOT NULL",
+                tuple(id_list),
+            ).fetchall()
+            node_rows = self._conn.execute(
+                f"SELECT id, kind, source_task_id FROM kg_nodes WHERE source_task_id IN ({marks})",
+                tuple(id_list),
+            ).fetchall()
+            edge_rows = self._conn.execute(
+                f"SELECT src_id, dst_id, relation, source_task_id FROM kg_edges WHERE source_task_id IN ({marks})",
+                tuple(id_list),
+            ).fetchall()
+
+        for r in dep_rows:
+            tid, pid = int(r["task_id"]), int(r["depends_on"])
+            if pid in id_set and pid != tid and pid not in parents[tid]:
+                parents[tid].append(pid)
+        for r in fu_rows:
+            tid, pid = int(r["id"]), int(r["followup_of"])
+            if pid in id_set and pid != tid and pid not in parents[tid]:
+                parents[tid].append(pid)
+
+        _kind_w = {"Theorem": 2, "Algorithm": 2, "Experiment": 2, "Assumption": 1, "Symbol": 1}
+        for r in node_rows:
+            tid = int(r["source_task_id"])
+            w = _kind_w.get(str(r["kind"] or ""), 1)
+            nid = int(r["id"])
+            kg_entities[tid][nid] = max(kg_entities[tid].get(nid, 0), w)
+        for r in edge_rows:
+            tid = int(r["source_task_id"])
+            rel = str(r["relation"] or "").upper()
+            w = 4 if rel == "CONTRADICTS" else 2
+            for nid in (int(r["src_id"]), int(r["dst_id"])):
+                kg_entities[tid][nid] = max(kg_entities[tid].get(nid, 0), w)
+
+        return {"parents": parents, "kg_entities": kg_entities}
 
     def get_kg_graph(
         self,

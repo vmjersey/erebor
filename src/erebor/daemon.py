@@ -54,6 +54,7 @@ class Daemon:
             max_requeues=cfg.max_requeues,
             api_key=cfg.mcp.api_key,
             paper_max_turns=cfg.paper.max_turns,
+            paper=cfg.paper,
         )
 
     def load_problem(self, problem_path: str) -> bool:
@@ -102,6 +103,7 @@ class Daemon:
             orchestrator_stale_seconds=float(self.cfg.orchestrator_stale_seconds or 60.0),
             llm=self.llm,
             paper_max_turns=self.cfg.paper.max_turns,
+            paper=self.cfg.paper,
         )
         console(f"erebor-daemon: dashboard on http://{self.cfg.dashboard.host}:{self.cfg.dashboard.port}")
         log.info("dashboard on %s:%s", self.cfg.dashboard.host, self.cfg.dashboard.port)

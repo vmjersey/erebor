@@ -15,20 +15,6 @@ from ..rendering import (
 )
 
 
-def _report_subtabs(active: str) -> str:
-    rep_on = " data-active='on'" if active == "report" else ""
-    pap_on = " data-active='on'" if active == "paper" else ""
-    return (
-        f"<div class='sw-card' style='display:flex; align-items:center; justify-content:space-between; gap:.75rem; flex-wrap:wrap; padding:.75rem 1.15rem'>"
-        f"<div style='display:flex; gap:.35rem; align-items:center'>"
-        f"<a class='sw-nav' href='/report'{rep_on}>Final Report</a>"
-        f"<a class='sw-nav' href='/paper'{pap_on}>Research Paper</a>"
-        f"</div>"
-        f"<small class='dim'>Compiled deliverable report &amp; citation-audited research paper</small>"
-        f"</div>"
-    )
-
-
 def build_reports_router(ctx: DashboardContext) -> APIRouter:
     router = APIRouter()
     store = ctx.store
@@ -65,7 +51,6 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
         )
         report_html = f"<article class='sw-prose'>{_render_md(rs.final_report)}</article>" if rs.final_report else body
         return _base_html("report") + (
-            f"{_report_subtabs('report')}"
             f"<div class='sw-card'><div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:.75rem; flex-wrap:wrap; gap:.5rem'>"
             f"<h1>Final Report</h1><div style='display:flex; gap:.5rem; align-items:center'>{paper_btn}{download_btn}</div></div>"
             f"{report_html}</div>"
@@ -208,7 +193,6 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
             f"{back_latest}"
             f"{f'<a id=\"paper-dl\" href=\"{dl_url}\" class=\"sw-btn sw-btn-primary\">{dl_label}</a>' if paper_md else '<a id=\"paper-dl\" href=\"/paper/download\" class=\"sw-btn sw-btn-primary\" style=\"display:none\">Download Paper (.md)</a>'}"
             f"<form class='sw-form' method='post' action='/create-paper' style='display:inline-flex; align-items:center; gap:.4rem'>{turns_input}<button id='paper-gen-btn' class='sw-btn{' sw-btn-primary' if not rs.final_paper else ''}' {btn_disabled}>{btn_label}</button></form>"
-            f"<a href='/report' class='sw-btn'>View Report</a>"
             f"</div>"
             if (paper_md or is_running or paper_runner.has_report_source(rs))
             else "<span class='dim'>Generate or publish a final report first</span>"
@@ -356,7 +340,6 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
         </script>
         """
         return _base_html("report") + (
-            f"{_report_subtabs('paper')}"
             f"{activity_card}"
             f"{history_card}"
             f"<div id='paper-card' class='sw-card'><div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:.75rem; flex-wrap:wrap; gap:.5rem'>"

@@ -7,6 +7,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
+from ..config import PaperConfig
 from ..llm import Budget, LLMClient
 from ..paper import generate_research_paper, write_paper_markdown
 from ..store.db import RunState, TaskStore
@@ -23,12 +24,14 @@ class PaperJobRunner:
         llm: LLMClient | None,
         artefacts_path: str,
         max_turns: int = 30,
+        paper: PaperConfig | None = None,
     ) -> None:
         self._store = store
         self._vectors = vectors
         self._llm = llm
         self._artefacts_path = artefacts_path
-        self._max_turns = max(1, int(max_turns or 30))
+        self._paper_cfg = paper or PaperConfig(max_turns=max(1, int(max_turns or 30)))
+        self._max_turns = max(1, int(self._paper_cfg.max_turns or max_turns or 30))
         self._lock = threading.Lock()
         self._state: dict[str, Any] = {
             "running": False,
@@ -60,28 +63,16 @@ class PaperJobRunner:
             self._store.save_paper(partial_md, archive=False)
 
     def has_report_source(self, rs: RunState) -> bool:
-        if rs.final_report and rs.final_report.strip():
+        if self._store.get_tasks(["verified"]):
             return True
-        for p in (Path("report.md"), Path(self._artefacts_path) / "report.md"):
-            if p.is_file():
-                return True
-        return bool(self._store.get_tasks(["verified"]))
+        return bool(rs.final_report and rs.final_report.strip())
 
     def resolve_report_text(self, rs: RunState) -> str:
-        report_text = rs.final_report or ""
-        if not report_text.strip():
-            for p in (Path("report.md"), Path(self._artefacts_path) / "report.md"):
-                if p.is_file():
-                    try:
-                        report_text = p.read_text(encoding="utf-8")
-                        break
-                    except OSError:
-                        pass
-        if not report_text.strip():
-            tasks = self._store.get_tasks(["verified"])
-            if tasks:
-                report_text = self._store.format_report(tasks, question=rs.question)
-        return report_text
+        """Compile the working report on the fly from all verified tasks (no report.md required)."""
+        tasks = self._store.get_tasks(["verified"])
+        if tasks:
+            return self._store.format_report(tasks, question=rs.question)
+        return (rs.final_report or "").strip()
 
     def has_live_llm(self) -> bool:
         if self._llm is None:
@@ -124,6 +115,9 @@ class PaperJobRunner:
                     vectors=self._vectors,
                     artefacts_path=self._artefacts_path,
                     max_turns=eff_turns,
+                    kg_hops=self._paper_cfg.kg_hops,
+                    thread_num=self._paper_cfg.thread_num,
+                    temperature=self._paper_cfg.temperature,
                     on_progress=self.record_progress,
                     require_llm=True,
                 )
@@ -154,6 +148,7 @@ class DashboardContext:
     orchestrator_stale_seconds: float = 60.0
     llm: LLMClient | None = None
     paper_max_turns: int = 30
+    paper: PaperConfig | None = None
     paper_runner: PaperJobRunner = field(init=False)
 
     def __post_init__(self) -> None:
@@ -163,6 +158,7 @@ class DashboardContext:
             llm=self.llm,
             artefacts_path=self.artefacts_path,
             max_turns=self.paper_max_turns,
+            paper=self.paper,
         )
 
     def artefact_path(self, relpath: str) -> Path:

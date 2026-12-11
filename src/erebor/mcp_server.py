@@ -115,7 +115,10 @@ class EreborServer:
         max_requeues: int = 3,
         api_key: str = "",
         paper_max_turns: int = 30,
+        paper: Any = None,
     ) -> None:
+        from .config import PaperConfig
+
         del agent_types  # retained for signature compatibility; agent_types are stored in SQLite
         self.store = store
         self.vectors = vectors
@@ -126,7 +129,8 @@ class EreborServer:
         self.podman = podman or PodmanConfig()
         self.max_requeues = int(max_requeues)
         self.api_key = (api_key or "").strip()
-        self.paper_max_turns = max(1, int(paper_max_turns or 30))
+        self.paper_cfg = paper if isinstance(paper, PaperConfig) else PaperConfig(max_turns=max(1, int(paper_max_turns or 30)))
+        self.paper_max_turns = max(1, int(self.paper_cfg.max_turns or paper_max_turns or 30))
         self.server = MCPServer("erebor", instructions="Erebor Automated Research Platform MCP interface.")
         self._register_tools()
         self._register_resources()
@@ -621,18 +625,19 @@ class EreborServer:
             rs, count = self.store.finalize_report()
             return json.dumps({"ok": True, "status": rs.status, "tasks_verified": count})
 
-        @s.tool(name="create_paper", description="Compile the final report into a publication-grade academic research paper.")
+        @s.tool(name="create_paper", description="Compile verified tasks on the fly into a publication-grade academic research paper.")
         def create_paper(max_turns: int | None = None) -> str:
             from .paper import generate_research_paper, write_paper_markdown
 
             rs = self.store.get_run()
-            report_text = rs.final_report or ""
+            verified_tasks = self.store.get_tasks(["verified"])
+            report_text = (
+                self.store.format_report(verified_tasks, question=rs.question)
+                if verified_tasks
+                else (rs.final_report or "")
+            )
             if not report_text.strip():
-                verified_tasks = self.store.get_tasks(["verified"])
-                if verified_tasks:
-                    report_text = self.store.format_report(verified_tasks, question=rs.question)
-            if not report_text.strip():
-                return json.dumps({"ok": False, "error": "No final report or verified tasks available"})
+                return json.dumps({"ok": False, "error": "No verified tasks available to generate a paper"})
             eff_turns = max(1, int(max_turns)) if max_turns is not None else self.paper_max_turns
             paper_text = generate_research_paper(
                 report_text,
@@ -642,6 +647,9 @@ class EreborServer:
                 vectors=self.vectors,
                 artefacts_path=self.artefacts_path,
                 max_turns=eff_turns,
+                kg_hops=self.paper_cfg.kg_hops,
+                thread_num=self.paper_cfg.thread_num,
+                temperature=self.paper_cfg.temperature,
             )
             self.store.save_paper(paper_text)
             saved_path = write_paper_markdown(self.artefacts_path, paper_text)

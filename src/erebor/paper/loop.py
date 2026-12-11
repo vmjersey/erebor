@@ -51,6 +51,9 @@ class PaperAgentLoop:
         vectors: VectorStore | None = None,
         artefacts_path: str = "artefacts",
         max_turns: int = 30,
+        kg_hops: int = 2,
+        thread_num: int = 4,
+        temperature: float | None = None,
         on_progress: ProgressCallback | None = None,
         require_llm: bool = False,
     ) -> None:
@@ -61,6 +64,10 @@ class PaperAgentLoop:
         self.vectors = vectors
         self.artefacts_path = artefacts_path
         self.max_turns = max_turns
+        self.kg_hops = max(1, min(5, int(kg_hops or 2)))
+        self.thread_num = max(1, min(32, int(thread_num or 4)))
+        self.temperature = float(temperature) if temperature is not None else None
+        self.metadata_dir = Path(artefacts_path) / "paper_metadata"
         self.on_progress = on_progress
         self.require_llm = require_llm
         self.manuscript = PaperManuscript()
@@ -72,8 +79,38 @@ class PaperAgentLoop:
         self.corpus_digest: str = ""
         self.synthesis_memo: str = ""
         self.reviewed_task_ids: set[int] = set()
+        self._audit_history: list[dict[str, Any]] = []
+        self._reviewer_notes: list[str] = []
         self._tool_ctx = ToolContext(workdir=artefacts_path)
         self._dispatcher = PaperToolDispatcher(self)
+
+    def _llm_temp(self, default: float) -> float:
+        return self.temperature if self.temperature is not None else default
+
+    def _write_metadata_file(self, filename: str, content: str) -> Path | None:
+        """Persist a paper-creation inspection artifact into `<artefacts_path>/paper_metadata/`."""
+        try:
+            self.metadata_dir.mkdir(parents=True, exist_ok=True)
+            dest = self.metadata_dir / filename
+            dest.write_text(content, encoding="utf-8")
+            return dest
+        except OSError as exc:
+            log.debug("paper-agent failed to write metadata %s: %s", filename, exc)
+            return None
+
+    def _write_outline_metadata(self) -> None:
+        lines = [f"# {self.manuscript.title or '(untitled)'}", ""]
+        if self.manuscript.outline:
+            lines.append("## Outline")
+            lines.extend(f"{i}. {sec}" for i, sec in enumerate(self.manuscript.outline, 1))
+            lines.append("")
+        if self.manuscript.abstract.strip():
+            lines.extend(["## Abstract", "", self.manuscript.abstract.strip(), ""])
+        self._write_metadata_file("outline.md", "\n".join(lines).strip() + "\n")
+
+    def _write_reviewer_metadata(self) -> None:
+        if self._reviewer_notes:
+            self._write_metadata_file("mandatory_reviewer.md", "\n\n---\n\n".join(self._reviewer_notes).strip() + "\n")
 
     def _seed_kg_citations(self) -> None:
         """Seed `source_refs` from verified Knowledge Graph Citation nodes so citations are known up front."""
@@ -243,7 +280,7 @@ class PaperAgentLoop:
 
         self.manuscript.audited = True
         status = "PASS" if not issues else "NEEDS_REVISION"
-        return {
+        result = {
             "status": status,
             "issues": issues,
             "warnings": warnings,
@@ -252,6 +289,12 @@ class PaperAgentLoop:
             "reference_count": len(self.manuscript.references),
             "total_chars": len(rendered),
         }
+        self._audit_history.append({"round": len(self._audit_history) + 1, **result})
+        self._write_metadata_file(
+            "audit_summary.json",
+            json.dumps({"latest": result, "history": self._audit_history}, indent=2) + "\n",
+        )
+        return result
 
     def _find_coverage_gaps(self, rendered: str, max_items: int = 6) -> list[dict[str, Any]]:
         """Identify high-priority verified tasks whose distinctive title concepts do not appear in the draft."""
@@ -504,21 +547,129 @@ class PaperAgentLoop:
             return max(12_000, min(160_000, int(max_in * 4 * 0.45)))
         return 64_000
 
+    def _group_and_order_tasks(self, tasks: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+        """Group verified tasks by DAG lineage (parent -> child) and order groups by KG entity affinity."""
+        if len(tasks) <= 1 or self.store is None or not hasattr(self.store, "get_task_grouping_signals"):
+            return [[t] for t in tasks]
+        try:
+            signals = self.store.get_task_grouping_signals([int(t["id"]) for t in tasks]) or {}
+        except Exception:  # noqa: BLE001
+            return [[t] for t in tasks]
+
+        parents_map: dict[int, list[int]] = signals.get("parents") or {}
+        kg_map: dict[int, dict[int, int]] = signals.get("kg_entities") or {}
+        task_by_id = {int(t["id"]): t for t in tasks}
+        all_ids = list(task_by_id.keys())
+
+        # 1. Build undirected DAG connected components (depends_on + followup_of)
+        undir: dict[int, set[int]] = {tid: set() for tid in all_ids}
+        children_map: dict[int, list[int]] = {tid: [] for tid in all_ids}
+        for tid in all_ids:
+            for pid in parents_map.get(tid) or []:
+                if pid in undir and pid != tid:
+                    undir[tid].add(pid)
+                    undir[pid].add(tid)
+                    children_map[pid].append(tid)
+
+        visited: set[int] = set()
+        components: list[list[int]] = []
+        for tid in all_ids:
+            if tid in visited:
+                continue
+            comp: list[int] = []
+            stack = [tid]
+            visited.add(tid)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nb in undir[cur]:
+                    if nb not in visited:
+                        visited.add(nb)
+                        stack.append(nb)
+            # Topological sort (parent -> child) within the component
+            comp_set = set(comp)
+            indeg = {x: sum(1 for p in (parents_map.get(x) or []) if p in comp_set) for x in comp}
+            ready = sorted([x for x in comp if indeg[x] == 0])
+            ordered_comp: list[int] = []
+            while ready:
+                x = ready.pop(0)
+                ordered_comp.append(x)
+                for ch in sorted(children_map.get(x) or []):
+                    if ch in indeg:
+                        indeg[ch] -= 1
+                        if indeg[ch] == 0:
+                            ready.append(ch)
+                            ready.sort()
+            # Append any cycle leftovers deterministically
+            if len(ordered_comp) < len(comp):
+                seen_o = set(ordered_comp)
+                ordered_comp.extend(sorted(x for x in comp if x not in seen_o))
+            components.append(ordered_comp)
+
+        # 2. Order components by greedy KG entity affinity chaining (breaking ties by max priority)
+        comp_kg: list[dict[int, int]] = []
+        comp_prio: list[tuple[int, int, int]] = []
+        for comp in components:
+            merged: dict[int, int] = {}
+            for tid in comp:
+                for nid, w in (kg_map.get(tid) or {}).items():
+                    merged[nid] = max(merged.get(nid, 0), w)
+            comp_kg.append(merged)
+            max_p = max(int(task_by_id[tid].get("priority") or 0) for tid in comp)
+            comp_prio.append((max_p, len(comp), -min(comp)))
+
+        remaining = list(range(len(components)))
+        remaining.sort(key=lambda idx: comp_prio[idx], reverse=True)
+        ordered_groups: list[list[dict[str, Any]]] = []
+        cur_idx = remaining.pop(0)
+        ordered_groups.append([task_by_id[tid] for tid in components[cur_idx]])
+
+        while remaining:
+            cur_ent = comp_kg[cur_idx]
+            best_pos = 0
+            best_key: tuple[int, tuple[int, int, int]] = (-1, (-1, -1, -1))
+            for pos, cand_idx in enumerate(remaining):
+                cand_ent = comp_kg[cand_idx]
+                overlap = 0
+                if cur_ent and cand_ent:
+                    for nid, w in cur_ent.items():
+                        cw = cand_ent.get(nid)
+                        if cw:
+                            overlap += min(w, cw)
+                cand_key = (overlap, comp_prio[cand_idx])
+                if cand_key > best_key:
+                    best_key = cand_key
+                    best_pos = pos
+            cur_idx = remaining.pop(best_pos)
+            ordered_groups.append([task_by_id[tid] for tid in components[cur_idx]])
+
+        return ordered_groups
+
     def _batch_tasks_by_budget(self, tasks: list[dict[str, Any]], char_budget: int | None = None) -> list[list[dict[str, Any]]]:
-        """Partition 100% of verified tasks into context-safe batches with zero tasks dropped."""
+        """Partition 100% of verified tasks into context-safe batches grouped by DAG lineage + KG affinity."""
         budget = max(4000, int(char_budget or self._batch_char_budget()))
+        groups = self._group_and_order_tasks(tasks)
         batches: list[list[dict[str, Any]]] = []
         cur: list[dict[str, Any]] = []
         cur_chars = 0
-        for t in tasks:
-            body = str(t.get("result") or "")
-            entry_len = len(str(t.get("title") or "")) + len(body) + 80
-            if cur and cur_chars + entry_len > budget:
+
+        def _entry_len(t: dict[str, Any]) -> int:
+            return len(str(t.get("title") or "")) + len(str(t.get("result") or "")) + 80
+
+        for grp in groups:
+            grp_len = sum(_entry_len(t) for t in grp)
+            if cur and cur_chars + grp_len > budget and grp_len <= budget:
                 batches.append(cur)
                 cur = []
                 cur_chars = 0
-            cur.append(t)
-            cur_chars += entry_len
+            for t in grp:
+                elen = _entry_len(t)
+                if cur and cur_chars + elen > budget:
+                    batches.append(cur)
+                    cur = []
+                    cur_chars = 0
+                cur.append(t)
+                cur_chars += elen
         if cur:
             batches.append(cur)
         return batches
@@ -563,7 +714,7 @@ class PaperAgentLoop:
                     {"role": "system", "content": batch_sys},
                     {"role": "user", "content": user_msg},
                 ],
-                temperature=0.1,
+                temperature=self._llm_temp(0.1),
             )
             self._emit(
                 "review_corpus",
@@ -571,7 +722,7 @@ class PaperAgentLoop:
             )
             return b_idx, (digest or "").strip(), tids
 
-        workers = min(4, max(1, len(batches)))
+        workers = min(self.thread_num, max(1, len(batches)))
         results: list[tuple[int, str, list[int]]] = []
         if workers == 1:
             results.append(_summarize_batch((1, batches[0])))
@@ -612,7 +763,7 @@ class PaperAgentLoop:
                         },
                         {"role": "user", "content": combined},
                     ],
-                    temperature=0.1,
+                    temperature=self._llm_temp(0.1),
                 )
                 or combined[:max_digest_chars]
             ).strip()
@@ -720,11 +871,14 @@ class PaperAgentLoop:
         if benchmarks:
             sections.append(f"### Key Empirical Benchmarks (BENCHMARKS, {len(benchmarks)} shown):\n" + "\n".join(benchmarks))
 
-        # Deterministic 2-hop cross-task bridges, contradiction chains, and theory-vs-empirical coverage
+        # Deterministic cross-task bridges, contradiction chains, and theory-vs-empirical coverage
         n_bridges = 0
         if hasattr(self.store, "kg_cross_task_bridges"):
             try:
-                br = self.store.kg_cross_task_bridges(limit=10) or {}
+                try:
+                    br = self.store.kg_cross_task_bridges(limit=10, max_hops=self.kg_hops) or {}
+                except TypeError:
+                    br = self.store.kg_cross_task_bridges(limit=10) or {}
             except Exception:  # noqa: BLE001
                 br = {}
             shared = br.get("shared_bridges") or []
@@ -767,6 +921,7 @@ class PaperAgentLoop:
         brief = "\n\n".join(sections)
         if len(brief) > max_chars:
             brief = brief[: max_chars - 24].rstrip() + "\n... (use `query_graph` for more)"
+        self._write_metadata_file("kg_structural_brief.md", brief + "\n")
         self._emit(
             "kg_brief",
             f"Compiled Knowledge Graph structural brief ({total_nodes} nodes, {total_edges} edges, "
@@ -810,7 +965,7 @@ class PaperAgentLoop:
                         {"role": "system", "content": sys_prompt},
                         {"role": "user", "content": "\n\n".join(user_parts)},
                     ],
-                    temperature=0.2,
+                    temperature=self._llm_temp(0.2),
                 )
                 or ""
             ).strip()
@@ -931,12 +1086,26 @@ class PaperAgentLoop:
                     try:
                         from ..agent_loop import _call_with_llm_overrides
 
+                        call_kw: dict[str, Any] = {
+                            "max_tokens": eff_max_tokens,
+                            "reasoning_effort": eff_reasoning,
+                        }
+                        if self.temperature is not None:
+                            import inspect
+
+                            try:
+                                sig = inspect.signature(self.llm.chat_tools)
+                                if "temperature" in sig.parameters or any(
+                                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                                ):
+                                    call_kw["temperature"] = self.temperature
+                            except (TypeError, ValueError):
+                                pass
                         cr = _call_with_llm_overrides(
                             self.llm.chat_tools,
                             messages,
                             PAPER_TOOLS,
-                            max_tokens=eff_max_tokens,
-                            reasoning_effort=eff_reasoning,
+                            **call_kw,
                         )
                         content = cr.content or ""
                         tool_calls = cr.tool_calls or []
@@ -999,6 +1168,17 @@ class PaperAgentLoop:
                             }
                         )
 
+                    if critique_prompt_sent:
+                        actions_summary = ", ".join(
+                            f"{tc.name}({tc.arguments.get('heading') or ''})" if tc.name == "write_section" else tc.name
+                            for tc in tool_calls
+                        )
+                        note = f"## Reviewer Revision Turn {turn}\nActions: {actions_summary}"
+                        if content.strip():
+                            note += f"\n\n{content.strip()}"
+                        self._reviewer_notes.append(note)
+                        self._write_reviewer_metadata()
+
                     if self.manuscript.finalized:
                         if self.manuscript.pending_sections():
                             self.manuscript.finalized = False
@@ -1008,10 +1188,13 @@ class PaperAgentLoop:
                             self.manuscript.finalized = False
                             audit = self._audit_manuscript()
                             self._emit("critique", "Triggering mandatory Self-Critique & Citation Verification pass...")
+                            critique_prompt = PAPER_SELF_CRITIQUE_TEMPLATE.format(audit_json=json.dumps(audit, indent=2))
+                            self._reviewer_notes.append(f"# Mandatory Reviewer #2 Self-Critique\n\n## Audit Input\n```json\n{json.dumps(audit, indent=2)}\n```")
+                            self._write_reviewer_metadata()
                             messages.append(
                                 {
                                     "role": "user",
-                                    "content": PAPER_SELF_CRITIQUE_TEMPLATE.format(audit_json=json.dumps(audit, indent=2)),
+                                    "content": critique_prompt,
                                 }
                             )
                             continue
@@ -1177,6 +1360,9 @@ def generate_research_paper(
     vectors: VectorStore | None = None,
     artefacts_path: str = "artefacts",
     max_turns: int = 30,
+    kg_hops: int = 2,
+    thread_num: int = 4,
+    temperature: float | None = None,
     on_progress: ProgressCallback | None = None,
     require_llm: bool = False,
 ) -> str:
@@ -1189,6 +1375,9 @@ def generate_research_paper(
         vectors=vectors,
         artefacts_path=artefacts_path,
         max_turns=max_turns,
+        kg_hops=kg_hops,
+        thread_num=thread_num,
+        temperature=temperature,
         on_progress=on_progress,
         require_llm=require_llm,
     )

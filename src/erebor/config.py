@@ -91,6 +91,9 @@ class PodmanConfig:
 @dataclass
 class PaperConfig:
     max_turns: int = 30  # max LLM tool-calling turns for agentic research paper generation
+    kg_hops: int = 2  # hops for KG cross-task bridges and default relational graph queries (1..5)
+    thread_num: int = 4  # max worker threads for Stage 0 parallel corpus review (1..32)
+    temperature: float | None = None  # optional temperature override for paper LLM requests (None = stage/LLM default)
 
 
 @dataclass
@@ -420,8 +423,13 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
     if "podman" in data:
         cfg.podman = parse_podman(data["podman"])
     if isinstance(data.get("paper"), dict):
+        p = data["paper"]
+        raw_temp = p.get("temperature", None)
         cfg.paper = PaperConfig(
-            max_turns=max(1, int(data["paper"].get("max_turns", cfg.paper.max_turns))),
+            max_turns=max(1, int(p.get("max_turns", cfg.paper.max_turns))),
+            kg_hops=max(1, min(5, int(p.get("kg_hops", cfg.paper.kg_hops)))),
+            thread_num=max(1, min(32, int(p.get("thread_num", cfg.paper.thread_num)))),
+            temperature=float(raw_temp) if raw_temp is not None else None,
         )
     elif "paper_max_turns" in data:
         cfg.paper = PaperConfig(max_turns=max(1, int(data["paper_max_turns"])))
