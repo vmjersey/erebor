@@ -377,9 +377,18 @@ class TaskStore:
                 return s[2:].strip()[:200]
         return "Research Paper"
 
-    def save_paper(self, paper: str, *, archive: bool = True) -> RunState:
+    def save_paper(
+        self,
+        paper: str,
+        *,
+        archive: bool = True,
+        turns_used: int = 0,
+        max_turns: int = 0,
+    ) -> RunState:
         """Persist a generated research paper in run_state and (when `archive=True`) append to paper_versions."""
         clean = (paper or "").strip()
+        eff_turns_used = max(0, int(turns_used or 0))
+        eff_max_turns = max(0, int(max_turns or 0))
         with self._lock:
             rs = self.get_run()
             prev = (rs.final_paper or "").strip()
@@ -395,17 +404,25 @@ class TaskStore:
                     # Backfill legacy final_paper as v1 so pre-existing papers aren't lost on regeneration.
                     if max_v == 0 and prev and prev != clean:
                         self._conn.execute(
-                            "INSERT INTO paper_versions(version, title, content, verified_tasks, created_at) "
-                            "VALUES(?, ?, ?, ?, ?)",
+                            "INSERT INTO paper_versions(version, title, content, verified_tasks, turns_used, max_turns, created_at) "
+                            "VALUES(?, ?, ?, ?, 0, 0, ?)",
                             (1, self._extract_paper_title(prev), prev, verified_cnt, rs.started_at or _now()),
                         )
                         max_v = 1
                     if archive:
                         next_v = max_v + 1
                         self._conn.execute(
-                            "INSERT INTO paper_versions(version, title, content, verified_tasks, created_at) "
-                            "VALUES(?, ?, ?, ?, ?)",
-                            (next_v, self._extract_paper_title(clean), clean, verified_cnt, _now()),
+                            "INSERT INTO paper_versions(version, title, content, verified_tasks, turns_used, max_turns, created_at) "
+                            "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                next_v,
+                                self._extract_paper_title(clean),
+                                clean,
+                                verified_cnt,
+                                eff_turns_used,
+                                eff_max_turns,
+                                _now(),
+                            ),
                         )
             return rs
 
@@ -413,7 +430,7 @@ class TaskStore:
         """List all saved paper versions newest-first (metadata only, without full content)."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, version, title, LENGTH(content) AS length, verified_tasks, created_at "
+                "SELECT id, version, title, LENGTH(content) AS length, verified_tasks, turns_used, max_turns, created_at "
                 "FROM paper_versions ORDER BY version DESC, id DESC"
             ).fetchall()
             if rows:
@@ -424,6 +441,8 @@ class TaskStore:
                         "title": r["title"] or "Research Paper",
                         "length": int(r["length"] or 0),
                         "verified_tasks": int(r["verified_tasks"] or 0),
+                        "turns_used": int(r["turns_used"] or 0),
+                        "max_turns": int(r["max_turns"] or 0),
                         "created_at": r["created_at"] or "",
                     }
                     for r in rows
@@ -439,6 +458,8 @@ class TaskStore:
                         "verified_tasks": int(
                             self._conn.execute("SELECT COUNT(*) FROM tasks WHERE state='verified'").fetchone()[0]
                         ),
+                        "turns_used": 0,
+                        "max_turns": 0,
                         "created_at": rs.started_at or "",
                     }
                 ]
@@ -449,7 +470,7 @@ class TaskStore:
         v = int(version)
         with self._lock:
             r = self._conn.execute(
-                "SELECT id, version, title, content, verified_tasks, created_at "
+                "SELECT id, version, title, content, verified_tasks, turns_used, max_turns, created_at "
                 "FROM paper_versions WHERE version=? ORDER BY id DESC LIMIT 1",
                 (v,),
             ).fetchone()
@@ -461,6 +482,8 @@ class TaskStore:
                     "content": r["content"] or "",
                     "length": len(r["content"] or ""),
                     "verified_tasks": int(r["verified_tasks"] or 0),
+                    "turns_used": int(r["turns_used"] or 0),
+                    "max_turns": int(r["max_turns"] or 0),
                     "created_at": r["created_at"] or "",
                 }
             if v == 1:

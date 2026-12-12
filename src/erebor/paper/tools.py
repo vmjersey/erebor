@@ -41,6 +41,20 @@ PAPER_TOOLS: list[dict[str, Any]] = [
                         "items": {"type": "string"},
                         "description": "Ordered list of section headings for the paper (starting with Introduction, followed by body sections, ending with Conclusion).",
                     },
+                    "section_plans": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "heading": {"type": "string"},
+                                "subsections": {"type": "array", "items": {"type": "string"}},
+                                "key_claims": {"type": "array", "items": {"type": "string"}},
+                                "tables_and_figures": {"type": "array", "items": {"type": "string"}},
+                                "source_tasks": {"type": "array", "items": {"type": "integer"}},
+                            },
+                        },
+                        "description": "Optional detailed hierarchical plan per section (subsections, key theorems/claims, planned tables/equations, mapped source task IDs).",
+                    },
                 },
                 "required": ["title", "sections"],
             },
@@ -74,7 +88,11 @@ PAPER_TOOLS: list[dict[str, Any]] = [
                     "heading": {"type": "string", "description": "Section heading (matching the outline or a new section)."},
                     "content": {
                         "type": "string",
-                        "description": "Full Markdown body for this section, preserving equations, tables, and code blocks.",
+                        "description": (
+                            "Full Markdown body for this section, preserving equations (`$$...$$` for display math, "
+                            "`$...$` for inline), tables, and code blocks. Use `###` / `####` for subsections "
+                            "(NEVER `##`, which is reserved for top-level section headings)."
+                        ),
                     },
                 },
                 "required": ["heading", "content"],
@@ -144,6 +162,25 @@ PAPER_TOOLS: list[dict[str, Any]] = [
                     }
                 },
                 "required": ["task_ids"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_batch_digest",
+            "description": (
+                "Inspect the full, uncompressed Stage 0 digest for a specific task batch (e.g. batch_id=5), "
+                "or omit batch_id to list all Stage 0 batches with their task IDs and titles."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "batch_id": {
+                        "type": "integer",
+                        "description": "1-based Stage 0 batch number to read in full (omit or 0 to list all batches).",
+                    }
+                },
             },
         },
     },
@@ -308,6 +345,8 @@ class PaperToolDispatcher:
 
     def _tool_set_outline(self, args: dict[str, Any]) -> str:
         loop = self._loop
+        if isinstance(args.get("section_plans"), list) and args["section_plans"]:
+            loop.section_plans = [p for p in args["section_plans"] if isinstance(p, dict)]
         out = loop.manuscript.set_outline(
             title=str(args.get("title") or ""),
             abstract=str(args.get("abstract") or ""),
@@ -575,6 +614,41 @@ class PaperToolDispatcher:
         loop.external_search_corpus.append(out)
         return out
 
+    def _tool_read_batch_digest(self, args: dict[str, Any]) -> str:
+        loop = self._loop
+        batches = list(getattr(loop, "stage0_batches", None) or [])
+        if not batches:
+            return json.dumps({"batches": [], "note": "No Stage 0 batch digests were recorded for this run."})
+        bid = int(args.get("batch_id") or 0)
+        if bid <= 0:
+            return json.dumps(
+                {
+                    "batch_count": len(batches),
+                    "batches": [
+                        {
+                            "batch": b["batch"],
+                            "task_count": b["task_count"],
+                            "task_ids": b["task_ids"],
+                            "titles": b["titles"][:8],
+                            "digest_chars": b["digest_chars"],
+                        }
+                        for b in batches
+                    ],
+                }
+            )
+        for b in batches:
+            if int(b.get("batch") or 0) == bid:
+                return json.dumps(
+                    {
+                        "batch": b["batch"],
+                        "task_count": b["task_count"],
+                        "task_ids": b["task_ids"],
+                        "titles": b["titles"],
+                        "digest": b["digest"],
+                    }
+                )
+        return json.dumps({"error": f"Batch {bid} not found (valid: 1..{len(batches)})"})
+
     def _tool_audit_manuscript(self, _args: dict[str, Any]) -> str:
         loop = self._loop
         audit = loop._audit_manuscript()
@@ -611,6 +685,7 @@ class PaperToolDispatcher:
         "list_verified_tasks": _tool_list_verified_tasks,
         "read_task_result": _tool_read_task_result,
         "read_task_results": _tool_read_task_results,
+        "read_batch_digest": _tool_read_batch_digest,
         "read_artefact": _tool_read_artefact,
         "search_context": _tool_search_context,
         "query_graph": _tool_query_graph,

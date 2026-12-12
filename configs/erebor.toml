@@ -62,6 +62,7 @@ max_money = 0.0         # 0 = unlimited
 max_turns = 200          # max LLM tool-calling turns for agentic research paper generation
 kg_hops = 2              # hops for KG cross-task bridges & default relational graph queries (1-5)
 thread_num = 4           # max worker threads for Stage 0 parallel corpus review (1-32)
+outline_passes = 2       # iterative Stage 0.75 outline architect + critic refinement passes (1-5)
 # temperature = 0.2      # optional LLM temperature override for paper authoring requests
 
 # Per-model pricing (USD per 1M tokens), used when the API doesn't return cost.

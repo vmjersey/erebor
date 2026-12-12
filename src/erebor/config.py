@@ -94,6 +94,7 @@ class PaperConfig:
     kg_hops: int = 2  # hops for KG cross-task bridges and default relational graph queries (1..5)
     thread_num: int = 4  # max worker threads for Stage 0 parallel corpus review (1..32)
     temperature: float | None = None  # optional temperature override for paper LLM requests (None = stage/LLM default)
+    outline_passes: int = 2  # iterative Stage 0.75 outline architect + critic refinement passes (1..5)
 
 
 @dataclass
@@ -430,6 +431,7 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
             kg_hops=max(1, min(5, int(p.get("kg_hops", cfg.paper.kg_hops)))),
             thread_num=max(1, min(32, int(p.get("thread_num", cfg.paper.thread_num)))),
             temperature=float(raw_temp) if raw_temp is not None else None,
+            outline_passes=max(1, min(5, int(p.get("outline_passes", cfg.paper.outline_passes)))),
         )
     elif "paper_max_turns" in data:
         cfg.paper = PaperConfig(max_turns=max(1, int(data["paper_max_turns"])))

@@ -1200,6 +1200,27 @@ def test_queue_and_task_artefacts_show_completion_timestamps(tmp_path):
     assert art_ts in r_t.text
 
 
+def test_paper_history_displays_loops_count(tmp_path):
+    store = TaskStore(tmp_path / "loops.db")
+    store.save_paper("# Legacy Paper\n\nBody.")
+    store.save_paper("# Tuned Paper\n\nBody.", turns_used=40, max_turns=50)
+
+    app = build_app(store, None, Budget())
+    tc = TestClient(app)
+
+    r = tc.get("/paper")
+    assert r.status_code == 200
+    assert "<th>Loops</th>" in r.text
+    assert "<code>40 / 50</code>" in r.text
+    assert "<code>—</code>" in r.text
+
+    api = tc.get("/paper/api").json()
+    versions = {v["version"]: v for v in api["versions"]}
+    assert versions[2]["turns_used"] == 40
+    assert versions[2]["max_turns"] == 50
+    assert versions[1]["turns_used"] == 0
+
+
 
 
 

@@ -149,9 +149,16 @@ CREATE TABLE IF NOT EXISTS paper_versions (
     title TEXT NOT NULL DEFAULT '',
     content TEXT NOT NULL,
     verified_tasks INTEGER NOT NULL DEFAULT 0,
+    turns_used INTEGER NOT NULL DEFAULT 0,
+    max_turns INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 """
+
+_PAPER_VERSIONS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("turns_used", "INTEGER NOT NULL DEFAULT 0"),
+    ("max_turns", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 _TASK_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("lease_until", "TEXT"),
@@ -213,4 +220,5 @@ def apply_schema_and_migrations(conn: sqlite3.Connection) -> None:
     if "workdir" not in existing_agent_cols or "uid" not in existing_agent_cols:
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_uid ON agents(uid)")
     _ensure_columns(conn, "orchestrator_messages", _ORCH_MSG_MIGRATION_COLUMNS)
+    _ensure_columns(conn, "paper_versions", _PAPER_VERSIONS_MIGRATION_COLUMNS)
     conn.commit()

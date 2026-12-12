@@ -54,6 +54,7 @@ class PaperAgentLoop:
         kg_hops: int = 2,
         thread_num: int = 4,
         temperature: float | None = None,
+        outline_passes: int = 2,
         on_progress: ProgressCallback | None = None,
         require_llm: bool = False,
     ) -> None:
@@ -67,7 +68,10 @@ class PaperAgentLoop:
         self.kg_hops = max(1, min(5, int(kg_hops or 2)))
         self.thread_num = max(1, min(32, int(thread_num or 4)))
         self.temperature = float(temperature) if temperature is not None else None
+        self.outline_passes = max(1, min(5, int(outline_passes or 2)))
         self.metadata_dir = Path(artefacts_path) / "paper_metadata"
+        self.paper_version: int = self._next_paper_version()
+        self.version_metadata_dir = self.metadata_dir / f"v{self.paper_version}"
         self.on_progress = on_progress
         self.require_llm = require_llm
         self.manuscript = PaperManuscript()
@@ -78,25 +82,146 @@ class PaperAgentLoop:
         self.external_search_corpus: list[str] = []
         self.corpus_digest: str = ""
         self.synthesis_memo: str = ""
+        self.outline_blueprint: str = ""
+        self.section_plans: list[dict[str, Any]] = []
         self.reviewed_task_ids: set[int] = set()
+        self.stage0_batches: list[dict[str, Any]] = []
+        self.turns_used: int = 0
+        self._batch_count: int = 0
         self._audit_history: list[dict[str, Any]] = []
         self._reviewer_notes: list[str] = []
+        self._reviewer_turn_count: int = 0
         self._tool_ctx = ToolContext(workdir=artefacts_path)
         self._dispatcher = PaperToolDispatcher(self)
+
+    def _next_paper_version(self) -> int:
+        """Determine the upcoming paper version number for `paper_metadata/v<N>/`."""
+        if self.store is not None and hasattr(self.store, "list_paper_versions"):
+            try:
+                versions = self.store.list_paper_versions() or []
+                if versions:
+                    return max(int(v.get("version") or 0) for v in versions) + 1
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            if self.metadata_dir.is_dir():
+                existing = [
+                    int(p.name[1:])
+                    for p in self.metadata_dir.iterdir()
+                    if p.is_dir() and p.name.startswith("v") and p.name[1:].isdigit()
+                ]
+                if existing:
+                    return max(existing) + 1
+        except OSError:
+            pass
+        return 1
 
     def _llm_temp(self, default: float) -> float:
         return self.temperature if self.temperature is not None else default
 
     def _write_metadata_file(self, filename: str, content: str) -> Path | None:
-        """Persist a paper-creation inspection artifact into `<artefacts_path>/paper_metadata/`."""
-        try:
-            self.metadata_dir.mkdir(parents=True, exist_ok=True)
-            dest = self.metadata_dir / filename
-            dest.write_text(content, encoding="utf-8")
-            return dest
-        except OSError as exc:
-            log.debug("paper-agent failed to write metadata %s: %s", filename, exc)
-            return None
+        """Persist a paper-creation inspection artifact into both `paper_metadata/v<N>/` and `paper_metadata/`."""
+        dest: Path | None = None
+        for target_dir in (self.version_metadata_dir, self.metadata_dir):
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                p = target_dir / filename
+                p.write_text(content, encoding="utf-8")
+                if dest is None:
+                    dest = p
+            except OSError as exc:
+                log.debug("paper-agent failed to write metadata %s in %s: %s", filename, target_dir, exc)
+        return dest
+
+    def _append_metadata_line(self, filename: str, line: str) -> None:
+        """Append one JSONL/text line to both `paper_metadata/v<N>/<filename>` and `paper_metadata/<filename>`."""
+        for target_dir in (self.version_metadata_dir, self.metadata_dir):
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                with (target_dir / filename).open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except OSError as exc:
+                log.debug("paper-agent failed to append metadata %s in %s: %s", filename, target_dir, exc)
+
+    def _reset_metadata_file(self, filename: str) -> None:
+        """Truncate/initialize a streaming metadata file at the start of a new paper run."""
+        self._write_metadata_file(filename, "")
+
+    @staticmethod
+    def _summarize_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Compact summary of a tool call for `turn_trace.jsonl` (avoids dumping full prose)."""
+        summary: dict[str, Any] = {"name": name}
+        if not isinstance(args, dict):
+            return summary
+        for key in ("heading", "title", "query", "relation", "kind", "source", "target", "task_id"):
+            val = args.get(key)
+            if val is not None and str(val).strip():
+                summary[key] = str(val).strip()[:120]
+        if "content" in args and isinstance(args["content"], str):
+            summary["content_chars"] = len(args["content"])
+        if "sections" in args and isinstance(args["sections"], list):
+            summary["sections_count"] = len(args["sections"])
+        if "references" in args and isinstance(args["references"], list):
+            summary["references_count"] = len(args["references"])
+        return summary
+
+    def _write_references_audit(self) -> None:
+        flagged: list[str] = []
+        for entry in self._audit_history:
+            for issue in entry.get("issues") or []:
+                if "Unverified references" in str(issue) or "citation" in str(issue).lower():
+                    if str(issue) not in flagged:
+                        flagged.append(str(issue))
+        payload = {
+            "seeded_source_refs_count": len(self.source_refs),
+            "seeded_source_refs": list(self.source_refs),
+            "external_search_hits_count": len(self.external_search_corpus),
+            "external_search_hits": [s[:400] for s in self.external_search_corpus],
+            "final_references_count": len(self.manuscript.references),
+            "final_references": list(self.manuscript.references),
+            "unverified_flagged_in_audits": flagged,
+        }
+        self._write_metadata_file("references_audit.json", json.dumps(payload, indent=2) + "\n")
+
+    def _write_run_summary(
+        self,
+        *,
+        started_at: str,
+        duration_s: float,
+        verified_tasks: int,
+        finished_reason: str,
+        final_chars: int,
+    ) -> None:
+        from datetime import datetime, timezone
+
+        latest_audit = self._audit_history[-1] if self._audit_history else None
+        payload = {
+            "version": self.paper_version,
+            "question": self.question,
+            "started_at": started_at,
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "duration_s": round(duration_s, 2),
+            "turns_used": self.turns_used,
+            "max_turns": self.max_turns,
+            "finished_reason": finished_reason,
+            "kg_hops": self.kg_hops,
+            "thread_num": self.thread_num,
+            "temperature": self.temperature,
+            "outline_passes": self.outline_passes,
+            "outline_blueprint_chars": len(self.outline_blueprint),
+            "verified_tasks": verified_tasks,
+            "reviewed_tasks": len(self.reviewed_task_ids),
+            "batch_count": self._batch_count,
+            "kg_queries_made": int(getattr(self._dispatcher, "_kg_query_count", 0) or 0),
+            "reviewer_turns": self._reviewer_turn_count,
+            "audit_rounds": len(self._audit_history),
+            "final_audit_status": (latest_audit or {}).get("status") if latest_audit else None,
+            "final_chars": final_chars,
+            "sections_count": len(self.manuscript.sections),
+            "references_count": len(self.manuscript.references),
+            "metadata_dir": str(self.version_metadata_dir),
+        }
+        self._write_metadata_file("run_summary.json", json.dumps(payload, indent=2) + "\n")
 
     def _write_outline_metadata(self) -> None:
         lines = [f"# {self.manuscript.title or '(untitled)'}", ""]
@@ -104,6 +229,27 @@ class PaperAgentLoop:
             lines.append("## Outline")
             lines.extend(f"{i}. {sec}" for i, sec in enumerate(self.manuscript.outline, 1))
             lines.append("")
+        if self.section_plans:
+            lines.append("## Structured Section Plans")
+            for plan in self.section_plans:
+                heading = str(plan.get("heading") or "").strip()
+                if heading:
+                    lines.append(f"### {heading}")
+                subs = [str(s).strip() for s in (plan.get("subsections") or []) if str(s).strip()]
+                if subs:
+                    lines.append("- **Subsections:** " + "; ".join(subs))
+                claims = [str(c).strip() for c in (plan.get("key_claims") or []) if str(c).strip()]
+                if claims:
+                    lines.append("- **Key Claims / Theorems:** " + "; ".join(claims))
+                tabs = [str(t).strip() for t in (plan.get("tables_and_figures") or []) if str(t).strip()]
+                if tabs:
+                    lines.append("- **Tables / Figures / Pseudocode:** " + "; ".join(tabs))
+                srcs = [int(t) for t in (plan.get("source_tasks") or []) if str(t).isdigit()]
+                if srcs:
+                    lines.append("- **Source Tasks:** " + ", ".join(f"#{t}" for t in srcs))
+                lines.append("")
+        if self.outline_blueprint.strip():
+            lines.extend(["## Detailed Hierarchical Blueprint (Stage 0.75)", "", self.outline_blueprint.strip(), ""])
         if self.manuscript.abstract.strip():
             lines.extend(["## Abstract", "", self.manuscript.abstract.strip(), ""])
         self._write_metadata_file("outline.md", "\n".join(lines).strip() + "\n")
@@ -256,17 +402,35 @@ class PaperAgentLoop:
                 "Manuscript uses only inline math with no display equations (`$$...$$`). "
                 "Format key theorems, definitions, recurrences, and bounds in display LaTeX blocks (`$$...$$`)."
             )
+        elif rendered and "\\[" in rendered and "$$" not in rendered:
+            warnings.append(
+                "Manuscript uses `\\[...\\]` display math delimiters instead of Markdown `$$...$$`. "
+                "Prefer `$$...$$` (and `$...$` for inline math) for consistent Markdown rendering."
+            )
+
+        flat_h2_sections = [
+            heading
+            for heading, body in self.manuscript.sections.items()
+            if re.search(r"(?m)^##\s+", body or "")
+        ]
+        if flat_h2_sections:
+            warnings.append(
+                f"Sections {flat_h2_sections[:4]} contain level-2 (`##`) headings inside section bodies, "
+                "flattening subsections to top-level headings. Use `###` / `####` for subsections inside `write_section`."
+            )
 
         if self.store is not None and hasattr(self.store, "kg_stats"):
             try:
                 kg_edges = int((self.store.kg_stats() or {}).get("edges") or 0)
             except Exception:  # noqa: BLE001
                 kg_edges = 0
-            if kg_edges > 20 and getattr(self._dispatcher, "_kg_query_count", 0) == 0:
+            kg_queries = int(getattr(self._dispatcher, "_kg_query_count", 0) or 0)
+            min_queries = 2 if kg_edges > 200 else (1 if kg_edges > 20 else 0)
+            if min_queries and kg_queries < min_queries:
                 warnings.append(
-                    f"Knowledge Graph has {kg_edges} typed edges but no `query_graph` / `find_graph_paths` calls "
-                    "were made yet. Run at least one targeted `query_graph(hops=2)` or `find_graph_paths` check to "
-                    "verify cross-branch formula links and contradiction propagation before finalizing."
+                    f"Knowledge Graph has {kg_edges} typed edges but only {kg_queries} `query_graph` / `find_graph_paths` call(s) "
+                    f"were made (recommended >= {min_queries}). Run targeted `query_graph(hops={self.kg_hops})` and `find_graph_paths` "
+                    "checks to verify cross-branch formula links and contradiction propagation before finalizing."
                 )
 
         coverage_gaps = self._find_coverage_gaps(rendered)
@@ -540,11 +704,15 @@ class PaperAgentLoop:
                 self._dispatch_tool("write_section", {"heading": heading, "content": sec_body})
 
     def _batch_char_budget(self) -> int:
-        """Compute per-batch character budget dynamically from the LLM's `max_input_tokens`."""
+        """Compute per-batch character budget dynamically from the LLM's `max_input_tokens`.
+
+        Capped at 90,000 chars (~22.5k tokens) so Stage 0 batches stay dense enough for cross-task
+        context without over-compressing into short summaries.
+        """
         llm_cfg = getattr(self.llm, "config", None)
         max_in = int(getattr(llm_cfg, "max_input_tokens", 0) or 0)
         if max_in > 0:
-            return max(12_000, min(160_000, int(max_in * 4 * 0.45)))
+            return max(12_000, min(90_000, int(max_in * 4 * 0.45)))
         return 64_000
 
     def _group_and_order_tasks(self, tasks: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -681,6 +849,7 @@ class PaperAgentLoop:
         from concurrent.futures import ThreadPoolExecutor
 
         batches = self._batch_tasks_by_budget(tasks)
+        self._batch_count = len(batches)
         self._emit(
             "review_corpus",
             f"Stage 0: Reviewing all {len(tasks)} verified task(s) across {len(batches)} batch(es)...",
@@ -709,16 +878,21 @@ class PaperAgentLoop:
                 f"Batch {b_idx}/{len(batches)} covering {len(batch)} verified task(s) "
                 f"({', '.join(f'#{i}' for i in tids)}):\n\n" + "\n\n---\n\n".join(blocks)
             )
-            digest = self.llm.chat(
+            from ..agent_loop import _call_with_llm_overrides
+
+            digest = _call_with_llm_overrides(
+                self.llm.chat,
                 [
                     {"role": "system", "content": batch_sys},
                     {"role": "user", "content": user_msg},
                 ],
+                max_tokens=16384,
                 temperature=self._llm_temp(0.1),
             )
+            tid_summary = ", ".join(f"#{i}" for i in tids)
             self._emit(
                 "review_corpus",
-                f"Reviewed batch {b_idx}/{len(batches)} ({len(batch)} task(s): #{tids[0]}..#{tids[-1]})",
+                f"Reviewed batch {b_idx}/{len(batches)} ({len(batch)} task(s): {tid_summary})",
             )
             return b_idx, (digest or "").strip(), tids
 
@@ -733,22 +907,51 @@ class PaperAgentLoop:
 
         results.sort(key=lambda x: x[0])
         parts: list[str] = []
-        for b_idx, text, tids in results:
+        batch_records: list[dict[str, Any]] = []
+        for (b_idx, text, tids), batch in zip(results, batches):
             self.reviewed_task_ids.update(tids)
             if text:
                 parts.append(f"## Batch {b_idx} (Tasks {', '.join(f'#{i}' for i in tids)})\n{text}")
+            batch_records.append(
+                {
+                    "batch": b_idx,
+                    "task_count": len(batch),
+                    "task_ids": tids,
+                    "titles": [str(t.get("title") or "") for t in batch],
+                    "input_chars": sum(len(str(t.get("result") or "")) for t in batch),
+                    "digest_chars": len(text),
+                    "digest": text,
+                }
+            )
+        self.stage0_batches = batch_records
+        self._write_metadata_file(
+            "stage0_batches.json",
+            json.dumps(
+                {
+                    "total_tasks": len(tasks),
+                    "batch_count": len(batches),
+                    "char_budget": self._batch_char_budget(),
+                    "batches": batch_records,
+                },
+                indent=2,
+            )
+            + "\n",
+        )
         combined = "\n\n".join(parts)
 
         # If combined digest still exceeds our target budget, run one recursive reduce pass so
         # the authoring loop starts with a context-safe master digest covering all 100% of tasks.
         max_digest_chars = self._batch_char_budget()
         if len(combined) > max_digest_chars:
+            from ..agent_loop import _call_with_llm_overrides
+
             self._emit(
                 "review_corpus",
                 f"Consolidating {len(batches)} batch digests ({len(combined):,} chars) into master digest...",
             )
             combined = (
-                self.llm.chat(
+                _call_with_llm_overrides(
+                    self.llm.chat,
                     [
                         {
                             "role": "system",
@@ -763,12 +966,15 @@ class PaperAgentLoop:
                         },
                         {"role": "user", "content": combined},
                     ],
+                    max_tokens=16384,
                     temperature=self._llm_temp(0.1),
                 )
                 or combined[:max_digest_chars]
             ).strip()
 
         self.corpus_digest = combined
+        if combined:
+            self._write_metadata_file("corpus_digest.md", combined + "\n")
         # Harvest any newly surfaced references from the full corpus digest
         extra_refs = _extract_references(combined)
         if extra_refs:
@@ -784,8 +990,8 @@ class PaperAgentLoop:
         )
         return self.corpus_digest
 
-    def _build_kg_structural_brief(self, max_chars: int = 7500) -> str:
-        """Build a compact Knowledge Graph Structural Brief (contradictions, canonical symbols, 2-hop cross-task bridges, proof/benchmark links)."""
+    def _build_kg_structural_brief(self, max_chars: int = 16000) -> str:
+        """Build a compact Knowledge Graph Structural Brief (contradictions, cross-task bridges, proof/benchmark links, canonical symbols)."""
         if self.store is None or not hasattr(self.store, "query_kg"):
             return ""
         try:
@@ -841,37 +1047,8 @@ class PaperAgentLoop:
                 + "\n".join(contradictions)
             )
 
-        try:
-            sym_res = self.store.query_kg(kind="Symbol", limit=60)
-            sym_nodes = list((sym_res or {}).get("nodes") or [])
-            sym_nodes.sort(
-                key=lambda n: len(n.get("incoming") or []) + len(n.get("outgoing") or []),
-                reverse=True,
-            )
-            sym_lines: list[str] = []
-            for n in sym_nodes[:25]:
-                name = str(n.get("name") or "").strip()
-                summ = str(n.get("summary") or "").strip()
-                deg = len(n.get("incoming") or []) + len(n.get("outgoing") or [])
-                if name:
-                    sym_lines.append(f"- `{name}` (deg={deg}): {summ[:120]}" if summ else f"- `{name}` (deg={deg})")
-            if sym_lines:
-                sections.append(
-                    f"### Canonical Symbols (top {len(sym_lines)} by graph degree — keep notation consistent):\n"
-                    + "\n".join(sym_lines)
-                )
-        except Exception:  # noqa: BLE001
-            pass
-
-        proves = _extract_triples("PROVES", 15)
-        if proves:
-            sections.append(f"### Key Proof Links (PROVES, {len(proves)} shown):\n" + "\n".join(proves))
-
-        benchmarks = _extract_triples("BENCHMARKS", 15)
-        if benchmarks:
-            sections.append(f"### Key Empirical Benchmarks (BENCHMARKS, {len(benchmarks)} shown):\n" + "\n".join(benchmarks))
-
         # Deterministic cross-task bridges, contradiction chains, and theory-vs-empirical coverage
+        # Placed ahead of bulk symbol/proof lists so high-signal cross-branch synthesis is never starved.
         n_bridges = 0
         if hasattr(self.store, "kg_cross_task_bridges"):
             try:
@@ -918,9 +1095,40 @@ class PaperAgentLoop:
                         + f"; empirical-only={emp_c}."
                     )
 
+        proves = _extract_triples("PROVES", 15)
+        if proves:
+            sections.append(f"### Key Proof Links (PROVES, {len(proves)} shown):\n" + "\n".join(proves))
+
+        benchmarks = _extract_triples("BENCHMARKS", 15)
+        if benchmarks:
+            sections.append(f"### Key Empirical Benchmarks (BENCHMARKS, {len(benchmarks)} shown):\n" + "\n".join(benchmarks))
+
+        try:
+            sym_res = self.store.query_kg(kind="Symbol", limit=60)
+            sym_nodes = list((sym_res or {}).get("nodes") or [])
+            sym_nodes.sort(
+                key=lambda n: len(n.get("incoming") or []) + len(n.get("outgoing") or []),
+                reverse=True,
+            )
+            sym_lines: list[str] = []
+            for n in sym_nodes[:25]:
+                name = str(n.get("name") or "").strip()
+                summ = str(n.get("summary") or "").strip()
+                deg = len(n.get("incoming") or []) + len(n.get("outgoing") or [])
+                if name:
+                    sym_lines.append(f"- `{name}` (deg={deg}): {summ[:120]}" if summ else f"- `{name}` (deg={deg})")
+            if sym_lines:
+                sections.append(
+                    f"### Canonical Symbols (top {len(sym_lines)} by graph degree — keep notation consistent):\n"
+                    + "\n".join(sym_lines)
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
         brief = "\n\n".join(sections)
         if len(brief) > max_chars:
-            brief = brief[: max_chars - 24].rstrip() + "\n... (use `query_graph` for more)"
+            cut = brief[: max_chars - 36].rsplit("\n", 1)[0].rstrip()
+            brief = cut + "\n... (use `query_graph` for more)"
         self._write_metadata_file("kg_structural_brief.md", brief + "\n")
         self._emit(
             "kg_brief",
@@ -957,7 +1165,7 @@ class PaperAgentLoop:
         if self.corpus_digest:
             user_parts.append(f"=== STAGE 0 MASTER DIGEST ===\n{self.corpus_digest[:28000]}")
         if kg_brief:
-            user_parts.append(f"=== KNOWLEDGE GRAPH STRUCTURAL BRIEF ===\n{kg_brief[:8000]}")
+            user_parts.append(f"=== KNOWLEDGE GRAPH STRUCTURAL BRIEF ===\n{kg_brief[:16000]}")
         try:
             memo = (
                 self.llm.chat(
@@ -972,12 +1180,190 @@ class PaperAgentLoop:
         except Exception as exc:  # noqa: BLE001
             log.warning("paper-agent Stage 0.5 cross-task synthesis failed (%s); continuing", exc)
             return ""
-        if len(memo) > 8000:
-            memo = memo[:7980].rstrip() + "\n... (truncated)"
+        if len(memo) > 24000:
+            memo = memo[:23960].rsplit("\n", 1)[0].rstrip() + "\n... (truncated)"
         self.synthesis_memo = memo
         if memo:
+            self._write_metadata_file("synthesis_memo.md", memo + "\n")
             self._emit("synthesize_links", f"Compiled Stage 0.5 Cross-Task Synthesis Memo ({len(memo):,} chars)")
         return memo
+
+    @staticmethod
+    def _clean_outline_blueprint(text: str) -> str:
+        """Strip leaked reasoning preamble before the first Markdown heading and validate structure."""
+        raw = (text or "").strip()
+        if not raw:
+            return ""
+        # Strip any chain-of-thought preamble before the first top-level `# ` or `## ` heading
+        m = re.search(r"(?m)^#{1,2}\s+\S", raw)
+        if m and m.start() > 0:
+            raw = raw[m.start() :].strip()
+        # Reject leaked scratchpad outputs lacking real section headings
+        if raw.lower().startswith(("we need ", "let's ", "i need to ", "first, we ")):
+            return ""
+        h2_count = len(re.findall(r"(?m)^##\s+\S", raw))
+        h3_count = len(re.findall(r"(?m)^###\s+\S", raw))
+        if h2_count < 2 and h3_count < 2:
+            return ""
+        return raw
+
+    def _build_deep_outline_blueprint(self, tasks: list[dict[str, Any]], kg_brief: str) -> str:
+        """Stage 0.75: Multi-pass Outline Architect + Critic loop to build a deep hierarchical blueprint."""
+        if (
+            self.llm is None
+            or not hasattr(self.llm, "chat")
+            or len(tasks) < 3
+            or (not self.corpus_digest and not kg_brief and not self.synthesis_memo)
+        ):
+            return ""
+
+        from ..agent_loop import _call_with_llm_overrides
+
+        self._emit(
+            "outline_blueprint",
+            f"Stage 0.75: Building deep hierarchical outline blueprint ({self.outline_passes} pass(es))...",
+        )
+        architect_sys = (
+            "You are a Senior Academic Paper Architect designing a complete, tightly structured hierarchical blueprint "
+            "BEFORE a single paragraph of prose is written.\n"
+            "Start IMMEDIATELY with `# <Proposed Scholarly Title>` (no preamble or meta-commentary).\n"
+            "Produce a clean Markdown blueprint covering the ENTIRE paper from `## 1. Introduction` through `## Conclusion`:\n"
+            "1. 6 to 8 top-level `##` sections (`## 1. Introduction`, body sections, `## Conclusion`).\n"
+            "2. Under EVERY body section, 3 to 5 numbered `###` subsections (e.g. `### 2.1 ...`, `### 2.2 ...`).\n"
+            "3. Under EVERY `###` subsection, write 4–5 concise bullet points (1–2 lines each — dense, NOT verbose prose):\n"
+            "   - **Claims / Theorems:** exact theorem names, asymptotic constants, and proof strategy.\n"
+            "   - **Equations (`$$...$$`):** key formulas to derive/display (use `$`/`$$`, never `\\[`).\n"
+            "   - **Tables / Pseudocode:** concrete table columns or algorithm specs.\n"
+            "   - **Contradictions / Scope:** falsified claims or caveats to resolve.\n"
+            "   - **Source Tasks:** `[#id]` tags grounding this subsection.\n"
+            "Keep the total blueprint crisp (~8,000–14,000 chars) so ALL sections through `## Conclusion` are completed "
+            "without truncation while ensuring every major branch, exact constant, and KG contradiction/bridge has a home."
+        )
+        context_parts = [f"Research Question: {self.question or 'See corpus digest'}"]
+        if self.synthesis_memo:
+            context_parts.append(f"=== STAGE 0.5 SYNTHESIS MEMO ===\n{self.synthesis_memo[:16000]}")
+        if kg_brief:
+            context_parts.append(f"=== KNOWLEDGE GRAPH STRUCTURAL BRIEF ===\n{kg_brief[:16000]}")
+        if self.corpus_digest:
+            context_parts.append(f"=== STAGE 0 MASTER DIGEST ===\n{self.corpus_digest[:32000]}")
+        shared_context = "\n\n".join(context_parts)
+
+        try:
+            raw_bp = (
+                _call_with_llm_overrides(
+                    self.llm.chat,
+                    [
+                        {"role": "system", "content": architect_sys},
+                        {"role": "user", "content": shared_context},
+                    ],
+                    max_tokens=16384,
+                    reasoning_effort="low",
+                    temperature=self._llm_temp(0.2),
+                )
+                or ""
+            ).strip()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("paper-agent Stage 0.75 outline pass 1 failed (%s); continuing", exc)
+            return ""
+
+        blueprint = self._clean_outline_blueprint(raw_bp) or raw_bp
+        if not blueprint:
+            return ""
+
+        critique_log: list[str] = [f"# Stage 0.75 Iterative Outline Refinement ({self.outline_passes} pass(es))"]
+        critique_log.append(f"## Pass 1 Draft Blueprint ({len(blueprint):,} chars)\n\n{blueprint}")
+
+        critic_sys = (
+            "You are a ruthless Area Chair / Outline Critic auditing a paper's hierarchical blueprint BEFORE drafting.\n"
+            "Compare the Draft Blueprint against the Stage 0 Master Digest (Mandatory Coverage Checklist), "
+            "the Knowledge Graph Structural Brief (contradictions + cross-task bridges), and the Synthesis Memo.\n"
+            "Write a CONCISE, bulleted critique (under 4,000 chars) listing only concrete, actionable gaps:\n"
+            "1. **Missing Branches / Constructions / Constants**: any theorem, algorithm, exact constant, or benchmark "
+            "family omitted or buried without its own `###` subsection.\n"
+            "2. **Unresolved Contradictions / KG Bridges**: any `CONTRADICTS` refutation or shared-symbol bridge lacking "
+            "an explicit home.\n"
+            "3. **Incomplete / Truncated / Shallow Sections**: flag any missing sections (e.g. if Conclusion is cut off) "
+            "or subsections missing specific equations, tables, or `[#id]` tags."
+        )
+        deepen_sys = (
+            "You are the Senior Academic Paper Architect revising and deepening the hierarchical outline blueprint.\n"
+            "Start IMMEDIATELY with `# <Scholarly Title>` (NO preamble, NO thinking monologue).\n"
+            "Address EVERY point in the Outline Critic's review below while keeping the full blueprint crisp and COMPLETE "
+            "from `## 1. Introduction` all the way through `## Conclusion` (~10,000–16,000 chars total, 1–2 lines per bullet).\n"
+            "Use `##` for top-level sections, `###` for subsections, and `$`/`$$` for math. Return ONLY the clean Markdown blueprint."
+        )
+
+        for p_idx in range(2, self.outline_passes + 1):
+            try:
+                self._emit(
+                    "outline_blueprint",
+                    f"Stage 0.75: Outline critique & deepening pass {p_idx}/{self.outline_passes}...",
+                )
+                critique = (
+                    _call_with_llm_overrides(
+                        self.llm.chat,
+                        [
+                            {"role": "system", "content": critic_sys},
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"{shared_context}\n\n"
+                                    f"=== CURRENT OUTLINE BLUEPRINT (PASS {p_idx - 1}) ===\n{blueprint}"
+                                ),
+                            },
+                        ],
+                        max_tokens=6144,
+                        reasoning_effort="low",
+                        temperature=self._llm_temp(0.2),
+                    )
+                    or ""
+                ).strip()
+                if not critique:
+                    break
+                critique_log.append(f"## Pass {p_idx} Outline Critique\n\n{critique}")
+
+                raw_revised = (
+                    _call_with_llm_overrides(
+                        self.llm.chat,
+                        [
+                            {"role": "system", "content": deepen_sys},
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"=== CURRENT OUTLINE BLUEPRINT ===\n{blueprint}\n\n"
+                                    f"=== OUTLINE CRITIQUE (PASS {p_idx}) ===\n{critique}"
+                                ),
+                            },
+                        ],
+                        max_tokens=16384,
+                        reasoning_effort="low",
+                        temperature=self._llm_temp(0.2),
+                    )
+                    or ""
+                ).strip()
+                cleaned_revised = self._clean_outline_blueprint(raw_revised)
+                if cleaned_revised:
+                    blueprint = cleaned_revised
+                    critique_log.append(f"## Pass {p_idx} Deepened Blueprint ({len(blueprint):,} chars)\n\n{blueprint}")
+                else:
+                    log.warning(
+                        "paper-agent Stage 0.75 outline pass %d produced unstructured/leaked output; keeping previous blueprint",
+                        p_idx,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("paper-agent Stage 0.75 outline pass %d failed (%s); keeping previous blueprint", p_idx, exc)
+                break
+
+        if len(blueprint) > 48000:
+            blueprint = blueprint[:47960].rsplit("\n", 1)[0].rstrip() + "\n... (truncated)"
+        self.outline_blueprint = blueprint
+        self._write_metadata_file("outline_critique.md", "\n\n---\n\n".join(critique_log).strip() + "\n")
+        self._write_outline_metadata()
+        self._emit(
+            "outline_blueprint",
+            f"Compiled deep hierarchical outline blueprint ({len(blueprint):,} chars across {self.outline_passes} pass(es))",
+        )
+        return blueprint
 
     def run(self) -> str:
         """Execute the multi-turn agentic paper creation loop."""
@@ -999,7 +1385,12 @@ class PaperAgentLoop:
             self._emit("done", f"Deterministic paper compiled ({len(res)} chars)")
             return res
 
+        from datetime import datetime, timezone
+
+        run_t0 = time.time()
+        started_at = datetime.now(timezone.utc).isoformat()
         tasks = self._verified_tasks_list()
+        self._reset_metadata_file("turn_trace.jsonl")
         self._emit("init", f"Indexed {len(tasks)} verified tasks/sections and {len(self.source_refs)} references")
 
         # Stage 0: Review 100% of verified tasks in dynamic context-safe batches before authoring.
@@ -1052,6 +1443,16 @@ class PaperAgentLoop:
                 "a Unified Cross-Mechanism Comparison Table synthesizing all major branches on shared axes."
             )
 
+        outline_blueprint = self._build_deep_outline_blueprint(tasks, kg_brief)
+        if outline_blueprint:
+            initial_user_prompt += (
+                "\n\n=== STAGE 0.75: APPROVED DEEP HIERARCHICAL OUTLINE BLUEPRINT ===\n"
+                f"{outline_blueprint}\n\n"
+                "Follow this approved blueprint closely: call `set_outline` with the matching top-level sections "
+                "(and structured `section_plans`), then draft EVERY planned `###` subsection, theorem, `$$...$$` equation, "
+                "table, and refutation inside `write_section` (always using `###` / `####` for subsections, NEVER `##`)."
+            )
+
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": resolve_paper_prompt("system")},
             {"role": "user", "content": initial_user_prompt},
@@ -1078,6 +1479,7 @@ class PaperAgentLoop:
 
         try:
             for turn in range(1, self.max_turns + 1):
+                self.turns_used = turn
                 t0 = time.time()
                 self._emit("llm_turn", f"Turn {turn}/{self.max_turns}: calling LLM...")
                 tool_calls = []
@@ -1121,6 +1523,21 @@ class PaperAgentLoop:
                 elapsed = time.time() - t0
                 finish = str(getattr(self.llm, "last_finish_reason", "") or "")
                 self._emit("llm_done", f"Turn {turn} responded in {elapsed:.1f}s ({len(tool_calls)} tool call(s))")
+                self._append_metadata_line(
+                    "turn_trace.jsonl",
+                    json.dumps(
+                        {
+                            "ts": datetime.now(timezone.utc).isoformat(),
+                            "turn": turn,
+                            "max_turns": self.max_turns,
+                            "phase": "critique" if critique_prompt_sent else "drafting",
+                            "elapsed_s": round(elapsed, 2),
+                            "finish_reason": finish,
+                            "tool_calls": [self._summarize_tool_call(tc.name, tc.arguments) for tc in tool_calls],
+                            "content_chars": len(content),
+                        }
+                    ),
+                )
 
                 if tool_calls:
                     no_tool_streak = 0
@@ -1169,6 +1586,7 @@ class PaperAgentLoop:
                         )
 
                     if critique_prompt_sent:
+                        self._reviewer_turn_count += 1
                         actions_summary = ", ".join(
                             f"{tc.name}({tc.arguments.get('heading') or ''})" if tc.name == "write_section" else tc.name
                             for tc in tool_calls
@@ -1223,6 +1641,10 @@ class PaperAgentLoop:
 
                 if content.strip():
                     messages.append({"role": "assistant", "content": content})
+                    if critique_prompt_sent:
+                        self._reviewer_turn_count += 1
+                        self._reviewer_notes.append(f"## Reviewer Critique Turn {turn} (prose)\n\n{content.strip()}")
+                        self._write_reviewer_metadata()
 
                 pending = self.manuscript.pending_sections()
                 if pending:
@@ -1265,6 +1687,23 @@ class PaperAgentLoop:
             if not self.manuscript.references and self.source_refs:
                 self.manuscript.set_references(self.source_refs)
             final_md = self.manuscript.render()
+            finished_reason = (
+                "error"
+                if last_exc is not None
+                else (
+                    "finalized"
+                    if self.manuscript.finalized
+                    else ("max_turns_reached" if self.turns_used >= self.max_turns else "stopped")
+                )
+            )
+            self._write_references_audit()
+            self._write_run_summary(
+                started_at=started_at,
+                duration_s=time.time() - run_t0,
+                verified_tasks=len(tasks),
+                finished_reason=finished_reason,
+                final_chars=len(final_md),
+            )
             self._emit("done", f"Paper generation complete ({len(final_md)} chars)", push_manuscript=True)
             return final_md
 
@@ -1363,8 +1802,10 @@ def generate_research_paper(
     kg_hops: int = 2,
     thread_num: int = 4,
     temperature: float | None = None,
+    outline_passes: int = 2,
     on_progress: ProgressCallback | None = None,
     require_llm: bool = False,
+    stats_out: dict[str, Any] | None = None,
 ) -> str:
     """Run the multi-turn PaperAgentLoop to author, verify, and finalize an academic research paper."""
     loop = PaperAgentLoop(
@@ -1378,10 +1819,15 @@ def generate_research_paper(
         kg_hops=kg_hops,
         thread_num=thread_num,
         temperature=temperature,
+        outline_passes=outline_passes,
         on_progress=on_progress,
         require_llm=require_llm,
     )
-    return loop.run()
+    out = loop.run()
+    if stats_out is not None:
+        stats_out["turns_used"] = loop.turns_used
+        stats_out["max_turns"] = loop.max_turns
+    return out
 
 
 def write_paper_markdown(artefacts_path: str, paper_text: str) -> Path | None:

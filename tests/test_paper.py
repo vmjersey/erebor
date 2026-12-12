@@ -873,6 +873,8 @@ def test_paper_metadata_files_and_config_options(tmp_path):
     store.set_result(t1.id, "Proved Theorem A using Symbol X.")
     t2 = store.add_task("Experiment B benchmark", "desc", "code", 9, "verified", "o")
     store.set_result(t2.id, "Verified Symbol X empirically.")
+    t3 = store.add_task("Refutation C check", "desc", "reviewer", 8, "verified", "o")
+    store.set_result(t3.id, "Refuted alternative claim about Symbol X.")
 
     store.ingest_kg_payload(
         t1.id,
@@ -957,33 +959,115 @@ def test_paper_metadata_files_and_config_options(tmp_path):
     assert seen_temps
     assert all(t == 0.15 for _, t in seen_temps)
 
-    # All 4 metadata inspection files should exist and be populated
+    # All metadata inspection files should exist in both paper_metadata/ and versioned paper_metadata/v1/
     meta_dir = artefacts_dir / "paper_metadata"
-    kg_file = meta_dir / "kg_structural_brief.md"
-    outline_file = meta_dir / "outline.md"
-    audit_file = meta_dir / "audit_summary.json"
-    reviewer_file = meta_dir / "mandatory_reviewer.md"
+    ver_dir = meta_dir / "v1"
+    for d in (meta_dir, ver_dir):
+        kg_file = d / "kg_structural_brief.md"
+        outline_file = d / "outline.md"
+        outline_critique_file = d / "outline_critique.md"
+        audit_file = d / "audit_summary.json"
+        reviewer_file = d / "mandatory_reviewer.md"
+        batches_file = d / "stage0_batches.json"
+        digest_file = d / "corpus_digest.md"
+        synth_file = d / "synthesis_memo.md"
+        trace_file = d / "turn_trace.jsonl"
+        refs_file = d / "references_audit.json"
+        summary_file = d / "run_summary.json"
 
-    assert kg_file.exists()
-    kg_txt = kg_file.read_text(encoding="utf-8")
-    assert "Graph totals:" in kg_txt
-    assert "SymbolX" in kg_txt
+        assert kg_file.exists()
+        kg_txt = kg_file.read_text(encoding="utf-8")
+        assert "Graph totals:" in kg_txt
+        assert "SymbolX" in kg_txt
 
-    assert outline_file.exists()
-    outline_txt = outline_file.read_text(encoding="utf-8")
-    assert "# Metadata Paper" in outline_txt
-    assert "Metadata paper abstract." in outline_txt
-    assert "1. Introduction" in outline_txt
+        assert outline_file.exists()
+        outline_txt = outline_file.read_text(encoding="utf-8")
+        assert "# Metadata Paper" in outline_txt
+        assert "Metadata paper abstract." in outline_txt
+        assert "1. Introduction" in outline_txt
+        assert "Detailed Hierarchical Blueprint (Stage 0.75)" in outline_txt
 
-    assert audit_file.exists()
-    audit_data = json.loads(audit_file.read_text(encoding="utf-8"))
-    assert audit_data["latest"]["status"] == "PASS"
-    assert len(audit_data["history"]) >= 1
+        assert outline_critique_file.exists()
+        assert "Stage 0.75 Iterative Outline Refinement" in outline_critique_file.read_text(encoding="utf-8")
 
-    assert reviewer_file.exists()
-    rev_txt = reviewer_file.read_text(encoding="utf-8")
-    assert "Mandatory Reviewer #2 Self-Critique" in rev_txt
-    assert "Addressed Reviewer #2" in rev_txt
+        assert audit_file.exists()
+        audit_data = json.loads(audit_file.read_text(encoding="utf-8"))
+        assert audit_data["latest"]["status"] == "PASS"
+        assert len(audit_data["history"]) >= 1
+
+        assert reviewer_file.exists()
+        rev_txt = reviewer_file.read_text(encoding="utf-8")
+        assert "Mandatory Reviewer #2 Self-Critique" in rev_txt
+        assert "Addressed Reviewer #2" in rev_txt
+
+        assert batches_file.exists()
+        batches_data = json.loads(batches_file.read_text(encoding="utf-8"))
+        assert batches_data["total_tasks"] == 3
+        assert batches_data["batch_count"] == 1
+        assert len(batches_data["batches"]) == 1
+
+        assert digest_file.exists()
+        assert "Stage 0 digest" in digest_file.read_text(encoding="utf-8")
+
+        assert synth_file.exists()
+        assert synth_file.read_text(encoding="utf-8").strip()
+
+        assert trace_file.exists()
+        trace_lines = [json.loads(ln) for ln in trace_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(trace_lines) == 4
+        assert trace_lines[0]["phase"] == "drafting"
+        assert trace_lines[-1]["phase"] == "critique"
+
+        assert refs_file.exists()
+        refs_data = json.loads(refs_file.read_text(encoding="utf-8"))
+        assert "final_references" in refs_data
+
+        assert summary_file.exists()
+        summary_data = json.loads(summary_file.read_text(encoding="utf-8"))
+        assert summary_data["version"] == 1
+        assert summary_data["turns_used"] == 4
+        assert summary_data["max_turns"] == 8
+        assert summary_data["kg_hops"] == 3
+        assert summary_data["thread_num"] == 2
+        assert summary_data["temperature"] == 0.15
+        assert summary_data["verified_tasks"] == 3
+        assert summary_data["finished_reason"] == "finalized"
+        assert summary_data["final_audit_status"] == "PASS"
+
+
+def test_read_batch_digest_and_audit_heading_math_checks():
+    loop = PaperAgentLoop(report_text=SAMPLE_REPORT, question="Q?")
+    loop.stage0_batches = [
+        {
+            "batch": 1,
+            "task_count": 2,
+            "task_ids": [1, 2],
+            "titles": ["Comb Wall", "ALT Landmarks"],
+            "input_chars": 12000,
+            "digest_chars": 42,
+            "digest": "Comb Wall achieves W = N/6 against 4-ALT.",
+        }
+    ]
+
+    listing = json.loads(loop._dispatch_tool("read_batch_digest", {}))
+    assert listing["batch_count"] == 1
+    assert listing["batches"][0]["task_ids"] == [1, 2]
+
+    detail = json.loads(loop._dispatch_tool("read_batch_digest", {"batch_id": 1}))
+    assert "W = N/6" in detail["digest"]
+
+    # Audit flags flat ## headings inside sections and \[...\] delimiters
+    loop.manuscript.title = "T"
+    loop.manuscript.abstract = "Abs."
+    loop.manuscript.outline = ["1. Introduction", "Conclusion"]
+    loop.manuscript.sections = {
+        "1. Introduction": "## 1.1 Flattened\n\n\\[W = N/6\\]\n",
+        "Conclusion": "Done.",
+    }
+    loop.manuscript.references = ['Deligne, Pierre. "The Hodge Conjecture." AMS, 2006.']
+    aud = loop._audit_manuscript()
+    assert any("level-2 (`##`)" in w for w in aud["warnings"])
+    assert any("`\\[...\\]`" in w for w in aud["warnings"])
 
 
 

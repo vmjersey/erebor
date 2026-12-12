@@ -92,7 +92,7 @@ class PaperJobRunner:
                 "No configured LLM API key on the daemon. Configure [llm] api_key in erebor.toml and restart the daemon."
             )
         eff_turns = (
-            max(1, min(200, int(max_turns)))
+            max(1, min(1000, int(max_turns)))
             if (max_turns is not None and int(max_turns) > 0)
             else self._max_turns
         )
@@ -107,6 +107,7 @@ class PaperJobRunner:
 
         def _worker() -> None:
             try:
+                paper_stats: dict[str, Any] = {}
                 paper_text = generate_research_paper(
                     report_text,
                     question=rs.question,
@@ -118,10 +119,16 @@ class PaperJobRunner:
                     kg_hops=self._paper_cfg.kg_hops,
                     thread_num=self._paper_cfg.thread_num,
                     temperature=self._paper_cfg.temperature,
+                    outline_passes=self._paper_cfg.outline_passes,
                     on_progress=self.record_progress,
                     require_llm=True,
+                    stats_out=paper_stats,
                 )
-                self._store.save_paper(paper_text)
+                self._store.save_paper(
+                    paper_text,
+                    turns_used=int(paper_stats.get("turns_used") or 0),
+                    max_turns=int(paper_stats.get("max_turns") or eff_turns),
+                )
                 saved_path = write_paper_markdown(self._artefacts_path, paper_text)
                 suffix = f" -> {saved_path}" if saved_path else ""
                 self.record_progress("done", f"Research paper ready ({len(paper_text)} chars{suffix})")

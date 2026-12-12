@@ -639,6 +639,7 @@ class EreborServer:
             if not report_text.strip():
                 return json.dumps({"ok": False, "error": "No verified tasks available to generate a paper"})
             eff_turns = max(1, int(max_turns)) if max_turns is not None else self.paper_max_turns
+            paper_stats: dict[str, Any] = {}
             paper_text = generate_research_paper(
                 report_text,
                 question=rs.question,
@@ -650,8 +651,14 @@ class EreborServer:
                 kg_hops=self.paper_cfg.kg_hops,
                 thread_num=self.paper_cfg.thread_num,
                 temperature=self.paper_cfg.temperature,
+                outline_passes=self.paper_cfg.outline_passes,
+                stats_out=paper_stats,
             )
-            self.store.save_paper(paper_text)
+            self.store.save_paper(
+                paper_text,
+                turns_used=int(paper_stats.get("turns_used") or 0),
+                max_turns=int(paper_stats.get("max_turns") or eff_turns),
+            )
             saved_path = write_paper_markdown(self.artefacts_path, paper_text)
             return json.dumps(
                 {

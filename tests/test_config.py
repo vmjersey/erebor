@@ -370,6 +370,7 @@ def test_paper_max_turns_config(tmp_path):
     assert default_paper.kg_hops == 2
     assert default_paper.thread_num == 4
     assert default_paper.temperature is None
+    assert default_paper.outline_passes == 2
 
     p_custom = tmp_path / "custom.toml"
     p_custom.write_text(
@@ -378,12 +379,14 @@ def test_paper_max_turns_config(tmp_path):
         "kg_hops = 3\n"
         "thread_num = 8\n"
         "temperature = 0.25\n"
+        "outline_passes = 4\n"
     )
     custom_paper = load_erebor_config(p_custom).paper
     assert custom_paper.max_turns == 75
     assert custom_paper.kg_hops == 3
     assert custom_paper.thread_num == 8
     assert custom_paper.temperature == 0.25
+    assert custom_paper.outline_passes == 4
 
     p_clamped = tmp_path / "clamped.toml"
     p_clamped.write_text(
@@ -391,11 +394,13 @@ def test_paper_max_turns_config(tmp_path):
         "max_turns = 0\n"
         "kg_hops = 99\n"
         "thread_num = 0\n"
+        "outline_passes = 10\n"
     )
     clamped_paper = load_erebor_config(p_clamped).paper
     assert clamped_paper.max_turns == 1
     assert clamped_paper.kg_hops == 5
     assert clamped_paper.thread_num == 1
+    assert clamped_paper.outline_passes == 5
 
 
 

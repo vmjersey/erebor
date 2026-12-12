@@ -126,11 +126,15 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
             ts = _escape((item.get("created_at") or "")[:19].replace("T", " ")) or "-"
             href = "/paper" if is_latest else f"/paper?v={ver}"
             dl_href = "/paper/download" if is_latest else f"/paper/download?v={ver}"
+            t_used = int(item.get("turns_used") or 0)
+            t_max = int(item.get("max_turns") or 0)
+            loops_str = f"{t_used} / {t_max}" if (t_used > 0 and t_max > 0) else (str(t_used) if t_used > 0 else "—")
             rows.append(
                 f"<tr data-paper-ver='{ver}' style='cursor:pointer' onclick=\"selectPaperVersion({ver}, event)\">"
                 f"<td><b>v{ver}</b> {badge}{active_tag}</td>"
                 f"<td><a href='{href}' onclick=\"return selectPaperVersion({ver}, event)\" style='font-weight:600'>{_escape(item.get('title') or 'Research Paper')}</a></td>"
                 f"<td>{int(item.get('verified_tasks') or 0)}</td>"
+                f"<td><code>{loops_str}</code></td>"
                 f"<td>{int(item.get('length') or 0):,} chars</td>"
                 f"<td><code>{ts}</code></td>"
                 f"<td style='white-space:nowrap' onclick='event.stopPropagation()'>"
@@ -142,7 +146,7 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
             f"<div id='paper-history-card' class='sw-card'>"
             f"<h3 style='margin-top:0'>Paper History <small id='paper-history-count' class='dim'>({len(versions)} version{'s' if len(versions) != 1 else ''})</small></h3>"
             f"<div class='sw-table-wrap'><table><thead><tr>"
-            f"<th>Version</th><th>Title</th><th>Verified Tasks</th><th>Size</th><th>Created (UTC)</th><th>Actions</th>"
+            f"<th>Version</th><th>Title</th><th>Verified Tasks</th><th>Loops</th><th>Size</th><th>Created (UTC)</th><th>Actions</th>"
             f"</tr></thead><tbody id='paper-history-body'>{''.join(rows)}</tbody></table></div></div>"
         )
 
@@ -186,7 +190,7 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
         def_turns = paper_runner.default_max_turns
         turns_input = (
             f"<label class='dim' style='font-size:.82rem; display:inline-flex; align-items:center; gap:.25rem'>"
-            f"Max loops: <input type='number' name='max_turns' value='{def_turns}' min='5' max='200' style='width:64px' {'disabled' if is_running else ''}></label>"
+            f"Max loops: <input id='paper-max-turns' type='number' name='max_turns' value='{def_turns}' min='1' max='1000' style='width:76px' {'disabled' if is_running else ''}></label>"
         )
         actions = (
             f"<div style='display:flex; gap:.5rem; align-items:center; flex-wrap:wrap'>"
@@ -237,10 +241,14 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
             var ts = esc((item.created_at || '').slice(0, 19).replace('T', ' ')) || '-';
             var href = isLatest ? '/paper' : ('/paper?v=' + ver);
             var dlHref = isLatest ? '/paper/download' : ('/paper/download?v=' + ver);
+            var tUsed = Number(item.turns_used || 0);
+            var tMax = Number(item.max_turns || 0);
+            var loopsStr = (tUsed > 0 && tMax > 0) ? (tUsed + ' / ' + tMax) : (tUsed > 0 ? String(tUsed) : '\u2014');
             return '<tr data-paper-ver="'+ver+'" style="cursor:pointer" onclick="selectPaperVersion('+ver+', event)">'
               + '<td><b>v'+ver+'</b> '+badge+activeTag+'</td>'
               + '<td><a href="'+href+'" onclick="return selectPaperVersion('+ver+', event)" style="font-weight:600">'+esc(item.title||'Research Paper')+'</a></td>'
               + '<td>'+(item.verified_tasks||0)+'</td>'
+              + '<td><code>'+loopsStr+'</code></td>'
               + '<td>'+Number(item.length||0).toLocaleString()+' chars</td>'
               + '<td><code>'+ts+'</code></td>'
               + '<td style="white-space:nowrap" onclick="event.stopPropagation()">'
@@ -297,6 +305,7 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
           fetch('/paper/api').then(r=>r.json()).then(d=>{{
             var pill = document.getElementById('paper-pill');
             var btn = document.getElementById('paper-gen-btn');
+            var turnsInput = document.getElementById('paper-max-turns');
             var dl = document.getElementById('paper-dl');
             var logCard = document.getElementById('paper-log-card');
             var logBox = document.getElementById('paper-log');
@@ -307,6 +316,9 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
               if (d.running) {{ pill.className='pill ok'; pill.textContent='generating...'; }}
               else if (d.error) {{ pill.className='pill bad'; pill.textContent='error'; }}
               else if (d.paper) {{ pill.className='pill ok'; pill.textContent='ready'; }}
+            }}
+            if (turnsInput) {{
+              turnsInput.disabled = !!d.running;
             }}
             if (btn) {{
               if (d.running) {{
