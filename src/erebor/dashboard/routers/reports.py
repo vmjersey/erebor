@@ -142,12 +142,13 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
                 f"<a href='{dl_href}' class='sw-btn' style='font-size:.78rem'>Download</a>"
                 f"</td></tr>"
             )
+        open_attr = " open" if viewing_version is not None else ""
         return (
-            f"<div id='paper-history-card' class='sw-card'>"
-            f"<h3 style='margin-top:0'>Paper History <small id='paper-history-count' class='dim'>({len(versions)} version{'s' if len(versions) != 1 else ''})</small></h3>"
-            f"<div class='sw-table-wrap'><table><thead><tr>"
+            f"<details id='paper-history-card' class='sw-card sw-drawer'{open_attr}>"
+            f"<summary>Paper History <small id='paper-history-count' class='dim'>({len(versions)} version{'s' if len(versions) != 1 else ''})</small></summary>"
+            f"<div class='sw-table-wrap' style='max-height:360px; overflow-y:auto; margin-top:.65rem'><table><thead><tr>"
             f"<th>Version</th><th>Title</th><th>Verified Tasks</th><th>Loops</th><th>Size</th><th>Created (UTC)</th><th>Actions</th>"
-            f"</tr></thead><tbody id='paper-history-body'>{''.join(rows)}</tbody></table></div></div>"
+            f"</tr></thead><tbody id='paper-history-body'>{''.join(rows)}</tbody></table></div></details>"
         )
 
     @router.get("/paper", response_class=HTMLResponse)
@@ -206,10 +207,11 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
             for r in snap["activity"]
         ) or "<div class='sw-empty'>Click 'Create Research Paper' or 'Re-generate paper' to run the agentic loop.</div>"
         show_log = "block" if (is_running or snap["activity"]) else "none"
+        log_open = " open" if is_running else ""
         activity_card = (
-            f"<div id='paper-log-card' class='sw-card' style='display:{show_log}'>"
-            f"<h3>Paper Agent Live Activity <small id='paper-live-msg'>{_escape(snap['message'])}</small></h3>"
-            f"<div id='paper-log' class='view' style='max-height:240px'>{log_rows}</div></div>"
+            f"<details id='paper-log-card' class='sw-card sw-drawer' style='display:{show_log}'{log_open}>"
+            f"<summary>Paper Agent Live Activity <small id='paper-live-msg' class='dim'>{_escape(snap['message'])}</small></summary>"
+            f"<div id='paper-log' class='view' style='max-height:240px; margin-top:.6rem'>{log_rows}</div></details>"
         )
         history_card = _render_paper_history(versions, v)
         body = (
@@ -219,10 +221,32 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
         )
         viewing_old_js = "true" if viewing_old else "false"
         viewing_ver_js = str(v) if viewing_old and v is not None else "null"
+        katex_assets = (
+            "<link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css'>"
+            "<script defer src='https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js'></script>"
+            "<script defer src='https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js' "
+            "onload=\"if(window.renderPaperMath) renderPaperMath(document.getElementById('paper-body'));\"></script>"
+        )
         script = f"""
+        {katex_assets}
         <script>
         var VIEWING_OLD_PAPER = {viewing_old_js};
         var VIEWING_VERSION = {viewing_ver_js};
+        function renderPaperMath(el) {{
+          if (!el || typeof window.renderMathInElement !== 'function') return;
+          try {{
+            window.renderMathInElement(el, {{
+              delimiters: [
+                {{left: '$$', right: '$$', display: true}},
+                {{left: '\\\\[', right: '\\\\]', display: true}},
+                {{left: '$', right: '$', display: false}},
+                {{left: '\\\\(', right: '\\\\)', display: false}}
+              ],
+              throwOnError: false,
+              ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code']
+            }});
+          }} catch (e) {{}}
+        }}
         function esc(s) {{
           return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#x27;');
         }}
@@ -277,6 +301,7 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
               body.style.display = 'block';
               body.innerHTML = d.paper_html || esc(d.paper || '');
               window._lastPaperMd = d.paper || '';
+              renderPaperMath(body);
             }}
             if (pill) {{
               if (VIEWING_OLD_PAPER) {{ pill.className = 'pill'; pill.textContent = 'v' + d.version + ' (archived)'; }}
@@ -332,6 +357,7 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
             if (dl && d.paper && !VIEWING_OLD_PAPER) {{ dl.style.display = 'inline-block'; }}
             if (d.activity && d.activity.length > 0 && logCard && logBox) {{
               logCard.style.display = 'block';
+              if (d.running && !logCard.open) logCard.open = true;
               logBox.innerHTML = d.activity.map(function(r){{
                 return '<div class="line"><code>'+esc((r.ts||'').slice(11,19))+'</code> <b>'+esc(r.stage||'')+'</b> '+esc(r.message||'')+'</div>';
               }}).join('');
@@ -345,9 +371,13 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
               body.style.display = 'block';
               if (d.paper_html) body.innerHTML = d.paper_html;
               else body.textContent = d.paper;
+              renderPaperMath(body);
             }}
           }}).catch(function(){{}});
         }}
+        document.addEventListener('DOMContentLoaded', function(){{
+          renderPaperMath(document.getElementById('paper-body'));
+        }});
         setInterval(pollPaper, 2000);
         </script>
         """
@@ -356,7 +386,7 @@ def build_reports_router(ctx: DashboardContext) -> APIRouter:
             f"{history_card}"
             f"<div id='paper-card' class='sw-card'><div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:.75rem; flex-wrap:wrap; gap:.5rem'>"
             f"<h1>Research Paper {pill}</h1>{actions}</div>{body}</div>"
-        ) + _end_html() + script
+        ) + _end_html(auto_refresh=False) + script
 
     @router.get("/paper/download")
     def paper_download(v: int | None = None) -> Response:

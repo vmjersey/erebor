@@ -102,6 +102,25 @@ PAPER_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "edit_section",
+            "description": (
+                "Surgically replace an exact substring inside an already-drafted section without rewriting the "
+                "entire section. Prefer this during Reviewer #2 revisions for targeted table/equation/prose fixes."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "heading": {"type": "string", "description": "Heading of the existing section to edit."},
+                    "old_text": {"type": "string", "description": "Exact existing substring to replace."},
+                    "new_text": {"type": "string", "description": "Replacement Markdown text."},
+                },
+                "required": ["heading", "old_text", "new_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "set_references",
             "description": "Set or update the deduplicated bibliography / reference list for the paper.",
             "parameters": {
@@ -381,6 +400,21 @@ class PaperToolDispatcher:
             f"Drafted section '{heading}' ({len(content)} chars, {len(loop.manuscript.sections)}/{len(loop.manuscript.outline)} done)",
             push_manuscript=True,
         )
+        return out
+
+    def _tool_edit_section(self, args: dict[str, Any]) -> str:
+        loop = self._loop
+        heading = str(args.get("heading") or "")
+        old_text = str(args.get("old_text") or "")
+        new_text = str(args.get("new_text") or "")
+        out = loop.manuscript.edit_section(heading=heading, old_text=old_text, new_text=new_text)
+        res = json.loads(out)
+        if res.get("ok"):
+            loop._emit(
+                "edit_section",
+                f"Edited section '{res.get('heading', heading)}' ({res.get('section_chars', 0)} chars)",
+                push_manuscript=True,
+            )
         return out
 
     def _tool_set_references(self, args: dict[str, Any]) -> str:
@@ -680,6 +714,7 @@ class PaperToolDispatcher:
         "set_outline": _tool_set_outline,
         "set_abstract": _tool_set_abstract,
         "write_section": _tool_write_section,
+        "edit_section": _tool_edit_section,
         "set_references": _tool_set_references,
         "read_manuscript": _tool_read_manuscript,
         "list_verified_tasks": _tool_list_verified_tasks,

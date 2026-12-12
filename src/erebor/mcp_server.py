@@ -652,6 +652,7 @@ class EreborServer:
                 thread_num=self.paper_cfg.thread_num,
                 temperature=self.paper_cfg.temperature,
                 outline_passes=self.paper_cfg.outline_passes,
+                max_output_tokens=self.paper_cfg.max_output_tokens,
                 stats_out=paper_stats,
             )
             self.store.save_paper(

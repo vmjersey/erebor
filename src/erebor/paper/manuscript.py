@@ -324,6 +324,44 @@ class PaperManuscript:
             }
         )
 
+    def edit_section(self, heading: str, old_text: str, new_text: str) -> str:
+        """Surgically replace an exact substring inside an already-drafted section."""
+        raw_heading = (heading or "").strip().lstrip("#").strip()
+        if not raw_heading:
+            return json.dumps({"ok": False, "error": "Section heading cannot be empty"})
+        clean_heading = self._resolve_heading(raw_heading)
+        if clean_heading not in self.sections:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"Section '{raw_heading}' is not drafted yet. Available: {list(self.sections.keys())}",
+                }
+            )
+        target = str(old_text or "")
+        if not target:
+            return json.dumps({"ok": False, "error": "old_text cannot be empty"})
+        body = self.sections[clean_heading]
+        if target not in body:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"old_text not found in section '{clean_heading}'. Call read_manuscript to check exact text.",
+                }
+            )
+        clean_new = _clean_scaffolding(str(new_text or ""))
+        count = body.count(target)
+        updated = body.replace(target, clean_new, 1)
+        self.sections[clean_heading] = updated
+        self.audited = False
+        return json.dumps(
+            {
+                "ok": True,
+                "heading": clean_heading,
+                "matches_found": count,
+                "section_chars": len(updated),
+            }
+        )
+
     def set_references(self, references: list[str]) -> str:
         self.references = _clean_and_dedupe_references(references)
         self.audited = False

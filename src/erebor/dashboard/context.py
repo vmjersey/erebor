@@ -38,8 +38,60 @@ class PaperJobRunner:
             "stage": "idle",
             "message": "",
             "error": None,
-            "activity": [],
+            "activity": self._load_persisted_activity(),
         }
+
+    def _activity_log_path(self) -> Path | None:
+        if not self._artefacts_path:
+            return None
+        return Path(self._artefacts_path) / "paper_metadata" / "live_activity.json"
+
+    def _load_persisted_activity(self) -> list[dict[str, str]]:
+        """Reload the last paper run's activity log across daemon restarts (best-effort)."""
+        import json
+
+        p = self._activity_log_path()
+        if p and p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return [r for r in data[-100:] if isinstance(r, dict)]
+            except Exception:  # noqa: BLE001
+                pass
+        # Fallback: reconstruct compact activity from paper_metadata/turn_trace.jsonl if present
+        if self._artefacts_path:
+            tt = Path(self._artefacts_path) / "paper_metadata" / "turn_trace.jsonl"
+            if tt.is_file():
+                out: list[dict[str, str]] = []
+                try:
+                    for line in tt.read_text(encoding="utf-8").splitlines()[-100:]:
+                        if not line.strip():
+                            continue
+                        d = json.loads(line)
+                        tcs = ", ".join(t.get("name", "") for t in (d.get("tool_calls") or [])) or "(no tools)"
+                        out.append(
+                            {
+                                "ts": str(d.get("ts") or ""),
+                                "stage": str(d.get("phase") or "turn"),
+                                "message": f"Turn {d.get('turn')}/{d.get('max_turns')} ({d.get('elapsed_s', 0)}s): {tcs}",
+                            }
+                        )
+                    return out
+                except Exception:  # noqa: BLE001
+                    pass
+        return []
+
+    def _persist_activity(self, items: list[dict[str, str]]) -> None:
+        import json
+
+        p = self._activity_log_path()
+        if not p:
+            return
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(items[-100:], indent=2), encoding="utf-8")
+        except OSError:
+            pass
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -59,6 +111,8 @@ class PaperJobRunner:
             self._state["activity"].append({"ts": ts, "stage": stage, "message": message})
             if len(self._state["activity"]) > 100:
                 self._state["activity"] = self._state["activity"][-100:]
+            snapshot_items = list(self._state["activity"])
+        self._persist_activity(snapshot_items)
         if partial_md and partial_md.strip():
             self._store.save_paper(partial_md, archive=False)
 
@@ -120,6 +174,7 @@ class PaperJobRunner:
                     thread_num=self._paper_cfg.thread_num,
                     temperature=self._paper_cfg.temperature,
                     outline_passes=self._paper_cfg.outline_passes,
+                    max_output_tokens=self._paper_cfg.max_output_tokens,
                     on_progress=self.record_progress,
                     require_llm=True,
                     stats_out=paper_stats,

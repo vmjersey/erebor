@@ -95,6 +95,7 @@ class PaperConfig:
     thread_num: int = 4  # max worker threads for Stage 0 parallel corpus review (1..32)
     temperature: float | None = None  # optional temperature override for paper LLM requests (None = stage/LLM default)
     outline_passes: int = 2  # iterative Stage 0.75 outline architect + critic refinement passes (1..5)
+    max_output_tokens: int = 16384  # max output tokens for paper stage LLM calls (Stage 0/0.5/0.75 & Reviewer #2)
 
 
 @dataclass
@@ -432,6 +433,7 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
             thread_num=max(1, min(32, int(p.get("thread_num", cfg.paper.thread_num)))),
             temperature=float(raw_temp) if raw_temp is not None else None,
             outline_passes=max(1, min(5, int(p.get("outline_passes", cfg.paper.outline_passes)))),
+            max_output_tokens=max(1024, int(p.get("max_output_tokens", cfg.paper.max_output_tokens))),
         )
     elif "paper_max_turns" in data:
         cfg.paper = PaperConfig(max_turns=max(1, int(data["paper_max_turns"])))

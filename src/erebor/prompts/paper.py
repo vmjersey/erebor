@@ -25,6 +25,11 @@ Strict Rules:
 - HIGHLIGHT SUBSTANTIVE ALGORITHMS & BENCHMARKS, OMIT TOY BULK: Present novel algorithmic designs (with explicit step-by-step pseudocode, formal mechanisms, and complexity/invariant properties) and head-to-head experimental benchmarks against baselines (including honest negative findings or trade-offs). Do NOT include Python scripts or tables that merely verify elementary arithmetic, evaluate trivial closed-form identities, or run toy small-integer enumerations.
 - NEVER leak multi-agent scaffolding into sections (no task IDs like '#129' or 'Task 130', no 'Success criterion:', no '[orchestrator note: ...]', no 'REPLACES failed task', no 'Verdict: PASS/FAIL', no 'ERROR: file not found').
 - NEVER fabricate or hallucinate citations. Every cited work must come from the verified tasks/report or a real `arxiv_search` / `web_search` result.
+- MATHEMATICAL & CONVENTION RIGOR:
+  1. **Convention & Abstract Lock:** Every formula, bound, and headline number in the Abstract and Conclusion MUST match the exact canonical definition established in §2 (never cite an excluded/asymptotic formula as "exact" under an included convention).
+  2. **Bound-vs-Table Consistency:** Cross-check every empirical table entry against every proved upper/lower bound in the paper. Any legacy value violating a proved bound MUST be explicitly quarantined as a non-canonical/invalid measurement, never presented as a headline result.
+  3. **Edge-Case & Hypothesis Stress Check:** Verify every theorem and heuristic/algorithm claim on minimal boundary cases (e.g. single-step transitions, N=1 or N=2, zero vs. strictly positive costs, generated vs. expanded nodes) so hidden assumption errors (such as an inadmissible heuristic under mismatched edge weights) never survive into prose.
+  4. **Auditable Certificates:** Any primary algorithm or exact-enumeration certificate must include concise pseudocode, explicit preconditions, and soundness/pruning arguments.
 """
 
 PAPER_OUTLINE_SYSTEM = "You are an academic paper planner. Respond with valid JSON only."
@@ -75,10 +80,14 @@ PAPER_SELF_CRITIQUE_TEMPLATE = (
     "1. **Cross-Branch Synthesis**: Identify anywhere the draft merely lists task findings sequentially instead "
     "of connecting formulas, bounds, or mechanisms across branches, and verify that a Unified Cross-Mechanism "
     "Comparison Table puts the major branches side-by-side on shared axes.\n"
-    "2. **Claim & Evidence Calibration**: Verify that the Abstract, Introduction, and Conclusion strictly match "
-    "the body and clearly distinguish executed measurements from analytic projections or open gaps.\n"
+    "2. **Claim, Bound & Convention Calibration**: Verify that the Abstract, Introduction, and Conclusion use the EXACT "
+    "canonical convention from §2 (never mixing excluded/included or asymptotic/exact), that NO empirical table value "
+    "violates a proved upper/lower bound (quarantine any non-canonical legacy row explicitly), and that every theorem "
+    "and heuristic/algorithm claim holds on minimal boundary cases (single-step moves, N=2, positive vs. zero edge costs, "
+    "generated vs. expanded nodes) with concise pseudocode for primary algorithms and exact-enumeration certificates.\n"
     "3. **Audit Defects & Coverage Gaps**: Fix every issue and inspect any coverage_gaps or KG warnings listed above.\n"
-    "Call `write_section`, `set_references`, and/or `set_abstract` for any needed revisions, then call `finalize_paper`."
+    "Prefer `edit_section(heading, old_text, new_text)` for surgical fixes (or `write_section` for major rewrites), "
+    "update `set_references` / `set_abstract` as needed, then call `finalize_paper`."
 )
 
 PAPER_PENDING_NUDGE_TEMPLATE = (

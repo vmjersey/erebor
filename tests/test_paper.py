@@ -615,7 +615,7 @@ def test_audit_manuscript_flags_ref_placeholders_and_missing_display_math():
     assert any("display equations" in w for w in audit["warnings"])
 
     # Clean bibliography + display math clears both
-    loop.manuscript.sections["Introduction"] += "\n\n$$H^{p,p}(X) \\cap H^{2p}(X, \\mathbb{Q})$$\n"
+    loop.manuscript.sections["Introduction"] += "\n\nFollowing Deligne (2006):\n\n$$H^{p,p}(X) \\cap H^{2p}(X, \\mathbb{Q})$$\n"
     loop.manuscript.references = [
         'Deligne, Pierre. "The Hodge Conjecture." In The Millennium Prize Problems, AMS, 2006.',
     ]
@@ -906,6 +906,9 @@ def test_paper_metadata_files_and_config_options(tmp_path):
     class MetaLLM:
         def chat(self, messages, temperature=None, **_kw):
             seen_temps.append(("chat", temperature))
+            sys_m = messages[0]["content"]
+            if "Paper Architect" in sys_m:
+                return "# Metadata Paper\n\n## 1. Introduction\n### 1.1 Overview\n- Scope\n## 2. Results\n### 2.1 Invariant X\n- $$X=1$$\n## Conclusion\n"
             return "Stage 0 digest for tasks."
 
         def chat_tools(self, messages, tools, temperature=None, **_kw):
@@ -1068,6 +1071,103 @@ def test_read_batch_digest_and_audit_heading_math_checks():
     aud = loop._audit_manuscript()
     assert any("level-2 (`##`)" in w for w in aud["warnings"])
     assert any("`\\[...\\]`" in w for w in aud["warnings"])
+
+
+def test_edit_section_blueprint_fidelity_and_citation_symmetry():
+    loop = PaperAgentLoop(report_text=SAMPLE_REPORT, question="Q?")
+    loop.outline_blueprint = (
+        "# Paper\n\n## 1. Introduction\n### 1.1 Motivation\n"
+        "## 2. Analysis\n### 2.1 Morton Space-Filling Curves\n### 2.2 Comb Wall Bounds\n"
+    )
+    loop._dispatch_tool("set_outline", {"title": "Test", "sections": ["1. Introduction", "2. Analysis", "Conclusion"]})
+    loop._dispatch_tool("write_section", {"heading": "1. Introduction", "content": "As shown by Pohl (1970), waste varies.\n\n$$W = N/2$$\n"})
+    loop._dispatch_tool("write_section", {"heading": "2. Analysis", "content": "### 2.2 Comb Wall Bounds\nComb wall reaches $N/6$."})
+    loop._dispatch_tool("write_section", {"heading": "Conclusion", "content": "Done."})
+    loop._dispatch_tool("set_abstract", {"abstract": "Concise abstract."})
+    loop._dispatch_tool("set_references", {"references": ['Deligne, Pierre. "The Hodge Conjecture." AMS, 2006.']})
+
+    aud1 = loop._audit_manuscript()
+    # Flags missing planned subsection (Morton Space-Filling Curves), uncited Deligne, and missing Pohl (1970)
+    assert any("Morton Space-Filling Curves" in w for w in aud1["warnings"])
+    assert any("Uncited bibliography entries" in w for w in aud1["warnings"])
+    assert any("Pohl (1970)" in w for w in aud1["warnings"])
+
+    # Surgical edit_section fixes section 2 without rewriting everything
+    ed_err = json.loads(loop._dispatch_tool("edit_section", {"heading": "2. Analysis", "old_text": "NONEXISTENT", "new_text": "x"}))
+    assert ed_err["ok"] is False
+
+    ed_ok = json.loads(
+        loop._dispatch_tool(
+            "edit_section",
+            {
+                "heading": "2. Analysis",
+                "old_text": "Comb wall reaches $N/6$.",
+                "new_text": "Comb wall reaches $N/6$.\n\n### 2.1 Morton Space-Filling Curves\nMorton Z-order tie-breaking.",
+            },
+        )
+    )
+    assert ed_ok["ok"] is True
+    assert "Morton Z-order" in loop.manuscript.sections["2. Analysis"]
+
+    aud2 = loop._audit_manuscript()
+    assert not any("Morton Space-Filling Curves" in w for w in aud2["warnings"])
+
+
+def test_outline_early_stop_and_independent_reviewer(tmp_path):
+    store = TaskStore(tmp_path / "ind_rev.db")
+    for i in range(1, 4):
+        t = store.add_task(f"Task {i} theorem", "desc", "research", 10 - i, "verified", "o")
+        store.set_result(t.id, f"Proved theorem {i} with W=N/2.")
+
+    chat_calls: list[str] = []
+
+    class EarlyStopLLM:
+        def chat(self, messages, **_kw):
+            sys_m = messages[0]["content"]
+            chat_calls.append(sys_m[:80])
+            if "Area Chair / Outline Critic" in sys_m:
+                return "APPROVED — all branches, theorems, and tables are covered."
+            if "External Reviewer #2" in sys_m:
+                return "1. Defect: Conclusion should state exact bound W = N/2."
+            if "Paper Architect" in sys_m:
+                return "# Blueprint\n\n## 1. Introduction\n### 1.1 Overview\n- Claims\n## 2. Theory\n### 2.1 Bounds\n- W=N/2\n## Conclusion\n"
+            return "Digest / memo."
+
+        def chat_tools(self, messages, tools, **_kw):
+            if not hasattr(self, "_n"):
+                self._n = 0
+            self._n += 1
+            if self._n == 1:
+                return ChatResult(
+                    content="",
+                    tool_calls=[
+                        ToolCall(id="o1", name="set_outline", arguments={"title": "P", "sections": ["1. Introduction", "2. Theory", "Conclusion"]}),
+                        ToolCall(id="s1", name="write_section", arguments={"heading": "2. Theory", "content": "$$W = N/2$$"}),
+                        ToolCall(id="s2", name="write_section", arguments={"heading": "1. Introduction", "content": "Intro."}),
+                        ToolCall(id="s3", name="write_section", arguments={"heading": "Conclusion", "content": "Done."}),
+                        ToolCall(id="a1", name="set_abstract", arguments={"abstract": "Abs."}),
+                    ],
+                )
+            return ChatResult(content="", tool_calls=[ToolCall(id=f"f{self._n}", name="finalize_paper", arguments={})])
+
+    art = tmp_path / "art"
+    loop = PaperAgentLoop(
+        report_text="# Report\n\nSummary.",
+        question="Q?",
+        llm=EarlyStopLLM(),
+        store=store,
+        artefacts_path=str(art),
+        max_turns=8,
+        outline_passes=4,
+    )
+    loop.run()
+    # Outline critic returned APPROVED on pass 2, so critic should only have been called once (not 3 times!)
+    critic_calls = [c for c in chat_calls if "Area Chair / Outline Critic" in c]
+    assert len(critic_calls) == 1
+    # Independent Reviewer #2 report must appear in mandatory_reviewer.md
+    rev_txt = (art / "paper_metadata" / "v1" / "mandatory_reviewer.md").read_text(encoding="utf-8")
+    assert "Independent External Referee Report (Fresh Context)" in rev_txt
+    assert "Conclusion should state exact bound W = N/2" in rev_txt
 
 
 

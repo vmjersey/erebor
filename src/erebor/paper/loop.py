@@ -55,6 +55,7 @@ class PaperAgentLoop:
         thread_num: int = 4,
         temperature: float | None = None,
         outline_passes: int = 2,
+        max_output_tokens: int = 16384,
         on_progress: ProgressCallback | None = None,
         require_llm: bool = False,
     ) -> None:
@@ -69,6 +70,7 @@ class PaperAgentLoop:
         self.thread_num = max(1, min(32, int(thread_num or 4)))
         self.temperature = float(temperature) if temperature is not None else None
         self.outline_passes = max(1, min(5, int(outline_passes or 2)))
+        self.max_output_tokens = max(1024, int(max_output_tokens or 16384))
         self.metadata_dir = Path(artefacts_path) / "paper_metadata"
         self.paper_version: int = self._next_paper_version()
         self.version_metadata_dir = self.metadata_dir / f"v{self.paper_version}"
@@ -208,6 +210,7 @@ class PaperAgentLoop:
             "thread_num": self.thread_num,
             "temperature": self.temperature,
             "outline_passes": self.outline_passes,
+            "max_output_tokens": self.max_output_tokens,
             "outline_blueprint_chars": len(self.outline_blueprint),
             "verified_tasks": verified_tasks,
             "reviewed_tasks": len(self.reviewed_task_ids),
@@ -442,6 +445,15 @@ class PaperAgentLoop:
                 f"Inspect via `read_task_results(task_ids={gap_ids})` during self-critique and incorporate any substantive results."
             )
 
+        blueprint_gaps = self._find_blueprint_gaps(rendered)
+        if blueprint_gaps:
+            warnings.append(
+                f"Planned Stage 0.75 blueprint subsections missing from the drafted manuscript: {blueprint_gaps}. "
+                "Add or weave these subsections into the appropriate sections using `edit_section` or `write_section`."
+            )
+
+        warnings.extend(self._check_citation_symmetry(rendered))
+
         self.manuscript.audited = True
         status = "PASS" if not issues else "NEEDS_REVISION"
         result = {
@@ -494,6 +506,99 @@ class PaperAgentLoop:
                 if len(gaps) >= max_items:
                     break
         return gaps
+
+    def _find_blueprint_gaps(self, rendered: str, max_items: int = 6) -> list[str]:
+        """Flag planned Stage 0.75 `###` subsections whose distinctive concepts are absent from the draft."""
+        if not rendered or (not self.outline_blueprint and not self.section_plans):
+            return []
+        body_part = re.split(r"(?m)^##\s+References\b", rendered, maxsplit=1)[0].lower()
+        planned: list[str] = []
+        for m in re.finditer(r"(?m)^###\s+(?:\d+(?:\.\d+)*\.?\s*)?(.+)$", self.outline_blueprint or ""):
+            sub = m.group(1).strip()
+            if sub:
+                planned.append(sub)
+        for plan in self.section_plans or []:
+            for sub in plan.get("subsections") or []:
+                s = str(sub).strip()
+                if s and s not in planned:
+                    planned.append(s)
+        if not planned:
+            return []
+        _generic = {
+            "introduction", "conclusion", "summary", "overview", "background", "motivation",
+            "results", "discussion", "analysis", "methods", "methodology", "approach", "problem",
+            "statement", "framework", "setup", "notation", "definitions", "contributions", "roadmap",
+            "organization", "limitations", "future", "work", "open", "questions", "closing", "remark",
+            "section", "subsection", "table", "tables", "proof", "proofs", "bounds", "theory",
+            "empirical", "evaluation", "benchmarks", "benchmark", "experiments", "experimental",
+        }
+        missing: list[str] = []
+        for sub in planned:
+            toks = [w for w in re.findall(r"[a-zA-Z]{4,}", sub.lower()) if w not in _generic]
+            if len(toks) < 2:
+                continue
+            if not any(tok in body_part for tok in toks):
+                missing.append(sub)
+                if len(missing) >= max_items:
+                    break
+        return missing
+
+    def _check_citation_symmetry(self, rendered: str) -> list[str]:
+        """Check 1-to-1 symmetry between inline body citations and `## References` entries."""
+        if not rendered or not self.manuscript.references:
+            return []
+        body_part = re.split(r"(?m)^##\s+References\b", rendered, maxsplit=1)[0]
+        body_low = body_part.lower()
+        warns: list[str] = []
+
+        # 1. Check whether each bibliography entry is actually cited in the body
+        uncited: list[str] = []
+        ref_pairs: set[tuple[str, str]] = set()
+        ref_years_by_surname: dict[str, set[str]] = {}
+        for idx, ref in enumerate(self.manuscript.references, 1):
+            r_clean = str(ref or "").strip()
+            if not r_clean:
+                continue
+            m_yr = re.search(r"\b(19\d{2}|20\d{2})\b", r_clean)
+            yr = m_yr.group(1) if m_yr else ""
+            # First word / surname before comma or space
+            m_sur = re.match(r"^(?:\[\d+\]\s*)?([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ\-']{2,})", r_clean)
+            sur = m_sur.group(1).lower() if m_sur else ""
+            if sur and yr:
+                ref_pairs.add((sur, yr))
+                ref_years_by_surname.setdefault(sur, set()).add(yr)
+            cited_numeric = bool(re.search(rf"\[{idx}\]", body_part))
+            cited_author = bool(sur and sur in body_low and (not yr or yr in body_low))
+            if not cited_numeric and not cited_author:
+                uncited.append(f"[{idx}] {r_clean[:70]}")
+        if uncited:
+            warns.append(
+                f"Uncited bibliography entries ({len(uncited)}): {uncited[:5]}. "
+                "Cite them in the relevant body sections or remove unused references."
+            )
+
+        # 2. Check explicit `Author (Year)` or `(Author, Year)` inline cites against References
+        missing_refs: list[str] = []
+        seen_missing: set[tuple[str, str]] = set()
+        for pat in (
+            r"\b([A-Z][a-z]{2,})(?:\s+et\s+al\.|\s+(?:&|and|–|-)\s+[A-Z][a-z]{2,})?\s*\((19\d{2}|20\d{2})\)",
+            r"\(([A-Z][a-z]{2,})(?:\s+et\s+al\.|\s+(?:&|and|–|-)\s+[A-Z][a-z]{2,})?,\s*(19\d{2}|20\d{2})\)",
+        ):
+            for m in re.finditer(pat, body_part):
+                sur = m.group(1).lower()
+                yr = m.group(2)
+                if sur in {"section", "table", "figure", "theorem", "lemma", "corollary", "algorithm", "definition"}:
+                    continue
+                if (sur, yr) not in ref_pairs and yr not in ref_years_by_surname.get(sur, set()):
+                    if (sur, yr) not in seen_missing:
+                        seen_missing.add((sur, yr))
+                        missing_refs.append(f"{m.group(1)} ({yr})")
+        if missing_refs:
+            warns.append(
+                f"Inline body citations not matched in References: {missing_refs[:5]}. "
+                "Add verified bibliography entries via `set_references` or correct the year/spelling."
+            )
+        return warns
 
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> str:
         """Execute a paper-agent tool call and return JSON/text output."""
@@ -886,7 +991,7 @@ class PaperAgentLoop:
                     {"role": "system", "content": batch_sys},
                     {"role": "user", "content": user_msg},
                 ],
-                max_tokens=16384,
+                max_tokens=self.max_output_tokens,
                 temperature=self._llm_temp(0.1),
             )
             tid_summary = ", ".join(f"#{i}" for i in tids)
@@ -966,7 +1071,7 @@ class PaperAgentLoop:
                         },
                         {"role": "user", "content": combined},
                     ],
-                    max_tokens=16384,
+                    max_tokens=self.max_output_tokens,
                     temperature=self._llm_temp(0.1),
                 )
                 or combined[:max_digest_chars]
@@ -1167,12 +1272,16 @@ class PaperAgentLoop:
         if kg_brief:
             user_parts.append(f"=== KNOWLEDGE GRAPH STRUCTURAL BRIEF ===\n{kg_brief[:16000]}")
         try:
+            from ..agent_loop import _call_with_llm_overrides
+
             memo = (
-                self.llm.chat(
+                _call_with_llm_overrides(
+                    self.llm.chat,
                     [
                         {"role": "system", "content": sys_prompt},
                         {"role": "user", "content": "\n\n".join(user_parts)},
                     ],
+                    max_tokens=self.max_output_tokens,
                     temperature=self._llm_temp(0.2),
                 )
                 or ""
@@ -1198,8 +1307,16 @@ class PaperAgentLoop:
         m = re.search(r"(?m)^#{1,2}\s+\S", raw)
         if m and m.start() > 0:
             raw = raw[m.start() :].strip()
-        # Reject leaked scratchpad outputs lacking real section headings
-        if raw.lower().startswith(("we need ", "let's ", "i need to ", "first, we ")):
+        # Reject leaked reasoning-model scratchpad outputs (even when they contain headings)
+        low = raw.lower()
+        if low.startswith(("we need ", "let's ", "i need to ", "first, we ")):
+            return ""
+        scratchpad_hits = re.findall(
+            r"(?im)^(?:need (?:include|dedicated|ensure|produce|incorporate|address|return)|"
+            r"could group but|maybe \d+\.\d+|wait,\s|let me (?:check|verify|outline|revise))",
+            raw,
+        )
+        if len(scratchpad_hits) >= 2:
             return ""
         h2_count = len(re.findall(r"(?m)^##\s+\S", raw))
         h3_count = len(re.findall(r"(?m)^###\s+\S", raw))
@@ -1228,7 +1345,9 @@ class PaperAgentLoop:
             "BEFORE a single paragraph of prose is written.\n"
             "Start IMMEDIATELY with `# <Proposed Scholarly Title>` (no preamble or meta-commentary).\n"
             "Produce a clean Markdown blueprint covering the ENTIRE paper from `## 1. Introduction` through `## Conclusion`:\n"
-            "1. 6 to 8 top-level `##` sections (`## 1. Introduction`, body sections, `## Conclusion`).\n"
+            "1. 6 to 8 top-level `##` academic sections ONLY (`## 1. Introduction`, 4–6 thematic body sections, `## Conclusion`). "
+            "NEVER create internal workflow meta-sections such as `Mandatory Coverage Checklist`, `Citation Verification`, "
+            "`Execution Status`, or `Sandbox Failures` as top-level sections — weave verified findings and audits into proper academic sections.\n"
             "2. Under EVERY body section, 3 to 5 numbered `###` subsections (e.g. `### 2.1 ...`, `### 2.2 ...`).\n"
             "3. Under EVERY `###` subsection, write 4–5 concise bullet points (1–2 lines each — dense, NOT verbose prose):\n"
             "   - **Claims / Theorems:** exact theorem names, asymptotic constants, and proof strategy.\n"
@@ -1256,7 +1375,7 @@ class PaperAgentLoop:
                         {"role": "system", "content": architect_sys},
                         {"role": "user", "content": shared_context},
                     ],
-                    max_tokens=16384,
+                    max_tokens=self.max_output_tokens,
                     reasoning_effort="low",
                     temperature=self._llm_temp(0.2),
                 )
@@ -1266,8 +1385,9 @@ class PaperAgentLoop:
             log.warning("paper-agent Stage 0.75 outline pass 1 failed (%s); continuing", exc)
             return ""
 
-        blueprint = self._clean_outline_blueprint(raw_bp) or raw_bp
+        blueprint = self._clean_outline_blueprint(raw_bp)
         if not blueprint:
+            log.warning("paper-agent Stage 0.75 outline pass 1 produced unstructured/scratchpad output; skipping blueprint")
             return ""
 
         critique_log: list[str] = [f"# Stage 0.75 Iterative Outline Refinement ({self.outline_passes} pass(es))"]
@@ -1283,7 +1403,9 @@ class PaperAgentLoop:
             "2. **Unresolved Contradictions / KG Bridges**: any `CONTRADICTS` refutation or shared-symbol bridge lacking "
             "an explicit home.\n"
             "3. **Incomplete / Truncated / Shallow Sections**: flag any missing sections (e.g. if Conclusion is cut off) "
-            "or subsections missing specific equations, tables, or `[#id]` tags."
+            "or subsections missing specific equations, tables, or `[#id]` tags.\n"
+            "If the blueprint already covers all major branches, exact constants, KG contradictions/bridges, and planned "
+            "tables/equations with NO significant gaps, respond with `APPROVED` on the first line so drafting can begin immediately."
         )
         deepen_sys = (
             "You are the Senior Academic Paper Architect revising and deepening the hierarchical outline blueprint.\n"
@@ -1312,7 +1434,7 @@ class PaperAgentLoop:
                                 ),
                             },
                         ],
-                        max_tokens=6144,
+                        max_tokens=self.max_output_tokens,
                         reasoning_effort="low",
                         temperature=self._llm_temp(0.2),
                     )
@@ -1321,6 +1443,13 @@ class PaperAgentLoop:
                 if not critique:
                     break
                 critique_log.append(f"## Pass {p_idx} Outline Critique\n\n{critique}")
+                first_line = critique.splitlines()[0].strip().strip("*`# ").upper()
+                if first_line == "APPROVED" or first_line.startswith("APPROVED:") or first_line.startswith("APPROVED —"):
+                    self._emit(
+                        "outline_blueprint",
+                        f"Stage 0.75: Outline Critic approved blueprint on pass {p_idx}/{self.outline_passes} (early stop)",
+                    )
+                    break
 
                 raw_revised = (
                     _call_with_llm_overrides(
@@ -1335,7 +1464,7 @@ class PaperAgentLoop:
                                 ),
                             },
                         ],
-                        max_tokens=16384,
+                        max_tokens=self.max_output_tokens,
                         reasoning_effort="low",
                         temperature=self._llm_temp(0.2),
                     )
@@ -1364,6 +1493,71 @@ class PaperAgentLoop:
             f"Compiled deep hierarchical outline blueprint ({len(blueprint):,} chars across {self.outline_passes} pass(es))",
         )
         return blueprint
+
+    def _run_independent_reviewer(self, audit: dict[str, Any], kg_brief: str) -> str:
+        """Run a fresh-context, stateless Reviewer #2 referee pass on the assembled manuscript."""
+        if self.llm is None or not hasattr(self.llm, "chat"):
+            return ""
+        rendered = self.manuscript.render()
+        if not rendered.strip():
+            return ""
+        from ..agent_loop import _call_with_llm_overrides
+
+        self._emit("critique", "Running fresh-context Independent Reviewer #2 referee pass...")
+        referee_sys = (
+            "You are an independent, ruthless External Reviewer #2 (Conference Area Chair) seeing this completed "
+            "manuscript for the FIRST time with ZERO prior authoring context.\n"
+            "Audit the manuscript rigorously and produce a concise, numbered **Referee Report** (max ~4,000 chars) covering:\n"
+            "1. **Convention, Bound & Arithmetic Consistency**: verify that every formula/number in the Abstract, Conclusion, "
+            "and tables matches the EXACT canonical convention from §2 (never mixing excluded/included or asymptotic/exact), "
+            "and check that NO empirical table entry violates a proved upper/lower bound in the paper.\n"
+            "2. **Edge-Case, Hypothesis & Proof Rigor**: stress-test every theorem and heuristic/algorithm claim on minimal "
+            "boundary instances (single-step moves, N=1/2, positive vs. zero costs, generated vs. expanded nodes) to catch "
+            "hidden assumption bugs (e.g. inadmissible heuristics under mismatched edge weights) and check that primary "
+            "algorithms / exact-enumeration certificates include explicit preconditions and pseudocode.\n"
+            "3. **Overclaims, Missing Branches & Unresolved Contradictions**: flag any overclaim in Abstract/Conclusion, "
+            "and cross-check against the Stage 0 Mandatory Coverage Checklist and KG Structural Brief.\n"
+            "4. **Citation, Notation & Formatting Integrity**: flag mismatched symbols, uncited references, or missing citations.\n"
+            "For every defect, cite the exact section heading and concrete fix required. If no defects exist, say `NO DEFECTS`."
+        )
+        checklist = ""
+        if self.corpus_digest:
+            m_chk = re.search(r"(?im)^##\s+Mandatory Coverage Checklist[\s\S]*$", self.corpus_digest)
+            checklist = m_chk.group(0)[:6000] if m_chk else self.corpus_digest[-4000:]
+        user_parts = [
+            f"=== PROGRAMMATIC AUDIT SUMMARY ===\n{json.dumps(audit, indent=2)}",
+            f"=== ASSEMBLED MANUSCRIPT ===\n{rendered[:200000]}",
+        ]
+        if kg_brief:
+            user_parts.append(f"=== KNOWLEDGE GRAPH STRUCTURAL BRIEF ===\n{kg_brief[:12000]}")
+        if checklist:
+            user_parts.append(f"=== STAGE 0 MANDATORY COVERAGE CHECKLIST ===\n{checklist}")
+        try:
+            report = (
+                _call_with_llm_overrides(
+                    self.llm.chat,
+                    [
+                        {"role": "system", "content": referee_sys},
+                        {"role": "user", "content": "\n\n".join(user_parts)},
+                    ],
+                    max_tokens=self.max_output_tokens,
+                    reasoning_effort="low",
+                    temperature=self._llm_temp(0.15),
+                )
+                or ""
+            ).strip()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("paper-agent independent Reviewer #2 call failed (%s); falling back to in-context critique", exc)
+            return ""
+        # Strip leaked thinking monologue if the model emitted a structured report after it, and cap size
+        # so a long reasoning trace never floods the author's critique-turn context window.
+        if report:
+            m_hdr = re.search(r"(?m)^(?:#{1,3}\s+.*(?:Referee|Defect|Review)|1\.\s+\*\*)", report)
+            if m_hdr and m_hdr.start() > 0 and report[: m_hdr.start()].lstrip().lower().startswith(("we need", "let's", "let me")):
+                report = report[m_hdr.start() :].strip()
+            if len(report) > 8000:
+                report = report[:7960].rsplit("\n", 1)[0].rstrip() + "\n... (truncated to fit critique context)"
+        return report
 
     def run(self) -> str:
         """Execute the multi-turn agentic paper creation loop."""
@@ -1588,7 +1782,9 @@ class PaperAgentLoop:
                     if critique_prompt_sent:
                         self._reviewer_turn_count += 1
                         actions_summary = ", ".join(
-                            f"{tc.name}({tc.arguments.get('heading') or ''})" if tc.name == "write_section" else tc.name
+                            f"{tc.name}({tc.arguments.get('heading') or ''})"
+                            if tc.name in ("write_section", "edit_section")
+                            else tc.name
                             for tc in tool_calls
                         )
                         note = f"## Reviewer Revision Turn {turn}\nActions: {actions_summary}"
@@ -1606,8 +1802,20 @@ class PaperAgentLoop:
                             self.manuscript.finalized = False
                             audit = self._audit_manuscript()
                             self._emit("critique", "Triggering mandatory Self-Critique & Citation Verification pass...")
+                            independent_report = self._run_independent_reviewer(audit, kg_brief)
                             critique_prompt = PAPER_SELF_CRITIQUE_TEMPLATE.format(audit_json=json.dumps(audit, indent=2))
-                            self._reviewer_notes.append(f"# Mandatory Reviewer #2 Self-Critique\n\n## Audit Input\n```json\n{json.dumps(audit, indent=2)}\n```")
+                            if independent_report:
+                                critique_prompt += (
+                                    "\n\n=== INDEPENDENT EXTERNAL REFEREE REPORT (FRESH CONTEXT) ===\n"
+                                    f"{independent_report}\n\n"
+                                    "Address EVERY valid defect above. Prefer `edit_section(heading, old_text, new_text)` "
+                                    "for surgical fixes so you do not risk truncating long sections, then run "
+                                    "`audit_manuscript` and `finalize_paper`."
+                                )
+                            header = f"# Mandatory Reviewer #2 Self-Critique\n\n## Audit Input\n```json\n{json.dumps(audit, indent=2)}\n```"
+                            if independent_report:
+                                header += f"\n\n## Independent External Referee Report (Fresh Context)\n\n{independent_report}"
+                            self._reviewer_notes.append(header)
                             self._write_reviewer_metadata()
                             messages.append(
                                 {
@@ -1803,6 +2011,7 @@ def generate_research_paper(
     thread_num: int = 4,
     temperature: float | None = None,
     outline_passes: int = 2,
+    max_output_tokens: int = 16384,
     on_progress: ProgressCallback | None = None,
     require_llm: bool = False,
     stats_out: dict[str, Any] | None = None,
@@ -1820,6 +2029,7 @@ def generate_research_paper(
         thread_num=thread_num,
         temperature=temperature,
         outline_passes=outline_passes,
+        max_output_tokens=max_output_tokens,
         on_progress=on_progress,
         require_llm=require_llm,
     )

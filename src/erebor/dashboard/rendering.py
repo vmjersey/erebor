@@ -97,7 +97,7 @@ def _fmt_dur(secs: float | None) -> str:
 
 
 def _render_md(text: str) -> str:
-    """Lightweight, XSS-safe Markdown-to-HTML renderer for /report and /paper editorial views."""
+    """XSS-safe Markdown-to-HTML renderer with GFM tables, math protection, lists, and code blocks."""
     src = text or ""
     if not src.strip():
         return ""
@@ -105,57 +105,262 @@ def _render_md(text: str) -> str:
     out: list[str] = []
     in_code = False
     code_buf: list[str] = []
-    in_list = False
+    in_math_delim: str | None = None
+    math_buf: list[str] = []
+    list_tag: str | None = None  # "ul" | "ol"
+    in_quote = False
+
+    def _close_blocks() -> None:
+        nonlocal list_tag, in_quote
+        if list_tag:
+            out.append(f"</{list_tag}>")
+            list_tag = None
+        if in_quote:
+            out.append("</blockquote>")
+            in_quote = False
 
     def _inline(s: str) -> str:
+        # Protect inline code and LaTeX math spans so `*` / `_` inside them are never turned into <em>/<strong>.
+        tokens: list[str] = []
+
+        def _stash(rendered: str) -> str:
+            idx = len(tokens)
+            tokens.append(rendered)
+            return f"\x00TOK{idx}\x00"
+
+        # 1. Inline code spans
+        s = re.sub(r"`([^`]+)`", lambda m: _stash(f"<code>{html.escape(m.group(1))}</code>"), s)
+        # 2. Inline/display LaTeX spans: $$...$$, \[...\], \(...\), $...$
+        s = re.sub(
+            r"\$\$(.+?)\$\$",
+            lambda m: _stash(f"<span class='sw-math-inline'>$$" + html.escape(m.group(1)) + "$$</span>"),
+            s,
+        )
+        s = re.sub(
+            r"\\\[(.+?)\\\]",
+            lambda m: _stash(f"<span class='sw-math-inline'>\\[" + html.escape(m.group(1)) + "\\]</span>"),
+            s,
+        )
+        s = re.sub(
+            r"\\\((.+?)\\\)",
+            lambda m: _stash(f"<span class='sw-math-inline'>\\(" + html.escape(m.group(1)) + "\\)</span>"),
+            s,
+        )
+        s = re.sub(
+            r"(?<!\$)\$(?!\$)(?!\s)([^$\n]+?)(?<!\s)\$(?!\$)",
+            lambda m: _stash(f"<span class='sw-math-inline'>$" + html.escape(m.group(1)) + "$</span>"),
+            s,
+        )
+        # 3. Escape remaining HTML
         s = html.escape(s)
-        s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+        # 4. Safe Markdown links [label](https://...)
+        s = re.sub(
+            r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+            r"<a href='\2' target='_blank' rel='noopener noreferrer'>\1</a>",
+            s,
+        )
+        # 5. Bold and italic
         s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
+        s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", s)
+        # 6. Restore stashed code/math spans
+        for idx, tok in enumerate(tokens):
+            s = s.replace(f"\x00TOK{idx}\x00", tok)
         return s
 
-    for raw in lines:
-        if raw.strip().startswith("```"):
-            if in_list:
-                out.append("</ul>")
-                in_list = False
+    def _split_table_row(line: str) -> list[str]:
+        s = line.strip()
+        if s.startswith("|"):
+            s = s[1:]
+        if s.endswith("|"):
+            s = s[:-1]
+        # Split on unescaped pipes
+        return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", s)]
+
+    def _is_table_sep(line: str) -> bool:
+        s = line.strip()
+        if "|" not in s:
+            return False
+        cells = _split_table_row(s)
+        return bool(cells) and all(bool(re.match(r"^:?-{2,}:?$", c)) for c in cells)
+
+    def _table_aligns(line: str) -> list[str]:
+        aligns: list[str] = []
+        for c in _split_table_row(line):
+            left = c.startswith(":")
+            right = c.endswith(":")
+            if left and right:
+                aligns.append("center")
+            elif right:
+                aligns.append("right")
+            else:
+                aligns.append("left")
+        return aligns
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        raw = lines[i]
+        s = raw.strip()
+
+        # Fenced code blocks
+        if s.startswith("```") and in_math_delim is None:
+            _close_blocks()
             if in_code:
                 out.append("<pre class='result'>" + html.escape("\n".join(code_buf)) + "</pre>")
                 code_buf = []
                 in_code = False
             else:
                 in_code = True
+            i += 1
             continue
         if in_code:
             code_buf.append(raw)
+            i += 1
             continue
-        s = raw.strip()
+
+        # Multi-line display math blocks ($$...$$ or \[...\])
+        if in_math_delim is not None:
+            end_tok = "$$" if in_math_delim == "$$" else "\\]"
+            if s.endswith(end_tok):
+                tail = s[: -len(end_tok)].strip()
+                if tail:
+                    math_buf.append(tail)
+                body = "\n".join(math_buf)
+                out.append(f"<div class='sw-math-block'>{in_math_delim}\n{html.escape(body)}\n{end_tok}</div>")
+                math_buf = []
+                in_math_delim = None
+            else:
+                math_buf.append(raw)
+            i += 1
+            continue
+
+        if s == "$$" or (s.startswith("$$") and not s[2:].rstrip().endswith("$$")):
+            _close_blocks()
+            in_math_delim = "$$"
+            rest = s[2:].strip()
+            math_buf = [rest] if rest else []
+            i += 1
+            continue
+        if s.startswith("$$") and s.endswith("$$") and len(s) > 4:
+            _close_blocks()
+            out.append(f"<div class='sw-math-block'>{html.escape(s)}</div>")
+            i += 1
+            continue
+        if s == "\\[" or (s.startswith("\\[") and not s[2:].rstrip().endswith("\\]")):
+            _close_blocks()
+            in_math_delim = "\\["
+            rest = s[2:].strip()
+            math_buf = [rest] if rest else []
+            i += 1
+            continue
+        if s.startswith("\\[") and s.endswith("\\]") and len(s) > 4:
+            _close_blocks()
+            out.append(f"<div class='sw-math-block'>{html.escape(s)}</div>")
+            i += 1
+            continue
+
         if not s:
-            if in_list:
-                out.append("</ul>")
-                in_list = False
+            _close_blocks()
+            i += 1
             continue
+
+        # Horizontal rule
+        if re.match(r"^(?:-{3,}|\*{3,}|_{3,})$", s):
+            _close_blocks()
+            out.append("<hr class='sw-prose-hr'>")
+            i += 1
+            continue
+
+        # Headings (# through ####)
         m_h = re.match(r"^(#{1,4})\s+(.*)$", s)
         if m_h:
-            if in_list:
-                out.append("</ul>")
-                in_list = False
+            _close_blocks()
             lvl = min(4, len(m_h.group(1)))
             out.append(f"<h{lvl}>{_inline(m_h.group(2))}</h{lvl}>")
+            i += 1
             continue
+
+        # GFM Pipe Tables
+        if "|" in s and (i + 1) < n and _is_table_sep(lines[i + 1]):
+            _close_blocks()
+            headers = _split_table_row(s)
+            aligns = _table_aligns(lines[i + 1])
+            i += 2
+            body_rows: list[list[str]] = []
+            while i < n:
+                row_s = lines[i].strip()
+                if not row_s or "|" not in row_s or row_s.startswith("#") or row_s.startswith("```"):
+                    break
+                body_rows.append(_split_table_row(row_s))
+                i += 1
+            th_html = "".join(
+                f"<th style='text-align:{aligns[c] if c < len(aligns) else 'left'}'>{_inline(h)}</th>"
+                for c, h in enumerate(headers)
+            )
+            tr_html: list[str] = []
+            for row in body_rows:
+                tds = "".join(
+                    f"<td style='text-align:{aligns[c] if c < len(aligns) else 'left'}'>{_inline(cell)}</td>"
+                    for c, cell in enumerate(row)
+                )
+                tr_html.append(f"<tr>{tds}</tr>")
+            out.append(
+                "<div class='sw-table-wrap sw-prose-table'><table>"
+                f"<thead><tr>{th_html}</tr></thead>"
+                f"<tbody>{''.join(tr_html)}</tbody></table></div>"
+            )
+            continue
+
+        # Blockquotes
+        if s.startswith("> "):
+            if list_tag:
+                out.append(f"</{list_tag}>")
+                list_tag = None
+            if not in_quote:
+                out.append("<blockquote>")
+                in_quote = True
+            out.append(f"<p>{_inline(s[2:])}</p>")
+            i += 1
+            continue
+        elif in_quote:
+            out.append("</blockquote>")
+            in_quote = False
+
+        # Unordered list
         if s.startswith(("- ", "* ")):
-            if not in_list:
+            if list_tag and list_tag != "ul":
+                out.append(f"</{list_tag}>")
+                list_tag = None
+            if not list_tag:
                 out.append("<ul>")
-                in_list = True
+                list_tag = "ul"
             out.append(f"<li>{_inline(s[2:])}</li>")
+            i += 1
             continue
-        if in_list:
-            out.append("</ul>")
-            in_list = False
+
+        # Ordered list
+        m_ol = re.match(r"^\d+\.\s+(.*)$", s)
+        if m_ol:
+            if list_tag and list_tag != "ol":
+                out.append(f"</{list_tag}>")
+                list_tag = None
+            if not list_tag:
+                out.append("<ol>")
+                list_tag = "ol"
+            out.append(f"<li>{_inline(m_ol.group(1))}</li>")
+            i += 1
+            continue
+
+        _close_blocks()
         out.append(f"<p>{_inline(s)}</p>")
+        i += 1
+
     if in_code and code_buf:
         out.append("<pre class='result'>" + html.escape("\n".join(code_buf)) + "</pre>")
-    if in_list:
-        out.append("</ul>")
+    if in_math_delim is not None and math_buf:
+        end_tok = "$$" if in_math_delim == "$$" else "\\]"
+        out.append(f"<div class='sw-math-block'>{in_math_delim}\n{html.escape(chr(10).join(math_buf))}\n{end_tok}</div>")
+    _close_blocks()
     return "\n".join(out)
 
 
@@ -533,12 +738,21 @@ def _base_html(current: str = "queue") -> str:
         background:var(--code-bg); border:1px solid var(--border); border-radius:8px;
         padding:1rem; white-space:pre-wrap; word-break:break-word; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:.84rem;
       }}
-      .sw-prose{{max-width:860px; margin:0 auto; line-height:1.72; font-size:15.5px}}
-      .sw-prose h1{{font-size:1.65rem; border-bottom:1px solid var(--border); padding-bottom:.4rem; margin:1.2rem 0 .8rem}}
-      .sw-prose h2{{font-size:1.3rem; margin:1.4rem 0 .6rem}}
-      .sw-prose h3{{font-size:1.08rem; margin:1.1rem 0 .45rem}}
+      .sw-prose{{max-width:980px; margin:0 auto; line-height:1.75; font-size:15.5px}}
+      .sw-prose h1{{font-size:1.7rem; border-bottom:1px solid var(--border); padding-bottom:.45rem; margin:1.2rem 0 .85rem}}
+      .sw-prose h2{{font-size:1.32rem; margin:1.65rem 0 .65rem; border-bottom:1px solid var(--border); padding-bottom:.25rem}}
+      .sw-prose h3{{font-size:1.1rem; margin:1.2rem 0 .45rem; color:var(--ink)}}
+      .sw-prose h4{{font-size:.98rem; margin:1rem 0 .35rem; color:var(--muted)}}
       .sw-prose code{{background:var(--code-bg); padding:.1rem .35rem; border-radius:4px; font-size:.86em}}
-      .sw-prose ul{{padding-left:1.4rem}} .sw-prose li{{margin:.25rem 0}}
+      .sw-prose ul,.sw-prose ol{{padding-left:1.5rem; margin:.5rem 0}} .sw-prose li{{margin:.28rem 0}}
+      .sw-prose blockquote{{margin:.85rem 0; padding:.55rem 1rem; border-left:3px solid var(--accent); background:var(--surface-2); border-radius:0 8px 8px 0; color:var(--muted)}}
+      .sw-prose-hr{{border:none; border-top:1px solid var(--border); margin:1.4rem 0}}
+      .sw-prose-table{{margin:1rem 0; overflow-x:auto}}
+      .sw-prose-table table{{font-size:.86rem; font-variant-numeric:tabular-nums}}
+      .sw-prose-table th{{position:static; white-space:nowrap; font-size:.78rem; text-transform:none; letter-spacing:0; color:var(--ink)}}
+      .sw-prose-table tbody tr:nth-child(even) td{{background:var(--surface-2)}}
+      .sw-math-block{{margin:.95rem 0; padding:.65rem .9rem; overflow-x:auto; text-align:center; background:var(--surface-2); border:1px solid var(--border); border-radius:8px; font-size:1.02rem}}
+      .sw-math-block .katex-display{{margin:0}}
       .view{{max-height:440px; overflow-y:auto; padding:.75rem; border:1px solid var(--border); border-radius:8px; background:var(--surface-2)}}
       .line{{padding:.4rem 0; border-bottom:1px dotted var(--border)}}
       .line:last-child{{border-bottom:none}}

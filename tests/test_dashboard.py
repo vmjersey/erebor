@@ -1221,6 +1221,38 @@ def test_paper_history_displays_loops_count(tmp_path):
     assert versions[1]["turns_used"] == 0
 
 
+def test_paper_viewer_renders_tables_and_math(tmp_path):
+    store = TaskStore(tmp_path / "md.db")
+    md = (
+        "# Math & Tables Paper\n\n"
+        "Inline formula $W_{\\text{incl}} = E_h / e_*$ with *italic* text.\n\n"
+        "$$\nW(N) = \\frac{N^2 - N + 1}{2N - 1}\n$$\n\n"
+        "| $N$ | $E_h$ | $W$ |\n"
+        "|---:|---:|---:|\n"
+        "| 64 | 4032 | 32.0 |\n"
+        "| 128 | 16256 | 64.0 |\n\n"
+        "1. First item\n"
+        "2. Second item\n"
+    )
+    store.save_paper(md)
+    app = build_app(store, None, Budget())
+    tc = TestClient(app)
+
+    r = tc.get("/paper")
+    assert r.status_code == 200
+    # GFM table rendered as real HTML table with right-aligned numeric cells
+    assert "<div class='sw-table-wrap sw-prose-table'><table>" in r.text
+    assert "<td style='text-align:right'>4032</td>" in r.text
+    # Display math block and inline math preserved intact (no mangled <em> around underscores)
+    assert "<div class='sw-math-block'>$$" in r.text
+    assert "W_{\\text{incl}} = E_h / e_*" in r.text
+    assert "<em>italic</em>" in r.text
+    # Ordered list and KaTeX auto-render hook present
+    assert "<ol>" in r.text
+    assert "renderPaperMath" in r.text
+    assert "katex.min.css" in r.text
+
+
 
 
 
