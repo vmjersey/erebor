@@ -280,6 +280,7 @@ class PodmanRunner:
         agent_type: str | None = None,
         workdir: str | None = None,
         parent_workdirs: dict[str, str] | None = None,
+        timeout: int | None = None,
     ) -> RunResult:
         """Run Python source inside a container; returns stdout/stderr/exit code.
 
@@ -299,7 +300,7 @@ class PodmanRunner:
             tmp = Path(fh.name)
         os.chmod(tmp, 0o644)
         image = self._image_for(agent_type)
-        timeout = int(getattr(self.config, "timeout", 120) or 120)
+        timeout = max(1, int(timeout)) if (timeout is not None and int(timeout) > 0) else int(getattr(self.config, "timeout", 120) or 120)
         cname = self._new_container_name()
         try:
             cmd = ["podman", "run", "--rm", "--name", cname]

@@ -396,7 +396,7 @@ class PaperManuscript:
                 continue
             display_heading = (
                 heading
-                if re.match(r"^(\d+\.|Abstract|Conclusion|References)", heading, re.I)
+                if re.match(r"^(\d+\.|Abstract|Conclusion|References|Appendix\b)", heading, re.I)
                 else f"{idx}. {heading}"
             )
             parts.extend([f"## {display_heading}", "", body, ""])

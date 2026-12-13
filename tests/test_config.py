@@ -408,6 +408,46 @@ def test_paper_max_turns_config(tmp_path):
     assert clamped_paper.max_output_tokens == 1024
 
 
+def test_agent_max_tool_turns_by_difficulty(tmp_path):
+    # Scalar fallback
+    a1 = tmp_path / "agent1.toml"
+    a1.write_text("max_loop_iterations = 8\nmax_tool_turns = 25\n")
+    c1 = load_agent_config(a1)
+    assert c1.max_tool_turns_for_difficulty("easy") == 25
+    assert c1.max_tool_turns_for_difficulty("medium") == 25
+    assert c1.max_tool_turns_for_difficulty("hard") == 25
+
+    # Dedicated [max_tool_turns] table
+    a2 = tmp_path / "agent2.toml"
+    a2.write_text(
+        "max_loop_iterations = 6\n\n"
+        "[max_tool_turns]\n"
+        "default = 20\n"
+        "easy = 10\n"
+        "hard = 50\n"
+    )
+    c2 = load_agent_config(a2)
+    assert c2.max_tool_turns_for_difficulty("easy") == 10
+    assert c2.max_tool_turns_for_difficulty("medium") == 20
+    assert c2.max_tool_turns_for_difficulty("hard") == 50
+
+
+def test_podman_timeouts_by_difficulty(tmp_path):
+    p = tmp_path / "erebor.toml"
+    p.write_text(
+        "[podman]\n"
+        "timeout = 120\n\n"
+        "[podman.timeouts]\n"
+        "easy = 60\n"
+        "hard = 420\n"
+    )
+    cfg = load_erebor_config(p)
+    assert cfg.podman.timeout == 120
+    assert cfg.podman.timeout_for_difficulty("easy") == 60
+    assert cfg.podman.timeout_for_difficulty("medium") == 120
+    assert cfg.podman.timeout_for_difficulty("hard") == 420
+
+
 
 
 

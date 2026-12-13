@@ -1751,6 +1751,56 @@ def test_orchestrator_direction_requested_count_bypasses_max_decomposition_tasks
     assert len(store.get_tasks(["queued"])) == 8
 
 
+def test_concurrent_giveup_and_handle_failed_does_not_duplicate_rewrites(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    _arm_running(store)
+
+    t = store.add_task("Hard proof", "Prove theorem", "planner", 10, "queued", "orchestrator")
+    store.transition(t.id, "running")
+    store.set_result(t.id, "Broken proof")
+    store.transition(t.id, "completed")
+    # Simulate 3 prior requeues so next rejection gives up and rewrites
+    with store._lock, store._conn:
+        store._conn.execute("UPDATE tasks SET requeue_count=3 WHERE id=?", (t.id,))
+
+    cfg = EreborConfig()
+    cfg.max_requeues = 3
+    orch = Orchestrator(cfg)
+    orch.url = url
+    orch._decomposed_question = "Q?"
+
+    rewrite_calls = 0
+
+    async def slow_rewrite(task_dict, reasons):
+        nonlocal rewrite_calls
+        rewrite_calls += 1
+        await asyncio.sleep(0.15)
+        return [
+            ("Subtask 1", "Do part 1", "planner", set(), "hard"),
+            ("Subtask 2", "Do part 2", "code", {1}, "hard"),
+        ]
+
+    orch._rewrite_task = slow_rewrite  # type: ignore[method-assign]
+
+    async def _go():
+        async with EreborClient(url).connect() as c:
+            tasks = _loads(await c.resource("erebor://tasks")) or []
+            td = next(x for x in tasks if x["id"] == t.id)
+            # Launch give-up in background, then immediately run _handle_failed_tasks while rewrite is mid-flight
+            bg = asyncio.create_task(orch._apply_verification_verdict(c, td, "incorrect", "still invalid"))
+            await asyncio.sleep(0.05)
+            tasks_now = _loads(await c.resource("erebor://tasks")) or []
+            await orch._handle_failed_tasks(c, tasks_now)
+            await bg
+
+    asyncio.run(_go())
+    assert rewrite_calls == 1
+    children = [x for x in store.get_tasks() if x.followup_of == t.id]
+    assert len(children) == 2
+
+
 
 
 

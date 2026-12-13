@@ -32,6 +32,7 @@ class ToolContext:
 
     podman: PodmanConfig | None = None
     agent_type: str | None = None
+    difficulty: str | None = None
     workdir: str | None = None
     parent_workdirs: dict[str, str] = field(default_factory=dict)
     daemon_url: str | None = None

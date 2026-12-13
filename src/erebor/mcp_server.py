@@ -429,6 +429,7 @@ class EreborServer:
                         "images": dict(self.podman.images or {}),
                         "run_flags": list(self.podman.run_flags or []),
                         "timeout": int(getattr(self.podman, "timeout", 120) or 120),
+                        "timeouts": dict(getattr(self.podman, "timeouts", {}) or {}),
                     },
                     "max_requeues": self.max_requeues,
                     "budget": {

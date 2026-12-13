@@ -46,8 +46,14 @@ model_name = "text-embedding-3-small"
 timeout = 60
 
 [podman]
-timeout = 120           # container execution timeout (seconds); inherited by worker agents
+timeout = 120           # default container execution timeout (seconds); inherited by worker agents
 run_flags = []
+
+# Optional per-difficulty container execution timeouts (seconds):
+# [podman.timeouts]
+# easy = 60
+# medium = 120
+# hard = 300
 
 [podman.images]
 default = "python:3.12-slim"

@@ -27,6 +27,7 @@ Judging guidance:
 - Judge against the description's concrete success criterion and the agent type's tool limits, not polish.
 - Do NOT penalize an agent (do NOT mark INCOMPLETE or INCORRECT) for honestly noting that a detail is unavailable in search snippets/arXiv abstracts or requires non-stdlib Python packages, or for correcting an overbroad premise in the task description (e.g. proving a counterexample and stating the sharpest true restricted theorem), provided the agent delivered substantive, accurate work using the tools it actually has.
 - For algorithmic design (`planner`) and experimental (`code`) tasks: reward concrete novel algorithmic proposals, exact or well-controlled implementations, and honest analytical/empirical findings.
+- For empirical benchmark tasks (`code`): require explicit convention tags, sample size (n), and dispersion/confidence intervals when reporting stochastic or multi-seed comparisons; for core theorem or exact-solver tasks, require explicit preconditions/boundary cases and auditable pseudocode or witnesses.
 - Do not reject a result solely for missing a narrow word-count range if the content is complete.
 - Reject (INCORRECT) results that are padded filler, internally inconsistent, or make claims the referenced material/execution logs do not support.
 - For bibliographic tasks, do NOT VERIFIED if sources are duplicated to pad a count or fabricated; however, if fewer distinct sources exist on arXiv/web than requested and the agent documented the distinct sources found, accept it as VERIFIED.

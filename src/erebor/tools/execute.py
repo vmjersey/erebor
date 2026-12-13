@@ -33,12 +33,25 @@ def run_execute(ctx, args: dict) -> str:
         ctx.podman = ctx.podman or PodmanConfig()
         ctx.runner = PodmanRunner(ctx.podman)
     runner = ctx.runner
-    res = runner.run_script(
-        code,
-        ctx.agent_type,
-        workdir=ctx.workdir or None,
-        parent_workdirs=ctx.parent_workdirs or None,
+    cfg = getattr(runner, "config", None) or ctx.podman
+    eff_timeout = (
+        cfg.timeout_for_difficulty(getattr(ctx, "difficulty", None))
+        if (cfg is not None and hasattr(cfg, "timeout_for_difficulty"))
+        else None
     )
+    run_kw: dict = {
+        "workdir": ctx.workdir or None,
+        "parent_workdirs": ctx.parent_workdirs or None,
+    }
+    if eff_timeout is not None:
+        import inspect
+
+        try:
+            if "timeout" in inspect.signature(runner.run_script).parameters:
+                run_kw["timeout"] = eff_timeout
+        except (TypeError, ValueError):
+            pass
+    res = runner.run_script(code, ctx.agent_type, **run_kw)
     if res.exit_code != 0:
         image = getattr(res, "image", "") or ""
         if is_image_failure(res.exit_code, res.stderr):

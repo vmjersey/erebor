@@ -85,7 +85,15 @@ class EmbeddingsConfig:
 class PodmanConfig:
     images: dict[str, str] = field(default_factory=dict)  # agent_type -> image
     run_flags: list[str] = field(default_factory=list)
-    timeout: int = 120  # container execution timeout in seconds
+    timeout: int = 120  # default container execution timeout in seconds
+    timeouts: dict[str, int] = field(default_factory=dict)  # easy|medium|hard -> timeout seconds
+
+    def timeout_for_difficulty(self, difficulty: str | None) -> int:
+        """Return container timeout (seconds) for a task's difficulty, falling back to `timeout`."""
+        override = self.timeouts.get(normalize_difficulty(difficulty), 0)
+        if override and int(override) > 0:
+            return int(override)
+        return max(1, int(self.timeout or 120))
 
 
 @dataclass
@@ -231,6 +239,7 @@ class AgentConfig:
     agent_types: list[AgentType] = field(default_factory=list)
     max_loop_iterations: int = 5
     max_tool_turns: int = 0  # 0 = auto max(3, max_loop_iterations * 3)
+    max_tool_turns_by_difficulty: dict[str, int] = field(default_factory=dict)  # easy|medium|hard -> max_tool_turns
     stream_transcript: bool = True
     tools: dict[str, ToolConfig] = field(default_factory=dict)  # name -> tool definition (builtin | http | mcp)
     daemon_endpoint: str = "http://127.0.0.1:8000/mcp"
@@ -244,6 +253,13 @@ class AgentConfig:
     def llm_for_difficulty(self, difficulty: str | None) -> LLMConfig:
         """Return the LLMConfig for a task's difficulty, falling back to the base `[llm]`."""
         return self.llm_by_difficulty.get(normalize_difficulty(difficulty), self.llm)
+
+    def max_tool_turns_for_difficulty(self, difficulty: str | None) -> int:
+        """Return the max tool turns cap for a task's difficulty, falling back to base `max_tool_turns` / auto."""
+        override = self.max_tool_turns_by_difficulty.get(normalize_difficulty(difficulty), 0)
+        if override and int(override) > 0:
+            return int(override)
+        return int(self.max_tool_turns or 0) or max(3, self.max_loop_iterations * 3)
 
 
 @dataclass
@@ -494,10 +510,29 @@ def parse_podman(raw: dict[str, Any]) -> PodmanConfig:
     defaults = PodmanConfig()
     raw_images = raw.get("images", {}) or {}
     images = {str(k).strip(): str(v).strip() for k, v in raw_images.items() if str(v or "").strip()}
+    timeouts: dict[str, int] = {}
+    base_timeout = defaults.timeout
+    raw_timeout = raw.get("timeout", defaults.timeout)
+    if isinstance(raw_timeout, dict):
+        if "default" in raw_timeout and raw_timeout["default"] is not None:
+            base_timeout = max(1, int(raw_timeout["default"]))
+        for diff in TASK_DIFFICULTIES:
+            if diff in raw_timeout and raw_timeout[diff] is not None and int(raw_timeout[diff]) > 0:
+                timeouts[diff] = int(raw_timeout[diff])
+    elif raw_timeout is not None:
+        base_timeout = max(1, int(raw_timeout))
+    raw_timeouts = raw.get("timeouts")
+    if isinstance(raw_timeouts, dict):
+        if "default" in raw_timeouts and raw_timeouts["default"] is not None:
+            base_timeout = max(1, int(raw_timeouts["default"]))
+        for diff in TASK_DIFFICULTIES:
+            if diff in raw_timeouts and raw_timeouts[diff] is not None and int(raw_timeouts[diff]) > 0:
+                timeouts[diff] = int(raw_timeouts[diff])
     return PodmanConfig(
         images=images,
         run_flags=[str(f).strip() for f in (raw.get("run_flags", []) or []) if str(f or "").strip()],
-        timeout=int(raw.get("timeout", defaults.timeout)),
+        timeout=base_timeout,
+        timeouts=timeouts,
     )
 
 
@@ -614,7 +649,17 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     cfg.agent_types = _parse_agent_types(data.get("agent_types", []), path)
 
     cfg.max_loop_iterations = int(data.get("max_loop_iterations", cfg.max_loop_iterations))
-    cfg.max_tool_turns = int(data.get("max_tool_turns", cfg.max_tool_turns))
+    raw_mtt = data.get("max_tool_turns", cfg.max_tool_turns)
+    if isinstance(raw_mtt, dict):
+        if "default" in raw_mtt and raw_mtt["default"] is not None:
+            cfg.max_tool_turns = int(raw_mtt["default"])
+        for diff in TASK_DIFFICULTIES:
+            if diff in raw_mtt and raw_mtt[diff] is not None:
+                val = int(raw_mtt[diff])
+                if val > 0:
+                    cfg.max_tool_turns_by_difficulty[diff] = val
+    else:
+        cfg.max_tool_turns = int(raw_mtt)
     cfg.stream_transcript = bool(data.get("stream_transcript", cfg.stream_transcript))
     cfg.tools = parse_tools(data.get("tools", {}) or {}, config_dir=_config_dir(path))
     cfg.daemon_endpoint = data.get("daemon_endpoint", cfg.daemon_endpoint)

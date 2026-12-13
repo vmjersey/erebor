@@ -1,6 +1,6 @@
 ---
 name: exact_theorem_verification
-description: "Verify theorem statements, constants, sign/polarity conventions, and citations verbatim using arxiv_search, fetch_arxiv, and query_graph instead of quoting from memory."
+description: "Verify published literature theorem statements, constants, sign/polarity conventions, and citations verbatim using arxiv_search, fetch_arxiv, and query_graph instead of quoting from memory. Load only when citing or auditing external papers with arXiv tools."
 ---
 
 SKILL: Exact Theorem & Citation Verification

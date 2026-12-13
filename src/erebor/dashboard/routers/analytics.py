@@ -171,19 +171,35 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             row["requeues"] += int(t.requeue_count or 0)
             row["cost"] += float(by_task_usage.get(t.id, {}).get("cost", 0.0))
 
+        task_attributed_cost = sum(d["cost"] for d in by_type.values())
+        orch_cost = max(0.0, float(total_cost) - task_attributed_cost)
+        if orch_cost > 1e-6:
+            by_type["orchestrator"] = {
+                "total": 0,
+                "verified": 0,
+                "first_pass": 0,
+                "failed": 0,
+                "requeues": 0,
+                "cost": orch_cost,
+            }
+
         max_type_cost = max((d["cost"] for d in by_type.values()), default=0.0) or 1.0
         type_rows_list: list[str] = []
-        for at, d in sorted(by_type.items(), key=lambda kv: (-kv[1]["total"], kv[0])):
+        for at, d in sorted(by_type.items(), key=lambda kv: (-kv[1]["total"], -kv[1]["cost"], kv[0])):
             fp_cell = (
                 f"<div class='sw-hbar-wrap'><span>{(100.0 * d['first_pass'] / d['verified']):.0f}%</span>"
                 f"<div class='sw-hbar'><div class='sw-hbar-fill ok' style='width:{100.0 * d['first_pass'] / d['verified']:.1f}%'></div></div></div>"
                 if d["verified"]
                 else "-"
             )
+            avg_rq_cell = f"{(d['requeues'] / d['total']):.2f}" if d["total"] else "-"
+            tot_cell = str(d["total"]) if d["total"] else "-"
+            ver_cell = str(d["verified"]) if d["total"] else "-"
+            fail_cell = str(d["failed"]) if d["total"] else "-"
             type_rows_list.append(
                 f"<tr><td>{_agent_chip(at) if at != '(unassigned)' else _escape(at)}</td>"
-                f"<td>{d['total']}</td><td>{d['verified']}</td><td>{d['failed']}</td>"
-                f"<td>{fp_cell}</td><td>{(d['requeues'] / d['total']):.2f}</td>"
+                f"<td>{tot_cell}</td><td>{ver_cell}</td><td>{fail_cell}</td>"
+                f"<td>{fp_cell}</td><td>{avg_rq_cell}</td>"
                 f"<td><div class='sw-hbar-wrap'><span>${d['cost']:.4f}</span>"
                 f"<div class='sw-hbar'><div class='sw-hbar-fill gold' style='width:{min(100.0, 100.0 * d['cost'] / max_type_cost):.1f}%'></div></div></div></td></tr>"
             )
@@ -320,7 +336,7 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
                 if d["cost"] > 0
             ]
             agent_chart_title = "Cost by Agent Type"
-            agent_center = (f"${tot_type_cost:.4f}", "attributed")
+            agent_center = (f"${tot_type_cost:.4f}", "total cost" if orch_cost > 1e-6 else "attributed")
         else:
             agent_slices = [
                 (

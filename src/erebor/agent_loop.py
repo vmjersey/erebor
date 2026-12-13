@@ -630,7 +630,7 @@ class AgentHarness:
         consecutive_empty = 0
         iters = 0
         tool_turns = 0
-        max_tool_turns = int(self.cfg.max_tool_turns or 0) or max(3, self.cfg.max_loop_iterations * 3)  # cap runaway tool loops
+        max_tool_turns = self.cfg.max_tool_turns_for_difficulty(task.get("difficulty"))  # per-difficulty tool loop cap
         eff_reasoning: str | None = None
         eff_max_tokens: int | None = None
 
@@ -923,6 +923,7 @@ class AgentHarness:
         tc = self.cfg.tools.get(name) or ToolConfig(name=name)
         ctx = ToolContext(
             agent_type=task.get("required_agent_type"),
+            difficulty=task.get("difficulty"),
             workdir=self._current_workdir or self.workdir,
             parent_workdirs=self._current_parent_workdirs,
             runner=self.podman,
@@ -1099,16 +1100,33 @@ class AgentHarness:
         d_images = {str(k).strip(): str(v).strip() for k, v in (daemon_podman.get("images") or {}).items() if str(v or "").strip()}
         d_flags = [str(f).strip() for f in (daemon_podman.get("run_flags") or []) if str(f or "").strip()]
         d_timeout = int(daemon_podman.get("timeout") or 120)
+        d_timeouts = {
+            normalize_difficulty(str(k)): int(v)
+            for k, v in (daemon_podman.get("timeouts") or {}).items()
+            if v is not None and int(v) > 0
+        }
         local_images = {str(k).strip(): str(v).strip() for k, v in (self.cfg.podman.images or {}).items() if str(v or "").strip()}
+        local_timeouts = {
+            normalize_difficulty(str(k)): int(v)
+            for k, v in (getattr(self.cfg.podman, "timeouts", {}) or {}).items()
+            if v is not None and int(v) > 0
+        }
         merged_images = {**d_images, **local_images}
         merged_flags = list(self.cfg.podman.run_flags) if self.cfg.podman.run_flags else list(d_flags)
         merged_timeout = self.cfg.podman.timeout if self.cfg.podman.timeout != 120 else d_timeout
+        merged_timeouts = {**d_timeouts, **local_timeouts}
         if (
             merged_images != self.cfg.podman.images
             or merged_flags != self.cfg.podman.run_flags
             or merged_timeout != self.cfg.podman.timeout
+            or merged_timeouts != (getattr(self.cfg.podman, "timeouts", {}) or {})
         ):
-            self.cfg.podman = PodmanConfig(images=merged_images, run_flags=merged_flags, timeout=merged_timeout)
+            self.cfg.podman = PodmanConfig(
+                images=merged_images,
+                run_flags=merged_flags,
+                timeout=merged_timeout,
+                timeouts=merged_timeouts,
+            )
             self.podman = PodmanRunner(self.cfg.podman)
 
     async def run_forever(self) -> None:

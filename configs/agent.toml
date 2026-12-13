@@ -4,7 +4,6 @@
 # ============================================================================
 
 max_loop_iterations = 10
-max_tool_turns = 30     # 0 = auto (max_loop_iterations * 3)
 stream_transcript = true
 daemon_endpoint = "http://127.0.0.1:8000/mcp"
 # daemon_api_key = ""   # optional API key matching [mcp].api_key in erebor.toml (or set EREBOR_MCP_API_KEY)
@@ -37,6 +36,14 @@ reasoning_effort = "medium"  # optional: "low" | "medium" | "high" (caps reasoni
 #
 # [llm.hard]
 # model = "gpt-4o"
+
+# Per-difficulty max_tool_turns caps (0 = auto: max_loop_iterations * 3).
+# Any omitted difficulty inherits `default`.
+[max_tool_turns]
+default = 30
+easy = 15
+medium = 30
+hard = 60
 
 # (Per-model [pricing.*], [[agent_types]], [prompts], and [skills] are configured in
 # erebor.toml / orchestrator.toml and synced automatically from the daemon.)

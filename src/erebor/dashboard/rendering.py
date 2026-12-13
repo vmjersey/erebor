@@ -38,6 +38,7 @@ AGENT_TYPE_COLORS: dict[str, str] = {
     "extraction": "#06b6d4",
     "editor": "#ec4899",
     "synthesis": "#6366f1",
+    "orchestrator": "#d97706",
 }
 
 KG_KIND_COLORS: dict[str, str] = {
@@ -637,11 +638,11 @@ def _base_html(current: str = "queue") -> str:
       .chip-research{{border-color:#38bdf8; color:#0284c7}} .chip-planner{{border-color:#a855f7; color:#7e22ce}}
       .chip-code{{border-color:#10b981; color:#047857}} .chip-reviewer{{border-color:#f59e0b; color:#b45309}}
       .chip-extraction{{border-color:#06b6d4; color:#0e7490}} .chip-editor{{border-color:#ec4899; color:#be185d}}
-      .chip-synthesis{{border-color:#6366f1; color:#4338ca}}
+      .chip-synthesis{{border-color:#6366f1; color:#4338ca}} .chip-orchestrator{{border-color:#d97706; color:#b45309}}
       html[data-theme="dark"] .chip-research{{color:#38bdf8}} html[data-theme="dark"] .chip-planner{{color:#c084fc}}
       html[data-theme="dark"] .chip-code{{color:#34d399}} html[data-theme="dark"] .chip-reviewer{{color:#fbbf24}}
       html[data-theme="dark"] .chip-extraction{{color:#22d3ee}} html[data-theme="dark"] .chip-editor{{color:#f472b6}}
-      html[data-theme="dark"] .chip-synthesis{{color:#818cf8}}
+      html[data-theme="dark"] .chip-synthesis{{color:#818cf8}} html[data-theme="dark"] .chip-orchestrator{{color:#fbbf24}}
       .sw-stat-value.warn{{color:var(--warn)}}
       .sw-stat-pct{{font-size:.76rem; font-weight:500; color:var(--muted); margin-left:.2rem}}
       .sw-form{{display:inline}}

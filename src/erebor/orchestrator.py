@@ -89,6 +89,7 @@ class Orchestrator:
         self._seen_completed: set[int] = set()
         self._seen_proposed: set[int] = set()
         self._given_up: set[int] = set()
+        self._rewriting_tasks: set[int] = set()
         self._in_flight_verifications: dict[int, asyncio.Task[None]] = {}
         self._decomposed_question = ""
         self.question = ""
@@ -536,6 +537,9 @@ class Orchestrator:
         n = int(t.get("requeue_count", 0) or 0)
         max_requeues = self._max_requeues()
         if max_requeues and n >= max_requeues:
+            # Mark given_up synchronously BEFORE fail_task so the main poll loop's
+            # _handle_failed_tasks() cannot race and spawn a duplicate rewrite wave.
+            self._given_up.add(t["id"])
             await c.tool("fail_task", task_id=t["id"])
             await c.tool("add_verdict", task_id=t["id"], decision="failed", note=f"failed verification {n + 1} times (max {max_requeues} requeues); gave up: {note}")
             await self._act(c, t["id"], "verify", f"gave up after {n} requeues (max {max_requeues}); replacing task", note)
@@ -1371,24 +1375,36 @@ class Orchestrator:
         Bounded by max_followup_depth: a rewrite is only spawned while the task is under
         the depth cap, so the rewrite chain cannot loop forever.
         """
-        depth = int(t.get("followup_depth", 0) or 0)
-        max_depth = int(self.cfg.max_followup_depth or 0)
-        if max_depth and depth >= max_depth:
-            console(f"rewrite skipped for #{t['id']} (follow-up depth {depth} >= {max_depth})")
-            log.warning("rewrite skipped for task %s at follow-up depth %s", t["id"], depth)
+        tid = int(t["id"])
+        if tid in self._rewriting_tasks:
+            log.info("rewrite already in progress for task %s; skipping duplicate", tid)
             return
+        self._given_up.add(tid)
+        self._rewriting_tasks.add(tid)
+        try:
+            depth = int(t.get("followup_depth", 0) or 0)
+            max_depth = int(self.cfg.max_followup_depth or 0)
+            if max_depth and depth >= max_depth:
+                console(f"rewrite skipped for #{tid} (follow-up depth {depth} >= {max_depth})")
+                log.warning("rewrite skipped for task %s at follow-up depth %s", tid, depth)
+                return
 
-        t = await self._full(c, t["id"]) or t  # full description for the rewrite prompt
-        reasons = await self._failure_reasons(c, t["id"])
-        items = self._rewrite_task(t, reasons)
-        if inspect.isawaitable(items):
-            items = await items
-        if not items:
-            items = self._fallback_rewrite(t, reasons)
-        if not items:
-            return
-        await self._create_rewrites(c, t, items)
-        console(f"rewrote failed task #{t['id']} into {len(items)} replacement task(s)")
+            t = await self._full(c, tid) or t  # full description for the rewrite prompt
+            if t.get("followups"):
+                log.info("task %s already has follow-up replacements; skipping duplicate rewrite", tid)
+                return
+            reasons = await self._failure_reasons(c, tid)
+            items = self._rewrite_task(t, reasons)
+            if inspect.isawaitable(items):
+                items = await items
+            if not items:
+                items = self._fallback_rewrite(t, reasons)
+            if not items:
+                return
+            await self._create_rewrites(c, t, items)
+            console(f"rewrote failed task #{tid} into {len(items)} replacement task(s)")
+        finally:
+            self._rewriting_tasks.discard(tid)
 
     async def _failure_reasons(self, c: EreborClient, task_id: int) -> list[str]:
         try:
