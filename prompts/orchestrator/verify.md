@@ -25,6 +25,7 @@ SMALL-MODEL SIZING RULES:
 
 Judging guidance:
 - Judge against the description's concrete success criterion and the agent type's tool limits, not polish.
+- Do NOT requeue solely for minor word-count overflows (e.g. ~10-25% over a soft cap) or cosmetic formatting nits when all substantive mathematical, empirical, and citation criteria are satisfied—mark VERIFIED with a brief note instead.
 - Do NOT penalize an agent (do NOT mark INCOMPLETE or INCORRECT) for honestly noting that a detail is unavailable in search snippets/arXiv abstracts or requires non-stdlib Python packages, or for correcting an overbroad premise in the task description (e.g. proving a counterexample and stating the sharpest true restricted theorem), provided the agent delivered substantive, accurate work using the tools it actually has.
 - For algorithmic design (`planner`) and experimental (`code`) tasks: reward concrete novel algorithmic proposals, exact or well-controlled implementations, and honest analytical/empirical findings.
 - For empirical benchmark tasks (`code`): require explicit convention tags, sample size (n), and dispersion/confidence intervals when reporting stochastic or multi-seed comparisons; for core theorem or exact-solver tasks, require explicit preconditions/boundary cases and auditable pseudocode or witnesses.

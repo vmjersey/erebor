@@ -737,6 +737,19 @@ class TaskStore:
             usage_rows = self._conn.execute(
                 "SELECT task_id, model, tokens_in, tokens_out, cost FROM task_usage"
             ).fetchall()
+            skill_rows = self._conn.execute(
+                "SELECT task_id, detail, message FROM task_activity WHERE stage='skill'"
+            ).fetchall()
+
+        skills_by_task: dict[int, set[str]] = {}
+        for r in skill_rows:
+            name = str(r["detail"] or "").strip()
+            if not name:
+                m = re.search(r"loaded skill '([^']+)'", str(r["message"] or ""))
+                if m:
+                    name = m.group(1).strip()
+            if name:
+                skills_by_task.setdefault(int(r["task_id"]), set()).add(name)
 
         claim_model: dict[int, str] = {}
         for r in claim_rows:
@@ -765,9 +778,23 @@ class TaskStore:
                 continue
             entry = stats.setdefault(
                 mdl,
-                {"model": mdl, "verified": 0, "first_pass": 0, "failed": 0, "total": 0, "cost": 0.0},
+                {
+                    "model": mdl,
+                    "verified": 0,
+                    "first_pass": 0,
+                    "failed": 0,
+                    "total": 0,
+                    "cost": 0.0,
+                    "skill_tasks": 0,
+                    "multi_skill_tasks": 0,
+                },
             )
             entry["total"] += 1
+            n_skills = len(skills_by_task.get(tid, ()))
+            if n_skills >= 1:
+                entry["skill_tasks"] += 1
+            if n_skills >= 2:
+                entry["multi_skill_tasks"] += 1
             st = str(t["state"] or "")
             if st == "verified":
                 entry["verified"] += 1

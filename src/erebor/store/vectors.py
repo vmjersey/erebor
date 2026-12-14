@@ -51,12 +51,13 @@ class VectorStore:
         chunk_chars: int = DEFAULT_CHUNK_CHARS,
         chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
         max_distance: float | None = DEFAULT_MAX_DISTANCE,
+        budget: Any = None,
     ) -> None:
         self._lock = threading.RLock()
         self._client = chromadb.PersistentClient(path=str(path))
         self._col = self._client.get_or_create_collection("task_context", metadata={"hnsw:space": "cosine"})
         self._emb = embeddings
-        self._ef = embedder or (embeddings_client(embeddings) if embeddings else None)
+        self._ef = embedder or (embeddings_client(embeddings, budget=budget) if embeddings else None)
         self.chunk_chars = int(chunk_chars)
         self.chunk_overlap = int(chunk_overlap)
         self.max_distance = max_distance

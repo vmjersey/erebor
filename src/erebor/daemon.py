@@ -23,13 +23,6 @@ class Daemon:
         setup_logging(cfg.logging.file, cfg.logging.level)
         self.audit = AuditLog(cfg.logging.audit_path)
         self.store = TaskStore(cfg.sqlite_path, audit=self.audit)
-        self.vectors = VectorStore(
-            cfg.vector_db_path,
-            cfg.embeddings if cfg.embeddings.api_key else None,
-            chunk_chars=cfg.vector_chunk_chars,
-            chunk_overlap=cfg.vector_chunk_overlap,
-            max_distance=cfg.vector_max_distance,
-        )
         # Persist usage/cost in the store's counters so they survive a daemon restart.
         saved = self.store.get_counters()
         self.budget = Budget(caps=cfg.budget, pricing=cfg.pricing)
@@ -44,6 +37,14 @@ class Daemon:
             )
 
         self.budget.on_record = lambda inp, out, cost, model: self.store.record_global_usage(inp, out, cost, model)
+        self.vectors = VectorStore(
+            cfg.vector_db_path,
+            cfg.embeddings if cfg.embeddings.api_key else None,
+            chunk_chars=cfg.vector_chunk_chars,
+            chunk_overlap=cfg.vector_chunk_overlap,
+            max_distance=cfg.vector_max_distance,
+            budget=self.budget,
+        )
         self.llm = LLMClient(cfg.llm, self.budget) if cfg.llm.api_key else None
         self.server = EreborServer(
             self.store, self.vectors, self.budget,

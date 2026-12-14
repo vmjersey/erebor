@@ -245,10 +245,18 @@ def _usage_from_obj(usage_obj: Any) -> tuple[int, int, float | None] | None:
     try:
         inp = int(getattr(usage_obj, "prompt_tokens", 0) or 0)
         out = int(getattr(usage_obj, "completion_tokens", 0) or 0)
+        if inp == 0 and out == 0:
+            inp = int(getattr(usage_obj, "total_tokens", 0) or 0)
     except (TypeError, ValueError):
         return None
     cost: float | None = None
     raw_cost = getattr(usage_obj, "total_cost", None)
+    if raw_cost is None:
+        raw_cost = getattr(usage_obj, "cost", None)
+    if raw_cost is None:
+        extra = getattr(usage_obj, "model_extra", None)
+        if isinstance(extra, dict):
+            raw_cost = extra.get("total_cost") if extra.get("total_cost") is not None else extra.get("cost")
     if raw_cost is not None:
         try:
             cost = float(raw_cost)
@@ -645,7 +653,7 @@ class LLMClient:
         return full
 
 
-def embeddings_client(config: EmbeddingsConfig):
+def embeddings_client(config: EmbeddingsConfig, budget: Budget | None = None):
     """Return an object exposing embed_query(text)->list[float] (OpenAI compat)."""
     client = _build_openai_client(
         api_key=config.api_key,
@@ -656,15 +664,24 @@ def embeddings_client(config: EmbeddingsConfig):
     )
     model = config.model_name
 
+    def _record_usage(resp: Any) -> None:
+        if budget is None:
+            return
+        inp, out, cost = _extract_usage(resp, model)
+        if inp > 0 or out > 0 or (cost is not None and cost > 0):
+            budget.record(inp, out, cost, model)
+
     class _Embed:
         def embed_query(self, text: str) -> list[float]:
             resp = client.embeddings.create(model=model, input=[text])
+            _record_usage(resp)
             return list(resp.data[0].embedding)
 
         def embed_documents(self, texts: list[str]) -> list[list[float]]:
             if not texts:
                 return []
             resp = client.embeddings.create(model=model, input=list(texts))
+            _record_usage(resp)
             ordered = sorted(resp.data, key=lambda d: getattr(d, "index", 0))
             return [list(d.embedding) for d in ordered]
 

@@ -504,12 +504,28 @@ def parse_llm(raw: dict[str, Any], *, config_dir: Path | None = None) -> LLMConf
     )
 
 
+def validate_podman_image(image: str, *, key: str = "") -> str:
+    """Strip outer whitespace and reject container image references containing internal whitespace."""
+    cleaned = str(image or "").strip()
+    if cleaned and any(ch.isspace() for ch in cleaned):
+        label = f" for {key!r}" if key else ""
+        raise ValueError(
+            f"Invalid [podman.images] reference{label}: {image!r} contains whitespace."
+        )
+    return cleaned
+
+
 def parse_podman(raw: dict[str, Any]) -> PodmanConfig:
     if not isinstance(raw, dict):
         return PodmanConfig()
     defaults = PodmanConfig()
     raw_images = raw.get("images", {}) or {}
-    images = {str(k).strip(): str(v).strip() for k, v in raw_images.items() if str(v or "").strip()}
+    images: dict[str, str] = {}
+    for k, v in raw_images.items():
+        k_clean = str(k).strip()
+        v_clean = validate_podman_image(str(v or ""), key=k_clean)
+        if k_clean and v_clean:
+            images[k_clean] = v_clean
     timeouts: dict[str, int] = {}
     base_timeout = defaults.timeout
     raw_timeout = raw.get("timeout", defaults.timeout)

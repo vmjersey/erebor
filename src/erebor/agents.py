@@ -47,8 +47,10 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "function": {
             "name": "load_skill",
             "description": (
-                "Load the full instructions for an on-demand skill listed in AVAILABLE ON-DEMAND SKILLS. "
-                "Call this when a task matches a skill's domain or checklist."
+                "Load the full instructions and verification gates for an on-demand skill listed in "
+                "AVAILABLE ON-DEMAND SKILLS. Call this on your first turn (in parallel if multiple skills "
+                "apply) before writing code, running benchmarks, or proving theorems whenever a task matches "
+                "a skill's scope."
             ),
             "parameters": {
                 "type": "object",

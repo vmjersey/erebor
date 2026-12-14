@@ -448,6 +448,24 @@ def test_podman_timeouts_by_difficulty(tmp_path):
     assert cfg.podman.timeout_for_difficulty("hard") == 420
 
 
+def test_podman_image_validation_strips_outer_and_rejects_internal_whitespace(tmp_path):
+    p_ok = tmp_path / "ok.toml"
+    p_ok.write_text(
+        '[podman.images]\n'
+        'default = "  localhost/erebor-sandbox:latest  "\n'
+    )
+    cfg = load_erebor_config(p_ok)
+    assert cfg.podman.images["default"] == "localhost/erebor-sandbox:latest"
+
+    p_bad = tmp_path / "bad.toml"
+    p_bad.write_text(
+        '[podman.images]\n'
+        'code = "localhost/erebor sandbox:latest"\n'
+    )
+    with pytest.raises(ValueError, match="contains whitespace"):
+        load_erebor_config(p_bad)
+
+
 
 
 

@@ -84,6 +84,9 @@ VERIFY_SYSTEM = (
     + AGENT_CAPABILITIES
     + "\n\nJudging guidance:\n"
     "- Judge against the description's concrete success criterion and the agent type's tool limits, not polish.\n"
+    "- Do NOT requeue solely for minor word-count overflows (e.g. ~10-25% over a soft cap) or cosmetic "
+    "formatting nits when all substantive mathematical, empirical, and citation criteria are satisfied—"
+    "mark VERIFIED with a brief note instead.\n"
     "- Do NOT penalize an agent (do NOT mark INCOMPLETE or INCORRECT) for honestly noting that a "
     "detail is unavailable in search snippets/arXiv abstracts or requires non-stdlib Python packages, "
     "or for correcting an overbroad premise in the task description (e.g. proving a counterexample and "

@@ -334,5 +334,49 @@ def test_request_kwargs_trims_messages_to_max_input_tokens():
     assert kw_unlim["messages"] is msgs
 
 
+def test_embeddings_client_records_usage_and_cost_to_budget(monkeypatch):
+    from types import SimpleNamespace
+    from erebor import llm as llm_mod
+    from erebor.config import EmbeddingsConfig
+
+    recorded: list[tuple[int, int, float, str]] = []
+    budget = Budget(pricing={"openai/text-embedding-3-small": (0.02, 0.0)})
+    budget.on_record = lambda inp, out, cost, model: recorded.append((inp, out, cost, model))
+
+    class FakeEmbEndpoint:
+        def create(self, model, input):  # noqa: A002
+            if len(input) == 1:
+                # OpenRouter-style usage with cost in model_extra
+                usage = SimpleNamespace(prompt_tokens=100, total_tokens=100, model_extra={"cost": 0.0005})
+                data = [SimpleNamespace(index=0, embedding=[0.1, 0.2])]
+            else:
+                # OpenAI-style usage with total_tokens only -> priced via Budget.pricing
+                usage = SimpleNamespace(prompt_tokens=0, total_tokens=500)
+                data = [
+                    SimpleNamespace(index=1, embedding=[0.3, 0.4]),
+                    SimpleNamespace(index=0, embedding=[0.5, 0.6]),
+                ]
+            return SimpleNamespace(data=data, usage=usage)
+
+    fake_openai = SimpleNamespace(embeddings=FakeEmbEndpoint())
+    monkeypatch.setattr(llm_mod, "_build_openai_client", lambda **kw: fake_openai)
+
+    emb = llm_mod.embeddings_client(
+        EmbeddingsConfig(api_key="k", model_name="openai/text-embedding-3-small"),
+        budget=budget,
+    )
+    vec = emb.embed_query("hello")
+    assert vec == [0.1, 0.2]
+    vecs = emb.embed_documents(["a", "b"])
+    assert vecs == [[0.5, 0.6], [0.3, 0.4]]
+
+    assert budget.tokens_in == 600
+    assert budget.tokens_out == 0
+    assert "openai/text-embedding-3-small" in budget.by_model
+    # 0.0005 (direct) + 500/1e6 * 0.02 (pricing fallback) = 0.00051
+    assert abs(budget.cost - 0.00051) < 1e-9
+    assert len(recorded) == 2
+
+
 
 

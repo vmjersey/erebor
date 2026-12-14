@@ -1130,6 +1130,39 @@ def test_analytics_tasks_solved_by_model_card(client):
     assert "50%" in r.text  # each solved 1 of 2 verified tasks
 
 
+def test_analytics_skill_adoption_breakdown(client):
+    tc, store = client
+    t1 = store.add_task("T1", "d1", "planner", 10, "verified", "o", difficulty="medium")
+    t2 = store.add_task("T2", "d2", "code", 10, "verified", "o", difficulty="hard")
+    t3 = store.add_task("T3", "d3", "code", 10, "verified", "o", difficulty="hard")
+
+    store.record_task_usage(t1.id, "hy4-flash", 500, 200, 0.01)
+    store.record_task_usage(t2.id, "glm-flash", 600, 250, 0.02)
+    store.record_task_usage(t3.id, "glm-flash", 700, 300, 0.02)
+
+    # t1 loads 2 distinct skills; t2 loads 1 skill; t3 loads 0 skills
+    store.add_activity(t1.id, "skill", "loaded skill 'math-verifier' (400 chars)", detail="math-verifier")
+    store.add_activity(t1.id, "skill", "loaded skill 'algorithm-designer' (500 chars)", detail="algorithm-designer")
+    store.add_activity(t2.id, "skill", "loaded skill 'experiment-runner' (450 chars)", detail="experiment-runner")
+
+    stats = {s["model"]: s for s in store.get_model_task_stats()}
+    assert stats["hy4-flash"]["skill_tasks"] == 1
+    assert stats["hy4-flash"]["multi_skill_tasks"] == 1
+    assert stats["glm-flash"]["skill_tasks"] == 1
+    assert stats["glm-flash"]["multi_skill_tasks"] == 0
+
+    r = tc.get("/analytics")
+    assert r.status_code == 200
+    assert "On-Demand Skill Adoption" in r.text
+    assert "<b>2 / 3</b> tasks (66.7%) loaded &ge;1 skill" in r.text
+    assert "<b>1</b> tasks (33.3%) loaded 2+ distinct skills" in r.text
+    assert "<h4>By Model</h4>" in r.text
+    assert "<h4>By Difficulty</h4>" in r.text
+    assert "<h4>By Agent Type</h4>" in r.text
+    assert "100.0%" in r.text  # hy4-flash & medium & planner
+    assert "50.0%" in r.text   # glm-flash & hard & code
+
+
 def test_create_paper_custom_max_turns_override(tmp_path, monkeypatch):
     store = TaskStore(tmp_path / "mt.db")
     vectors = VectorStore(tmp_path / "vs")

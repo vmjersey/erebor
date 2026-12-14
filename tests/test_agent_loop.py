@@ -992,6 +992,173 @@ def test_llm_connection_error_auto_pauses_polls_and_auto_resumes(tmp_path):
         h.shutdown()
 
 
+def test_podman_preflight_and_recovery_auto_pause(tmp_path):
+    from erebor.config import PodmanConfig
+    from erebor.podman_runner import PodmanImageError
+    from erebor.store.db import TaskStore
+
+    store = TaskStore(tmp_path / "podman_rec.db")
+    store.start_run("Podman preflight test")
+    cfg = AgentConfig(
+        daemon_endpoint="http://127.0.0.1:8000/mcp",
+        podman=PodmanConfig(images={"default": "localhost/erebor-sandbox:latest"}),
+    )
+    h = AgentHarness(cfg, name="agent-podman", workdir=str(tmp_path))
+
+    check_outcomes = iter([
+        PodmanImageError("image missing", exit_code=125, image="localhost/erebor-sandbox:latest"),
+        PodmanImageError("still missing", exit_code=125, image="localhost/erebor-sandbox:latest"),
+        None,
+    ])
+
+    def _fake_check_image(agent_type=None):
+        res = next(check_outcomes)
+        if isinstance(res, Exception):
+            raise res
+
+    h.podman.check_image = _fake_check_image  # type: ignore[method-assign]
+
+    class StoreBackedClient(_FakeClient):
+        async def tool(self, name: str, **kwargs: object) -> str:
+            self.calls.append((name, kwargs))
+            if name == "pause_run":
+                paused, rs = store.pause_run(auto=bool(kwargs.get("auto")), reason=str(kwargs.get("reason") or ""))
+                return json.dumps({"ok": True, "paused": paused, "auto_paused": rs.auto_paused, "status": rs.status})
+            if name == "resume_run":
+                resumed, rs = store.resume_or_start_run(auto_only=bool(kwargs.get("auto_only")))
+                return json.dumps({"ok": True, "resumed": resumed, "status": rs.status})
+            return await super().tool(name, **kwargs)
+
+        async def resource(self, uri: str) -> str:
+            if uri == "erebor://run":
+                rs = store.get_run()
+                return json.dumps({"status": rs.status, "auto_paused": rs.auto_paused, "pause_reason": rs.pause_reason})
+            return "{}"
+
+    client = StoreBackedClient()
+    try:
+        # Startup preflight fails -> auto-pauses run immediately
+        asyncio.run(h._preflight_podman_images(client))  # type: ignore[arg-type]
+        rs = store.get_run()
+        assert rs.status == "paused"
+        assert rs.auto_paused is True
+        assert "preflight" in rs.pause_reason.lower()
+
+        # Probe 1: still missing -> stays paused (returns True to keep waiting)
+        h._podman_next_probe_at = 0.0
+        assert asyncio.run(h._maybe_poll_podman_recovery(client)) is True  # type: ignore[arg-type]
+        assert store.get_run().status == "paused"
+
+        # Probe 2: image built/available -> auto-resumes run and clears pause state
+        h._podman_next_probe_at = 0.0
+        assert asyncio.run(h._maybe_poll_podman_recovery(client)) is False  # type: ignore[arg-type]
+        rs2 = store.get_run()
+        assert rs2.status == "running"
+        assert rs2.auto_paused is False
+        assert h._paused_podman_agent_type is None
+    finally:
+        h.shutdown()
+
+
+def test_requeued_code_task_auto_injects_root_cause_debugger(tmp_path):
+    from erebor.config import AgentType
+
+    code_type = AgentType(
+        id="code",
+        name="Code",
+        description="Code agent",
+        system_prompt="Code role.",
+        tools=["read", "write", "execute"],
+        skills=["code_rigor_check"],
+        available_skills=[
+            {
+                "name": "root-cause-debugger",
+                "description": "Isolate root cause before editing.",
+                "content": "DEBUG MANDATE: isolate the exact failing line before patching.",
+            }
+        ],
+    )
+    cfg = AgentConfig(daemon_endpoint="http://127.0.0.1:8000/mcp", agent_types=[code_type])
+    h = AgentHarness(cfg, name="agent-dbg", workdir=str(tmp_path))
+    try:
+        # Fresh attempt (requeue_count=0): remains on-demand, not eagerly injected
+        msgs0, _ = h._build_initial_messages(
+            {"title": "T", "description": "D", "required_agent_type": "code", "requeue_count": 0},
+            context=[],
+        )
+        assert "AUTO-INJECTED RETRY SKILL" not in msgs0[0]["content"]
+        assert "root-cause-debugger" in h._current_on_demand_skills
+
+        # Requeued attempt (requeue_count=1): eagerly injected into system prompt
+        msgs1, _ = h._build_initial_messages(
+            {"title": "T", "description": "D", "required_agent_type": "code", "requeue_count": 1},
+            context=[],
+        )
+        assert "AUTO-INJECTED RETRY SKILL (root-cause-debugger)" in msgs1[0]["content"]
+        assert "DEBUG MANDATE: isolate the exact failing line before patching." in msgs1[0]["content"]
+        assert "root-cause-debugger" not in h._current_on_demand_skills
+    finally:
+        h.shutdown()
+
+
+def test_raw_tool_call_leakage_and_short_result_trigger_recovery(tmp_path):
+    from erebor.config import AgentType, LLMConfig
+    from erebor.llm import ChatResult
+
+    atype = AgentType(
+        id="research",
+        name="Research",
+        description="Research",
+        system_prompt="Research role.",
+        tools=["read"],
+    )
+    cfg = AgentConfig(
+        daemon_endpoint="http://127.0.0.1:8000/mcp",
+        llm=LLMConfig(api_key="sk-test", model="test-model"),
+        agent_types=[atype],
+    )
+    h = AgentHarness(cfg, name="agent-raw", workdir=str(tmp_path))
+
+    # Turn 1: raw <tool_call> markup in plain text -> nudged
+    # Turn 2: too-short 12-char stub ("All done ok.") -> completion gate YES -> falls through to AGENT_FINALIZE_PROMPT
+    tool_turns = iter([
+        ChatResult(content="<tool_call>read<arg_key>path</arg_key></tool_call>", tool_calls=[]),
+        ChatResult(content="All done ok.", tool_calls=[]),
+    ])
+    chat_turns = iter([
+        "YES",
+        "Complete synthesized final deliverable with all required evidence, equations, and verification details exceeding eighty characters.",
+    ])
+
+    class FakeLLM:
+        config = cfg.llm
+        last_finish_reason = "stop"
+        last_from_reasoning = False
+
+        def chat_tools(self, messages, tools, **kw):
+            return next(tool_turns)
+
+        def chat(self, messages, **kw):
+            return next(chat_turns)
+
+    h.llm = FakeLLM()  # type: ignore[assignment]
+    client = _FakeClient()
+    try:
+        out = asyncio.run(
+            h._work(
+                client,  # type: ignore[arg-type]
+                {"id": 1, "title": "T", "description": "D", "required_agent_type": "research", "difficulty": "medium"},
+                1,
+                context=[],
+                resume="",
+            )
+        )
+        assert "<tool_call>" not in out
+        assert "Complete synthesized final deliverable" in out
+    finally:
+        h.shutdown()
+
+
 
 
 

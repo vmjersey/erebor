@@ -145,6 +145,9 @@ class AgentHarness:
         self._agent_id: int | None = None
         self._llm_error_streak: int = 0
         self._llm_backoff_until: float = 0.0
+        self._paused_podman_agent_type: str | None = None
+        self._podman_probe_interval: float = 30.0
+        self._podman_next_probe_at: float = 0.0
 
     def _persist_agent_id(self, agent_id: int | None) -> None:
         """Record the daemon-assigned numeric id alongside the uid in the identity file."""
@@ -428,10 +431,22 @@ class AgentHarness:
                 self._llm_error_streak += 1
                 backoff = min(120.0, 10.0 * (2 ** (self._llm_error_streak - 1)))
                 self._llm_backoff_until = time.time() + backoff
-                console(
-                    f"erebor-agent {self.name}: PODMAN INFRA/IMAGE ERROR on #{tid} — "
-                    f"releasing task (not marking failed) and backing off {backoff:.0f}s: {exc}"
-                )
+                if exc.is_image_error:
+                    try:
+                        await c.tool("pause_run", reason=f"Podman image error: {exc}"[:240], auto=True)
+                    except Exception as pause_exc:  # noqa: BLE001
+                        log.debug("pause_run after PodmanImageError failed: %s", pause_exc)
+                    self._paused_podman_agent_type = str(task.get("required_agent_type") or "default")
+                    self._podman_next_probe_at = time.time() + self._podman_probe_interval
+                    console(
+                        f"erebor-agent {self.name}: PODMAN IMAGE ERROR on #{tid} — "
+                        f"releasing task, auto-pausing run, and polling every 30s to auto-resume: {exc}"
+                    )
+                else:
+                    console(
+                        f"erebor-agent {self.name}: PODMAN INFRA ERROR on #{tid} — "
+                        f"releasing task (not marking failed) and backing off {backoff:.0f}s: {exc}"
+                    )
                 log.warning(
                     "agent %s hit podman infra/image error on task %s (releasing, backoff=%.0fs): %s",
                     self.name,
@@ -478,6 +493,16 @@ class AgentHarness:
             disabled_skills=disabled,
             scan_local=False,
         )
+        retry_skill_block = ""
+        if (
+            (task.get("required_agent_type") or "") == "code"
+            and int(task.get("requeue_count") or 0) >= 1
+            and "root-cause-debugger" in self._current_on_demand_skills
+        ):
+            rcd = self._current_on_demand_skills.pop("root-cause-debugger")
+            rcd_body = str(rcd.get("content") or "").strip()
+            if rcd_body:
+                retry_skill_block = f"AUTO-INJECTED RETRY SKILL (root-cause-debugger)\n{rcd_body}"
         from .config import AgentPromptsConfig
 
         system = compose_agent_system_prompt(
@@ -487,6 +512,8 @@ class AgentHarness:
             base_dir=self.cfg.config_dir or self.workdir,
             on_demand_catalog=self._current_on_demand_skills,
         )
+        if retry_skill_block:
+            system = f"{system}\n\n{retry_skill_block}"
         atype_id = task.get("required_agent_type") or (atype_cfg.id if atype_cfg else None)
         atype_tools = list(getattr(atype_cfg, "tools", None) or []) if atype_cfg is not None else []
         referenced_servers = {
@@ -589,6 +616,68 @@ class AgentHarness:
         )
         return True
 
+    async def _preflight_podman_images(self, c: EreborClient) -> None:
+        """Verify explicitly configured Podman images exist locally at startup; auto-pause if missing."""
+        images = getattr(self.cfg.podman, "images", None) or {}
+        if not images:
+            return
+        checked: set[str] = set()
+        for atype, img in images.items():
+            img_clean = str(img or "").strip()
+            if not img_clean or img_clean in checked:
+                continue
+            checked.add(img_clean)
+            try:
+                await asyncio.to_thread(self.podman.check_image, atype)
+                console(f"erebor-agent {self.name}: Podman image verified ({atype}={img_clean})")
+            except PodmanError as exc:
+                console(
+                    f"erebor-agent {self.name}: PODMAN PREFLIGHT FAILED ({atype}={img_clean}) — "
+                    f"auto-pausing run and polling every 30s until image is available: {exc}"
+                )
+                log.error("agent %s podman preflight failed (%s=%s): %s", self.name, atype, img_clean, exc)
+                try:
+                    await c.tool("pause_run", reason=f"Podman image preflight failed: {exc}"[:240], auto=True)
+                except Exception as pause_exc:  # noqa: BLE001
+                    log.debug("pause_run after podman preflight failure failed: %s", pause_exc)
+                self._paused_podman_agent_type = atype
+                self._podman_next_probe_at = time.time() + self._podman_probe_interval
+                return
+
+    async def _maybe_poll_podman_recovery(self, c: EreborClient) -> bool:
+        """While auto-paused after a PodmanImageError, periodically re-check the image and auto-resume."""
+        atype = getattr(self, "_paused_podman_agent_type", None)
+        if atype is None:
+            return False
+        now = time.time()
+        if now < getattr(self, "_podman_next_probe_at", 0.0):
+            return True
+        try:
+            run = _loads(await c.resource("erebor://run")) or {}
+        except Exception:  # noqa: BLE001
+            self._podman_next_probe_at = now + self._podman_probe_interval
+            return True
+        if run.get("status") != "paused" or not run.get("auto_paused"):
+            self._paused_podman_agent_type = None
+            return False
+        try:
+            await asyncio.to_thread(self.podman.check_image, atype)
+        except PodmanError as exc:
+            self._podman_next_probe_at = now + self._podman_probe_interval
+            log.info("agent %s podman recovery probe still failing (%s); retry in %.0fs", self.name, exc, self._podman_probe_interval)
+            return True
+        try:
+            res = _loads(await c.tool("resume_run", auto_only=True)) or {}
+            if res.get("ok"):
+                console(f"erebor-agent {self.name}: Podman image now available — auto-resumed run")
+                log.info("agent %s auto-resumed run after Podman image recovery", self.name)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("agent %s resume_run after Podman recovery failed: %s", self.name, exc)
+        self._paused_podman_agent_type = None
+        self._llm_error_streak = 0
+        self._llm_backoff_until = 0.0
+        return False
+
     def _llm_for_task(self, task: dict):
         """Return (llm_client, llm_cfg) selected for this task's difficulty."""
         diff = normalize_difficulty(task.get("difficulty"))
@@ -621,6 +710,8 @@ class AgentHarness:
         ran_exec = False
         exec_nudged = False
         fail_nudged = False
+        raw_tool_nudged = False
+        last_turn_had_tools = False
         gate_rejects = 0
         if use_tools:
             console(f"  -> tool-capable turn ({len(tools)} schema(s): {[s['function']['name'] for s in tools]})")
@@ -712,6 +803,7 @@ class AgentHarness:
                 consecutive_empty = 0
 
             if tool_calls:
+                last_turn_had_tools = True
                 tool_turns += 1
                 for tc in tool_calls:
                     if tc.name == "write":
@@ -729,6 +821,23 @@ class AgentHarness:
                         }
                     )
                 continue  # another model turn with tool results folded in
+
+            last_turn_had_tools = False
+            if use_tools and not raw_tool_nudged and re.search(r"<tool_call\b|<arg_key\b|</tool_call>", result or "", re.IGNORECASE):
+                raw_tool_nudged = True
+                await self._act(c, tid, "nudge", "nudging agent after raw <tool_call> markup in plain text")
+                messages.append({"role": "assistant", "content": result})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous message emitted raw `<tool_call>` XML text instead of invoking a tool. "
+                            "Use the structured tool-calling interface to execute tools, or write your complete final "
+                            "deliverable in plain Markdown without `<tool_call>` tags."
+                        ),
+                    }
+                )
+                continue
 
             is_code_task = (task.get("required_agent_type") or "") == "code"
             if has_exec_tool and (wrote_since_exec or (is_code_task and not ran_exec)) and not exec_nudged:
@@ -800,10 +909,17 @@ class AgentHarness:
                 exit_code=self._last_exec_exit_code,
                 stderr=self._last_exec_output,
             )
-        if result.strip():
+        if (
+            not last_turn_had_tools
+            and len(result.strip()) >= 20
+            and not re.search(r"<tool_call\b|<arg_key\b|</tool_call>", result, re.IGNORECASE)
+        ):
             # Agent already produced a complete non-tool-call deliverable; skip redundant finalization call.
             return result
-        await self._act(c, tid, "llm_start", f"writing final result via {llm_cfg.model} (this call can take minutes)")
+        if tool_turns > 0 or last_turn_had_tools or len(result.strip()) < 20:
+            await self._act(c, tid, "llm_start", f"writing final result via {llm_cfg.model} (this call can take minutes)")
+        else:
+            return result
         t_fin = time.time()
         final = await asyncio.to_thread(
             _call_with_llm_overrides,
@@ -1160,6 +1276,7 @@ class AgentHarness:
                 self._merge_daemon_agent_types(reg["agent_types"])
             if reg and reg.get("tools"):
                 await self._merge_daemon_tools(reg["tools"])
+            await self._preflight_podman_images(c)
             console(
                 f"erebor-agent {self.name}: connected to daemon at {self.url} "
                 f"[uid={self.agent_uid[:8]} id={self._agent_id} workdir={self.workdir}]"
@@ -1168,6 +1285,9 @@ class AgentHarness:
             while not self._stop:
                 if await self._maybe_poll_llm_recovery(c):
                     await asyncio.sleep(0.1)
+                    continue
+                if await self._maybe_poll_podman_recovery(c):
+                    await asyncio.sleep(1.0)
                     continue
                 backoff_until = getattr(self, "_llm_backoff_until", 0.0)
                 if backoff_until > time.time():

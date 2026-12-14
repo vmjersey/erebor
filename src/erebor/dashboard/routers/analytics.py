@@ -234,6 +234,101 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             else ""
         )
 
+        # On-demand skill adoption breakdown (overall, by model, by agent type, by difficulty)
+        skills_per_task: dict[int, set[str]] = {}
+        for su in skill_usage:
+            sname = str(su["skill"])
+            for tid in su["task_ids"]:
+                skills_per_task.setdefault(int(tid), set()).add(sname)
+
+        active_tasks_for_skills = [t for t in all_tasks if t.state != "removed"]
+        n_active_tasks = len(active_tasks_for_skills)
+        n_any_skill = sum(1 for t in active_tasks_for_skills if len(skills_per_task.get(t.id, ())) >= 1)
+        n_multi_skill = sum(1 for t in active_tasks_for_skills if len(skills_per_task.get(t.id, ())) >= 2)
+        pct_any_all = (100.0 * n_any_skill / n_active_tasks) if n_active_tasks else 0.0
+        pct_multi_all = (100.0 * n_multi_skill / n_active_tasks) if n_active_tasks else 0.0
+
+        def _adopt_bar(pct: float) -> str:
+            return (
+                f"<div class='sw-hbar-wrap'><span>{pct:.1f}%</span>"
+                f"<div class='sw-hbar'><div class='sw-hbar-fill ok' style='width:{min(100.0, pct):.1f}%'></div></div></div>"
+            )
+
+        skill_model_rows_list: list[str] = []
+        for ms in sorted(model_task_stats, key=lambda x: (-int(x.get("skill_tasks", 0)), -int(x["total"]), x["model"])):
+            m_tot = int(ms["total"])
+            m_any = int(ms.get("skill_tasks", 0))
+            m_mul = int(ms.get("multi_skill_tasks", 0))
+            m_pct = (100.0 * m_any / m_tot) if m_tot else 0.0
+            skill_model_rows_list.append(
+                f"<tr><td><b>{_escape(ms['model'])}</b></td><td>{m_tot}</td><td>{m_any}</td><td>{m_mul}</td>"
+                f"<td>{_adopt_bar(m_pct)}</td></tr>"
+            )
+
+        skill_by_type: dict[str, dict[str, int]] = {}
+        skill_by_diff: dict[str, dict[str, int]] = {
+            d: {"total": 0, "any": 0, "multi": 0} for d in ("easy", "medium", "hard")
+        }
+        for t in active_tasks_for_skills:
+            ns = len(skills_per_task.get(t.id, ()))
+            at = t.required_agent_type or "(unassigned)"
+            ar = skill_by_type.setdefault(at, {"total": 0, "zero": 0, "one": 0, "multi": 0})
+            ar["total"] += 1
+            if ns == 0:
+                ar["zero"] += 1
+            elif ns == 1:
+                ar["one"] += 1
+            else:
+                ar["multi"] += 1
+
+            dkey = (t.difficulty or "medium").strip().lower()
+            if dkey not in skill_by_diff:
+                dkey = "medium"
+            skill_by_diff[dkey]["total"] += 1
+            if ns >= 1:
+                skill_by_diff[dkey]["any"] += 1
+            if ns >= 2:
+                skill_by_diff[dkey]["multi"] += 1
+
+        skill_type_rows_list: list[str] = []
+        for at, d in sorted(skill_by_type.items(), key=lambda kv: (-kv[1]["total"], kv[0])):
+            t_any = d["one"] + d["multi"]
+            t_pct = (100.0 * t_any / d["total"]) if d["total"] else 0.0
+            t_mul_pct = (100.0 * d["multi"] / d["total"]) if d["total"] else 0.0
+            skill_type_rows_list.append(
+                f"<tr><td>{_agent_chip(at) if at != '(unassigned)' else _escape(at)}</td>"
+                f"<td>{d['total']}</td><td>{d['zero']}</td><td>{d['one']}</td><td>{d['multi']}</td>"
+                f"<td>{_adopt_bar(t_pct)}</td><td>{t_mul_pct:.1f}%</td></tr>"
+            )
+
+        skill_diff_rows_list: list[str] = []
+        for dkey, d in skill_by_diff.items():
+            d_pct = (100.0 * d["any"] / d["total"]) if d["total"] else 0.0
+            skill_diff_rows_list.append(
+                f"<tr><td>{_diff_pill(dkey)}</td><td>{d['total']}</td><td>{d['any']}</td><td>{d['multi']}</td>"
+                f"<td>{_adopt_bar(d_pct)}</td></tr>"
+            )
+
+        skill_adoption_card = (
+            "<div class='sw-card'><h3>On-Demand Skill Adoption (<code>load_skill</code>)</h3>"
+            f"<p class='dim' style='margin-top:0'><b>{n_any_skill} / {n_active_tasks}</b> tasks ({pct_any_all:.1f}%) loaded &ge;1 skill "
+            f"&middot; <b>{n_multi_skill}</b> tasks ({pct_multi_all:.1f}%) loaded 2+ distinct skills.</p>"
+            "<div class='sw-chart-grid'>"
+            "<div class='sw-table-wrap'><h4>By Model</h4><table><thead><tr>"
+            "<th>Model</th><th>Tasks</th><th>&ge;1 Skill</th><th>2+ Skills</th><th>Adoption %</th>"
+            f"</tr></thead><tbody>{''.join(skill_model_rows_list) or _empty_row(5)}</tbody></table></div>"
+            "<div class='sw-table-wrap'><h4>By Difficulty</h4><table><thead><tr>"
+            "<th>Difficulty</th><th>Tasks</th><th>&ge;1 Skill</th><th>2+ Skills</th><th>Adoption %</th>"
+            f"</tr></thead><tbody>{''.join(skill_diff_rows_list)}</tbody></table></div>"
+            "</div>"
+            "<div class='sw-table-wrap' style='margin-top:12px'><h4>By Agent Type</h4><table><thead><tr>"
+            "<th>Agent Type</th><th>Tasks</th><th>0 Skills</th><th>1 Skill</th><th>2+ Skills</th><th>% Any Skill</th><th>% Multi-Skill</th>"
+            f"</tr></thead><tbody>{''.join(skill_type_rows_list) or _empty_row(7)}</tbody></table></div>"
+            "</div>"
+            if skill_rows_list
+            else ""
+        )
+
         by_diff: dict[str, dict] = {
             d: {"total": 0, "verified": 0, "first_pass": 0, "failed": 0, "requeues": 0, "escalated": 0, "cost": 0.0}
             for d in ("easy", "medium", "hard")
@@ -402,6 +497,7 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             f"<th>Agent Type</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Attributed Cost</th>"
             f"</tr></thead><tbody>{type_rows}</tbody></table></div></div>"
             f"{skill_card}"
+            f"{skill_adoption_card}"
             f"{model_breakdown}"
             f"{by_task_card}"
             f"<div class='sw-card'><h3>Recent Retries &amp; Issues</h3>"
