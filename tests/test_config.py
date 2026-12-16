@@ -466,6 +466,93 @@ def test_podman_image_validation_strips_outer_and_rejects_internal_whitespace(tm
         load_erebor_config(p_bad)
 
 
+def test_orchestrator_verifier_llm_config(tmp_path):
+    from erebor.config import load_orchestrator_config
+
+    # Omitted -> None
+    o1 = tmp_path / "orch1.toml"
+    o1.write_text(
+        '[llm]\n'
+        'api_key = "sk-main"\n'
+        'base_url = "https://openrouter.ai/api/v1"\n'
+        'model = "main-model"\n'
+        'timeout = 180\n'
+    )
+    c1 = load_orchestrator_config(o1)
+    assert c1.verifier_llm is None
+
+    # Configured [verifier.llm] inherits api_key & base_url while overriding model/settings
+    o2 = tmp_path / "orch2.toml"
+    o2.write_text(
+        '[llm]\n'
+        'api_key = "sk-main"\n'
+        'base_url = "https://openrouter.ai/api/v1"\n'
+        'model = "main-model"\n'
+        'temperature = 0.7\n'
+        'timeout = 180\n'
+        'max_output_tokens = 16384\n\n'
+        '[verifier.llm]\n'
+        'model = "verifier-pro"\n'
+        'temperature = 0.1\n'
+        'reasoning_effort = "high"\n'
+        'timeout = 420\n'
+        'max_output_tokens = 8192\n'
+    )
+    c2 = load_orchestrator_config(o2)
+    assert c2.verifier_llm is not None
+    assert c2.verifier_llm.api_key == "sk-main"
+    assert c2.verifier_llm.base_url == "https://openrouter.ai/api/v1"
+    assert c2.verifier_llm.model == "verifier-pro"
+    assert c2.verifier_llm.temperature == 0.1
+    assert c2.verifier_llm.reasoning_effort == "high"
+    assert c2.verifier_llm.timeout == 420
+    assert c2.verifier_llm.max_output_tokens == 8192
+
+    # Can also override api_key and base_url independently
+    o3 = tmp_path / "orch3.toml"
+    o3.write_text(
+        '[llm]\n'
+        'api_key = "sk-main"\n'
+        'base_url = "https://openrouter.ai/api/v1"\n'
+        'model = "main-model"\n\n'
+        '[verifier.llm]\n'
+        'api_key = "sk-verifier"\n'
+        'base_url = "https://api.openai.com/v1"\n'
+        'model = "gpt-5"\n'
+    )
+    c3 = load_orchestrator_config(o3)
+    assert c3.verifier_llm is not None
+    assert c3.verifier_llm.api_key == "sk-verifier"
+    assert c3.verifier_llm.base_url == "https://api.openai.com/v1"
+    assert c3.verifier_llm.model == "gpt-5"
+    assert c3.planner_llm is None
+
+    # [planner.llm] inherits omitted fields from [llm] and can override api_key/base_url/model
+    o4 = tmp_path / "orch4.toml"
+    o4.write_text(
+        '[llm]\n'
+        'api_key = "sk-main"\n'
+        'base_url = "https://openrouter.ai/api/v1"\n'
+        'model = "main-model"\n'
+        'timeout = 180\n\n'
+        '[planner.llm]\n'
+        'api_key = "sk-planner"\n'
+        'base_url = "https://api.anthropic.com/v1"\n'
+        'model = "claude-opus-4"\n'
+        'temperature = 0.6\n'
+        'reasoning_effort = "high"\n'
+        'timeout = 480\n'
+    )
+    c4 = load_orchestrator_config(o4)
+    assert c4.planner_llm is not None
+    assert c4.planner_llm.api_key == "sk-planner"
+    assert c4.planner_llm.base_url == "https://api.anthropic.com/v1"
+    assert c4.planner_llm.model == "claude-opus-4"
+    assert c4.planner_llm.temperature == 0.6
+    assert c4.planner_llm.reasoning_effort == "high"
+    assert c4.planner_llm.timeout == 480
+
+
 
 
 

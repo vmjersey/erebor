@@ -22,6 +22,7 @@ from .config import (
     AgentType,
     BudgetConfig,
     EreborConfig,
+    LLMConfig,
     OrchestratorConfig,
     escalate_difficulty,
     max_difficulty,
@@ -85,6 +86,14 @@ class Orchestrator:
         self.usage = UsageReporter(self.url, api_key=self.api_key)
         self.budget.on_record = self.usage.push
         self.llm = LLMClient(cfg.llm, self.budget) if (cfg.llm.api_key or "").strip() else None
+        v_cfg = getattr(cfg, "verifier_llm", None)
+        self.verifier_llm = (
+            LLMClient(v_cfg, self.budget) if (v_cfg is not None and (v_cfg.api_key or "").strip()) else None
+        )
+        p_cfg = getattr(cfg, "planner_llm", None)
+        self.planner_llm = (
+            LLMClient(p_cfg, self.budget) if (p_cfg is not None and (p_cfg.api_key or "").strip()) else None
+        )
         self._stop = False
         self._seen_completed: set[int] = set()
         self._seen_proposed: set[int] = set()
@@ -135,17 +144,32 @@ class Orchestrator:
             base_dir=getattr(self.cfg, "config_dir", "") or self.workdir,
         )
 
-    async def _judge_chat(self, system: str, user: str) -> str:
+    async def _judge_chat(
+        self,
+        system: str,
+        user: str,
+        *,
+        llm: Any = None,
+        timeout: float | None = None,
+    ) -> str:
         """Run a system+user chat completion under the orchestrator's concurrency semaphore."""
-        assert self.llm is not None
-        llm = self.llm
+        client = llm or self.llm
+        assert client is not None
+        kw: dict[str, Any] = {}
+        if timeout is not None:
+            try:
+                if "timeout" in inspect.signature(self._judge).parameters:
+                    kw["timeout"] = timeout
+            except (TypeError, ValueError):
+                pass
         return await self._judge(
-            lambda: llm.chat(
+            lambda: client.chat(
                 [
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ]
-            )
+            ),
+            **kw,
         )
 
     def _configured_agent_types(self) -> list[Any]:
@@ -189,23 +213,41 @@ class Orchestrator:
             task["execution_log"] = info["execution_log"]
         return task
 
-    def _judge_timeout(self) -> float:
+    def _verifier_llm_cfg(self) -> LLMConfig:
+        return getattr(self.cfg, "verifier_llm", None) or self.cfg.llm
+
+    def _planner_llm_cfg(self) -> LLMConfig:
+        return getattr(self.cfg, "planner_llm", None) or self.cfg.llm
+
+    async def _judge_for(self, llm_cfg: LLMConfig, fn: Callable[[], Any]) -> Any:
+        kw: dict[str, Any] = {}
+        try:
+            if "timeout" in inspect.signature(self._judge).parameters:
+                kw["timeout"] = self._judge_timeout(llm_cfg)
+        except (TypeError, ValueError):
+            pass
+        return await self._judge(fn, **kw)
+
+    def _judge_timeout(self, llm_cfg: LLMConfig | None = None) -> float:
         """Hard deadline for a single orchestrator LLM judgement call.
 
-        Respects `[llm].timeout` from `orchestrator.toml` (falling back to 300s if unset/non-positive).
+        Respects `[llm].timeout` (or `[verifier.llm].timeout` for verification) from
+        `orchestrator.toml` (falling back to 300s if unset/non-positive).
         """
-        configured = float(self.cfg.llm.timeout or 0.0)
+        cfg_obj = llm_cfg or self.cfg.llm
+        configured = float(getattr(cfg_obj, "timeout", 0.0) or 0.0)
         return configured if configured > 0 else 300.0
 
-    async def _judge(self, fn: Callable[[], Any]) -> Any:
+    async def _judge(self, fn: Callable[[], Any], *, timeout: float | None = None) -> Any:
         """Run a sync LLM judgement `fn` on a worker thread under a hard deadline and concurrency cap.
 
         The OpenAI client, Budget counters, and UsageReporter are all safe to touch from worker
         threads, so this bounds both concurrency and wall-clock time; a hang raises
         asyncio.TimeoutError for the caller to handle.
         """
+        deadline = timeout if timeout is not None else self._judge_timeout()
         async with self._judge_sem:
-            return await asyncio.wait_for(asyncio.to_thread(fn), timeout=self._judge_timeout())
+            return await asyncio.wait_for(asyncio.to_thread(fn), timeout=deadline)
 
     async def _approve(
         self,
@@ -301,7 +343,8 @@ class Orchestrator:
         result = task.get("result") or ""
         if len(result.strip()) < 20:
             return ("requeue", "result is empty/too short; requeue")
-        if not self.llm:
+        llm = self.verifier_llm or self.llm
+        if not llm:
             return ("verified", "ok")
         shown = self._result_snippet(result, 8000)
         atype = task.get("required_agent_type") or "research"
@@ -324,7 +367,13 @@ class Orchestrator:
                 "flag contradictions or notation drift):\n"
                 f"{kg_context}"
             )
-        llm = self.llm
+        v_timeout = self._judge_timeout(self._verifier_llm_cfg())
+        judge_kw: dict[str, Any] = {}
+        try:
+            if "timeout" in inspect.signature(self._judge).parameters:
+                judge_kw["timeout"] = v_timeout
+        except (TypeError, ValueError):
+            pass
         answer = ""
         for _ in range(2):
             try:
@@ -341,12 +390,13 @@ class Orchestrator:
                                 ),
                             },
                         ]
-                    )
+                    ),
+                    **judge_kw,
                 )
             except asyncio.TimeoutError:
                 # A hung judge (slow/degraded endpoint) must not wedge the loop: retry via the
                 # normal requeue path so a persistent failure eventually hits max_requeues.
-                return ("requeue", f"verification timed out after {self._judge_timeout():.0f}s; retry")
+                return ("requeue", f"verification timed out after {v_timeout:.0f}s; retry")
             verdict, reason = self._parse_verdict(answer)
             if verdict:
                 return (verdict, reason)
@@ -476,11 +526,12 @@ class Orchestrator:
             tf = await self._full(c, tid) or t  # lean list -> full result/description for judging
             kg_ctx = await self._kg_context_for(c, query=tf.get("title") or "", limit=10)
             await self._hb(c, "verifying", f"verifying task #{tf['id']}", tf["title"])
+            v_cfg = self._verifier_llm_cfg()
             await self._act(
                 c,
                 tf["id"],
                 "verify_start",
-                f"verifying via {self.cfg.llm.model} (timeout {self._judge_timeout():.0f}s; can take minutes)",
+                f"verifying via {v_cfg.model} (timeout {self._judge_timeout(v_cfg):.0f}s; can take minutes)",
             )
             t0 = time.time()
             try:
@@ -968,7 +1019,7 @@ class Orchestrator:
         """Periodically spawn 1–2 cross-branch synthesis / conjecture-testing tasks seeded by KG bridges."""
         if (
             run.get("status") != "running"
-            or self.llm is None
+            or (self.planner_llm or self.llm) is None
             or self._cross_pollination_interval <= 0
             or self._expansion_stopped
         ):
@@ -1026,9 +1077,11 @@ class Orchestrator:
             "Output ONLY 1–2 pipe-delimited task lines in the exact format:\n"
             "TYPE | DIFFICULTY | TITLE | detailed actionable description with explicit success criteria | depends_on: none"
         )
-        llm = self.llm
+        llm = self.planner_llm or self.llm
+        assert llm is not None
         try:
-            answer = await self._judge(
+            answer = await self._judge_for(
+                self._planner_llm_cfg(),
                 lambda: llm.chat(
                     [
                         {"role": "system", "content": sys_prompt},
@@ -1161,9 +1214,9 @@ class Orchestrator:
         difficulty_counts: dict[str, int] | None = None,
         kg_context: str = "",
     ) -> list[tuple[str, str, str, set[int], str]]:
-        if not self.llm:
+        llm = self.planner_llm or self.llm
+        if not llm:
             return []
-        llm = self.llm
         lines = [
             f"Research question: {self.question}",
             f"Topic to expand: {topic['title']}",
@@ -1208,13 +1261,14 @@ class Orchestrator:
         if self._steering_direction:
             lines.append(self._direction_block().strip())
         lines.append(f"Produce up to {per_call} dependent sub-tasks in the required format.")
-        answer = await self._judge(
+        answer = await self._judge_for(
+            self._planner_llm_cfg(),
             lambda: llm.chat(
                 [
                     {"role": "system", "content": self._prompt("expand")},
                     {"role": "user", "content": "\n".join(lines)},
                 ]
-            )
+            ),
         )
         if getattr(llm, "last_from_reasoning", False):
             return []
@@ -1302,8 +1356,8 @@ class Orchestrator:
 
     async def _decompose_question(self, question: str) -> list[tuple[str, str, str, set[int], str]]:
         """Return a list of (title, description, agent_type, depends_on_refs, difficulty) sub-tasks."""
-        if self.llm:
-            llm = self.llm
+        llm = self.planner_llm or self.llm
+        if llm:
             tgt = self.cfg.difficulty_target or {"easy": 55, "medium": 30, "hard": 15}
             ceiling = int(self.cfg.max_decomposition_tasks or 0)
             per_call = max(1, int(self.cfg.max_decomposition_per_call or 15))
@@ -1324,6 +1378,8 @@ class Orchestrator:
                     f"~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard."
                     f"{self._direction_block()}"
                 ),
+                llm=llm,
+                timeout=self._judge_timeout(self._planner_llm_cfg()),
             )
             if not getattr(llm, "last_from_reasoning", False):
                 parsed = self._parse_decomposition(answer, allowed_types=self._effective_agent_types())[:per_call]
@@ -1420,12 +1476,13 @@ class Orchestrator:
 
     async def _rewrite_task(self, t: dict, reasons: list[str]) -> list[tuple[str, str, str, set[int], str]]:
         """Ask the LLM to clarify or split the failed task. Returns parsed sub-tasks."""
-        if not self.llm:
+        llm = self.planner_llm or self.llm
+        if not llm:
             return []
-        llm = self.llm
         reasons_text = "\n".join(f"- {r[:200]}" for r in reasons) or "(no prior failure notes)"
         try:
-            answer = await self._judge(
+            answer = await self._judge_for(
+                self._planner_llm_cfg(),
                 lambda: llm.chat(
                     [
                         {"role": "system", "content": self._prompt("rewrite")},
@@ -1515,18 +1572,19 @@ class Orchestrator:
             log.info("re-wired dependents of task %s onto replacements %s", old_task_id, new_ids)
 
     async def _decide_complete(self, findings: str = "") -> bool:
-        if not self.llm:
+        llm = self.planner_llm or self.llm
+        if not llm:
             return True
-        llm = self.llm
         body = f"Question: {self.question}\n"
         if findings:
             body += f"\nVerified findings:\n{findings}\n\n"
         body += "Is the body of verified findings enough to answer? Reply YES or NO."
-        answer = await self._judge(
+        answer = await self._judge_for(
+            self._planner_llm_cfg(),
             lambda: llm.chat(
                 [{"role": "system", "content": self._prompt("decide_complete")},
                  {"role": "user", "content": body}]
-            )
+            ),
         )
         return answer.strip().upper().startswith("YES")
 
@@ -1656,6 +1714,25 @@ class Orchestrator:
                 console(msg)
                 log.error(msg)
                 raise RuntimeError(msg) from exc
+        for label, client_obj, role_cfg in (
+            ("Verifier LLM", self.verifier_llm, getattr(self.cfg, "verifier_llm", None)),
+            ("Planner LLM", self.planner_llm, getattr(self.cfg, "planner_llm", None)),
+        ):
+            if client_obj is not None and role_cfg is not None and hasattr(client_obj, "ping"):
+                r_timeout = min(15.0, max(5.0, float(getattr(role_cfg, "timeout", 60.0)) / 4.0))
+                try:
+                    client_obj.ping(timeout=r_timeout)
+                    console(f"erebor-orchestrator: {label} verified at {role_cfg.base_url} ({role_cfg.model})")
+                    log.info("orchestrator %s verified at %s (%s)", label.lower(), role_cfg.base_url, role_cfg.model)
+                except Exception as exc:  # noqa: BLE001
+                    section = "[verifier.llm]" if label.startswith("Verifier") else "[planner.llm]"
+                    msg = (
+                        f"erebor-orchestrator: ERROR — cannot talk to {section} at {role_cfg.base_url} "
+                        f"(model={role_cfg.model}): {type(exc).__name__}: {exc}"
+                    )
+                    console(msg)
+                    log.error(msg)
+                    raise RuntimeError(msg) from exc
 
     async def run_forever(self) -> None:
         self._verify_llm_or_raise()

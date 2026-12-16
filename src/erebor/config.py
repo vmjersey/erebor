@@ -274,6 +274,8 @@ class OrchestratorConfig:
     poll_interval: float = 1.0
     max_concurrent_judgements: int = 4
     llm: LLMConfig = field(default_factory=LLMConfig)
+    verifier_llm: LLMConfig | None = None  # optional [verifier.llm] override (inherits unset fields from [llm])
+    planner_llm: LLMConfig | None = None  # optional [planner.llm] override (inherits unset fields from [llm])
     pricing: dict[str, tuple[float, float]] = field(default_factory=dict)
     max_followup_depth: int = 5
     max_requeues: int | None = None  # None = inherit from daemon (erebor.toml)
@@ -622,8 +624,21 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
     cfg.poll_interval = float(data.get("poll_interval", cfg.poll_interval))
     cfg.max_concurrent_judgements = max(1, int(data.get("max_concurrent_judgements", cfg.max_concurrent_judgements)))
 
+    cfg_dir = _config_dir(path)
     if "llm" in data:
-        cfg.llm = parse_llm(data["llm"], config_dir=_config_dir(path))
+        cfg.llm = parse_llm(data["llm"], config_dir=cfg_dir)
+    def _parse_role_llm(section_name: str) -> LLMConfig | None:
+        raw_sec = data.get(section_name)
+        if not (isinstance(raw_sec, dict) and isinstance(raw_sec.get("llm"), dict)):
+            return None
+        sub = raw_sec["llm"]
+        merged = {**asdict(cfg.llm), **sub}
+        if "context_length" in sub and "max_input_tokens" not in sub:
+            merged.pop("max_input_tokens", None)
+        return parse_llm(merged, config_dir=cfg_dir)
+
+    cfg.verifier_llm = _parse_role_llm("verifier")
+    cfg.planner_llm = _parse_role_llm("planner")
     if "pricing" in data:
         cfg.pricing = parse_pricing(data["pricing"])
 

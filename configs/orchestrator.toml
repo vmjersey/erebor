@@ -35,6 +35,28 @@ max_retries = 1
 # max_input_tokens = 128000  # cap input tokens per request (0 = unlimited; context_length = max_input_tokens + max_output_tokens)
 max_output_tokens = 32768
 
+# Optional dedicated LLM for task verification (`[verifier.llm]`).
+# Inherits any omitted fields (api_key, base_url, timeout, ca_file, etc.) from `[llm]` above.
+# [verifier.llm]
+# api_key = ""
+# base_url = "https://openrouter.ai/api/v1"
+# model = "anthropic/claude-sonnet-4"
+# temperature = 0.1
+# reasoning_effort = "medium"
+# timeout = 390
+# max_output_tokens = 16384
+
+# Optional dedicated LLM for high-leverage planning (`[planner.llm]`: decompose, expand,
+# cross-pollinate, rewrite failed tasks, and decide_complete). Inherits omitted fields from `[llm]`.
+# [planner.llm]
+# api_key = ""
+# base_url = "https://openrouter.ai/api/v1"
+# model = "anthropic/claude-opus-4"
+# temperature = 0.6
+# reasoning_effort = "high"
+# timeout = 390
+# max_output_tokens = 32768
+
 # Target percentage mix for task difficulties assigned by the orchestrator (easy / medium / hard).
 [difficulty]
 easy = 55

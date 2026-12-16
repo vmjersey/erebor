@@ -1801,6 +1801,84 @@ def test_concurrent_giveup_and_handle_failed_does_not_duplicate_rewrites(server_
     assert len(children) == 2
 
 
+def test_orchestrator_uses_dedicated_verifier_llm():
+    from erebor.config import LLMConfig, OrchestratorConfig
+
+    cfg = OrchestratorConfig(
+        llm=LLMConfig(api_key="sk-main", base_url="http://llm.test/v1", model="main-model", timeout=120),
+        verifier_llm=LLMConfig(api_key="sk-main", base_url="http://llm.test/v1", model="verifier-model", timeout=420),
+        planner_llm=LLMConfig(api_key="sk-plan", base_url="http://plan.test/v1", model="planner-model", timeout=480),
+    )
+    orch = Orchestrator(cfg)
+    assert orch.llm is not None
+    assert orch.verifier_llm is not None
+    assert orch.planner_llm is not None
+    assert orch.verifier_llm is not orch.llm
+    assert orch.planner_llm is not orch.llm
+    assert orch._verifier_llm_cfg().model == "verifier-model"
+    assert orch._planner_llm_cfg().model == "planner-model"
+    assert orch._judge_timeout(orch._verifier_llm_cfg()) == 420.0
+    assert orch._judge_timeout(orch._planner_llm_cfg()) == 480.0
+
+    calls: list[str] = []
+
+    class FakeClient:
+        last_from_reasoning = False
+
+        def __init__(self, tag: str, reply: str) -> None:
+            self.tag = tag
+            self.reply = reply
+            self.pinged = 0
+
+        def has_live_api_key(self) -> bool:
+            return True
+
+        def ping(self, timeout: float = 10.0) -> None:
+            self.pinged += 1
+
+        def chat(self, messages, **_kw) -> str:
+            calls.append(self.tag)
+            return self.reply
+
+    main_fake = FakeClient("main", "APPROVE")
+    ver_fake = FakeClient("verifier", "VERIFIED: looks solid")
+    plan_fake = FakeClient(
+        "planner",
+        "research | easy | Survey A* bounds | Gather prior-art adversarial grid bounds. | depends_on: none",
+    )
+    orch.llm = main_fake  # type: ignore[assignment]
+    orch.verifier_llm = ver_fake  # type: ignore[assignment]
+    orch.planner_llm = plan_fake  # type: ignore[assignment]
+
+    # Startup check pings main LLM, verifier LLM, and planner LLM
+    orch._verify_llm_or_raise()
+    assert main_fake.pinged == 1
+    assert ver_fake.pinged == 1
+    assert plan_fake.pinged == 1
+
+    # _verify uses verifier_llm; _approve uses main llm; planning methods use planner_llm
+    verdict, reason = asyncio.run(
+        orch._verify({"title": "T", "description": "D", "result": "Detailed verified result exceeding 20 chars."})
+    )
+    assert verdict == "verified"
+    assert "looks solid" in reason
+    approved = asyncio.run(
+        orch._approve(
+            {
+                "title": "Survey adversarial A* grid constructions",
+                "description": "Compare prior-art adversarial grid benchmarks for A* with Manhattan heuristic.",
+                "required_agent_type": "research",
+            }
+        )
+    )
+    assert approved is True
+    decomposed = asyncio.run(orch._decompose_question("Find worst-case A* grids"))
+    assert len(decomposed) == 1
+    plan_fake.reply = "YES"
+    assert asyncio.run(orch._decide_complete("All findings verified.")) is True
+    assert calls == ["verifier", "main", "planner", "planner"]
+
+
 
 
 
