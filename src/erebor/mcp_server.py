@@ -290,6 +290,7 @@ class EreborServer:
                     "parent_results": parent_results,
                     "agent_types": self.store.get_agent_types(),
                     "tools": self.store.get_tool_configs(),
+                    "agent_llm_by_difficulty": self.store.get_agent_llm_configs(),
                 }
             )
 
@@ -442,6 +443,7 @@ class EreborServer:
                     },
                     "agent_types": self.store.get_agent_types(),
                     "tools": self.store.get_tool_configs(),
+                    "agent_llm_by_difficulty": self.store.get_agent_llm_configs(),
                 }
             )
 
@@ -556,6 +558,11 @@ class EreborServer:
         def set_tool_configs(tools: dict[str, dict[str, Any]]) -> str:
             self.store.set_tool_configs(tools)
             return json.dumps({"ok": True, "count": len(tools)})
+
+        @s.tool(name="set_agent_llm_configs", description="Orchestrator: publish [llm.easy|medium|hard] worker model overrides to the daemon so worker agents inherit them automatically.")
+        def set_agent_llm_configs(configs: dict[str, dict[str, Any]]) -> str:
+            self.store.set_agent_llm_configs(configs)
+            return json.dumps({"ok": True, "count": len(configs or {})})
 
         @s.tool(name="orchestrator_heartbeat", description="Orchestrator: report liveness and the action it is currently performing.")
         def orchestrator_heartbeat(uid: str, status: str, message: str, detail: str = "") -> str:

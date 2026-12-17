@@ -1765,13 +1765,19 @@ class Orchestrator:
                 await c.tool("set_agent_types", agent_types=serialized_types)
                 console(f"published {len(serialized_types)} agent type definition(s) to daemon")
                 log.info("published %s agent type definition(s) to daemon", len(serialized_types))
-            from .config import serialize_tools
+            from .config import serialize_llm_by_difficulty, serialize_tools
 
             serialized_tools = serialize_tools(getattr(self.cfg, "tools", None))
             await c.tool("set_tool_configs", tools=serialized_tools)
             if serialized_tools:
                 console(f"published {len(serialized_tools)} tool definition(s) to daemon ({sorted(serialized_tools)})")
                 log.info("published %s tool definition(s) to daemon: %s", len(serialized_tools), sorted(serialized_tools))
+            serialized_llms = serialize_llm_by_difficulty(getattr(self.cfg, "llm_by_difficulty", None))
+            await c.tool("set_agent_llm_configs", configs=serialized_llms)
+            if serialized_llms:
+                summary = {k: v.get("model") for k, v in serialized_llms.items()}
+                console(f"published per-difficulty worker LLM config(s) to daemon ({summary})")
+                log.info("published per-difficulty worker LLM config(s) to daemon: %s", summary)
             console(f"connected to daemon at {self.url} [uid={self.agent_uid[:8]} workdir={self.workdir}]")
             log.info("orchestrator connected to daemon at %s", self.url)
             recovery = _loads(await c.tool("requeue_running_tasks", force=self.reset_running)) or {}

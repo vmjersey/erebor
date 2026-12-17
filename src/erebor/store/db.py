@@ -554,6 +554,32 @@ class TaskStore:
         except Exception:  # noqa: BLE001
             return {}
 
+    def set_agent_llm_configs(self, configs: dict[str, dict[str, Any]]) -> None:
+        """Persist orchestrator-defined [llm.easy|medium|hard] worker configs in run_state."""
+        import json
+
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO run_state(key,value) VALUES('agent_llm_configs',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(configs or {}),),
+            )
+            self._conn.commit()
+
+    def get_agent_llm_configs(self) -> dict[str, dict[str, Any]]:
+        """Return persisted [llm.easy|medium|hard] worker configs published by the orchestrator (or {})."""
+        import json
+
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM run_state WHERE key='agent_llm_configs'").fetchone()
+        if not row or not row["value"]:
+            return {}
+        try:
+            data = json.loads(row["value"])
+            return data if isinstance(data, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
     def start_run(self, question: str, if_not_running: bool = False) -> tuple[bool, RunState]:
         """Arm or start a run with `question`. Returns (started, run_state)."""
         with self._lock:

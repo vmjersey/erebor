@@ -274,6 +274,7 @@ class OrchestratorConfig:
     poll_interval: float = 1.0
     max_concurrent_judgements: int = 4
     llm: LLMConfig = field(default_factory=LLMConfig)
+    llm_by_difficulty: dict[str, LLMConfig] = field(default_factory=dict)  # [llm.easy|medium|hard] synced to worker agents
     verifier_llm: LLMConfig | None = None  # optional [verifier.llm] override (inherits unset fields from [llm])
     planner_llm: LLMConfig | None = None  # optional [planner.llm] override (inherits unset fields from [llm])
     pricing: dict[str, tuple[float, float]] = field(default_factory=dict)
@@ -626,7 +627,16 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
 
     cfg_dir = _config_dir(path)
     if "llm" in data:
-        cfg.llm = parse_llm(data["llm"], config_dir=cfg_dir)
+        raw_llm = data["llm"]
+        cfg.llm = parse_llm(raw_llm, config_dir=cfg_dir)
+        base_fields = asdict(cfg.llm)
+        for diff in TASK_DIFFICULTIES:
+            sub = raw_llm.get(diff)
+            if isinstance(sub, dict):
+                merged = {**base_fields, **sub}
+                if "context_length" in sub and "max_input_tokens" not in sub:
+                    merged.pop("max_input_tokens", None)
+                cfg.llm_by_difficulty[diff] = parse_llm(merged, config_dir=cfg_dir)
     def _parse_role_llm(section_name: str) -> LLMConfig | None:
         raw_sec = data.get(section_name)
         if not (isinstance(raw_sec, dict) and isinstance(raw_sec.get("llm"), dict)):
@@ -654,6 +664,40 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
         cfg.logging = _parse_logging(data["logging"])
 
     return cfg
+
+
+def serialize_llm_by_difficulty(llm_map: dict[str, LLMConfig] | None) -> dict[str, dict[str, Any]]:
+    """Serialize per-difficulty LLMConfig map to JSON-safe dicts for daemon syncing."""
+    out: dict[str, dict[str, Any]] = {}
+    for diff, lcfg in (llm_map or {}).items():
+        d = normalize_difficulty(str(diff))
+        if isinstance(lcfg, LLMConfig):
+            out[d] = asdict(lcfg)
+    return out
+
+
+def deserialize_llm_by_difficulty(
+    raw: dict[str, dict[str, Any]] | None,
+    *,
+    fallback_llm: LLMConfig | None = None,
+) -> dict[str, LLMConfig]:
+    """Reconstruct per-difficulty LLMConfig map from daemon-synced dicts."""
+    out: dict[str, LLMConfig] = {}
+    if not isinstance(raw, dict):
+        return out
+    base = asdict(fallback_llm) if isinstance(fallback_llm, LLMConfig) else {}
+    for diff, item in raw.items():
+        if not isinstance(item, dict):
+            continue
+        d = normalize_difficulty(str(diff))
+        merged = dict(base)
+        for k, v in item.items():
+            # Preserve fallback api_key/base_url if the synced entry left them blank
+            if k in ("api_key", "base_url") and not str(v or "").strip() and merged.get(k):
+                continue
+            merged[k] = v
+        out[d] = parse_llm(merged)
+    return out
 
 
 def load_agent_config(path: str | Path) -> AgentConfig:

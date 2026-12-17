@@ -1159,6 +1159,42 @@ def test_raw_tool_call_leakage_and_short_result_trigger_recovery(tmp_path):
         h.shutdown()
 
 
+def test_agent_inherits_per_difficulty_llms_from_daemon(tmp_path):
+    from erebor.config import LLMConfig, serialize_llm_by_difficulty
+
+    # Worker has only a default [llm] plus a local override for 'easy'
+    cfg = AgentConfig(
+        daemon_endpoint="http://127.0.0.1:8000/mcp",
+        llm=LLMConfig(api_key="sk-worker", base_url="http://worker.test/v1", model="worker-default"),
+        llm_by_difficulty={
+            "easy": LLMConfig(api_key="sk-worker", base_url="http://worker.test/v1", model="local-easy"),
+        },
+    )
+    h = AgentHarness(cfg, name="agent-sync", workdir=str(tmp_path))
+    try:
+        synced = serialize_llm_by_difficulty(
+            {
+                "easy": LLMConfig(api_key="sk-orch", base_url="http://orch.test/v1", model="daemon-easy"),
+                "medium": LLMConfig(api_key="sk-orch", base_url="http://orch.test/v1", model="daemon-medium"),
+                "hard": LLMConfig(api_key="", base_url="", model="daemon-hard", reasoning_effort="high"),
+            }
+        )
+        h._merge_daemon_llm_by_difficulty(synced)
+
+        _, c_easy = h._llm_for_task({"difficulty": "easy"})
+        _, c_med = h._llm_for_task({"difficulty": "medium"})
+        _, c_hard = h._llm_for_task({"difficulty": "hard"})
+        # Local override preserved for easy; medium & hard inherited from daemon (blank api_key falls back to worker)
+        assert c_easy.model == "local-easy"
+        assert c_med.model == "daemon-medium"
+        assert c_med.api_key == "sk-orch"
+        assert c_hard.model == "daemon-hard"
+        assert c_hard.api_key == "sk-worker"
+        assert c_hard.reasoning_effort == "high"
+    finally:
+        h.shutdown()
+
+
 
 
 

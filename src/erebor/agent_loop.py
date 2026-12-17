@@ -120,6 +120,7 @@ class AgentHarness:
         self.usage = UsageReporter(cfg.daemon_endpoint, api_key=self.api_key)
         self.budget.on_record = lambda inp, out, cost, model: self.usage.push(inp, out, cost, model, self._current_tid)
         self.llm = LLMClient(cfg.llm, self.budget)
+        self._local_llm_by_difficulty: dict[str, Any] = dict(cfg.llm_by_difficulty)
         self._llm_by_difficulty: dict[str, LLMClient] = {
             diff: LLMClient(lcfg, self.budget) for diff, lcfg in cfg.llm_by_difficulty.items()
         }
@@ -369,6 +370,8 @@ class AgentHarness:
             self._merge_daemon_agent_types(claimed["agent_types"])
         if claimed.get("tools"):
             await self._merge_daemon_tools(claimed["tools"])
+        if isinstance(claimed.get("agent_llm_by_difficulty"), dict) and claimed["agent_llm_by_difficulty"]:
+            self._merge_daemon_llm_by_difficulty(claimed["agent_llm_by_difficulty"])
         task = claimed["task"]
         tid = task["id"]
         diff = normalize_difficulty(task.get("difficulty"))
@@ -1209,6 +1212,26 @@ class AgentHarness:
                     f"across {len(counts)} server(s) ({counts})"
                 )
 
+    def _merge_daemon_llm_by_difficulty(self, raw_map: dict[str, dict] | None) -> None:
+        """Inherit [llm.easy|medium|hard] worker model configs published by the orchestrator via daemon.
+
+        Any local `agent.toml` [llm.<difficulty>] overrides remain backwards-compatible and take precedence.
+        """
+        if not isinstance(raw_map, dict) or not raw_map:
+            return
+        from .config import deserialize_llm_by_difficulty
+
+        daemon_llms = deserialize_llm_by_difficulty(raw_map, fallback_llm=self.cfg.llm)
+        merged = {**daemon_llms, **self._local_llm_by_difficulty}
+        if merged == self.cfg.llm_by_difficulty:
+            return
+        self.cfg.llm_by_difficulty = merged
+        self._llm_by_difficulty = {
+            diff: LLMClient(lcfg, self.budget) for diff, lcfg in merged.items()
+        }
+        summary = {d: c.model for d, c in merged.items()}
+        log.info("agent %s synced per-difficulty LLM configs from daemon: %s", self.name, summary)
+
     def _merge_daemon_podman(self, daemon_podman: dict | None) -> None:
         """Inherit [podman] images/run_flags/timeout from the daemon (erebor.toml), with local agent.toml taking precedence."""
         if not isinstance(daemon_podman, dict):
@@ -1276,6 +1299,8 @@ class AgentHarness:
                 self._merge_daemon_agent_types(reg["agent_types"])
             if reg and reg.get("tools"):
                 await self._merge_daemon_tools(reg["tools"])
+            if reg and isinstance(reg.get("agent_llm_by_difficulty"), dict) and reg["agent_llm_by_difficulty"]:
+                self._merge_daemon_llm_by_difficulty(reg["agent_llm_by_difficulty"])
             await self._preflight_podman_images(c)
             console(
                 f"erebor-agent {self.name}: connected to daemon at {self.url} "

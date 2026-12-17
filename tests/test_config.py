@@ -553,6 +553,46 @@ def test_orchestrator_verifier_llm_config(tmp_path):
     assert c4.planner_llm.timeout == 480
 
 
+def test_orchestrator_llm_by_difficulty_config_and_roundtrip(tmp_path):
+    from erebor.config import (
+        deserialize_llm_by_difficulty,
+        load_orchestrator_config,
+        serialize_llm_by_difficulty,
+    )
+
+    p = tmp_path / "orchestrator.toml"
+    p.write_text(
+        '[llm]\n'
+        'api_key = "sk-orch"\n'
+        'base_url = "https://openrouter.ai/api/v1"\n'
+        'model = "orch-default"\n'
+        'timeout = 180\n\n'
+        '[llm.easy]\n'
+        'model = "qwen/qwen3.7-flash"\n'
+        'temperature = 0.3\n\n'
+        '[llm.medium]\n'
+        'model = "tencent/hy4-flash"\n\n'
+        '[llm.hard]\n'
+        'model = "z-ai/glm-5.3-flash"\n'
+        'reasoning_effort = "high"\n'
+        'timeout = 420\n'
+    )
+    cfg = load_orchestrator_config(p)
+    assert set(cfg.llm_by_difficulty.keys()) == {"easy", "medium", "hard"}
+    assert cfg.llm_by_difficulty["easy"].model == "qwen/qwen3.7-flash"
+    assert cfg.llm_by_difficulty["easy"].api_key == "sk-orch"
+    assert cfg.llm_by_difficulty["easy"].temperature == 0.3
+    assert cfg.llm_by_difficulty["medium"].model == "tencent/hy4-flash"
+    assert cfg.llm_by_difficulty["hard"].model == "z-ai/glm-5.3-flash"
+    assert cfg.llm_by_difficulty["hard"].reasoning_effort == "high"
+    assert cfg.llm_by_difficulty["hard"].timeout == 420
+
+    raw = serialize_llm_by_difficulty(cfg.llm_by_difficulty)
+    restored = deserialize_llm_by_difficulty(raw)
+    assert restored["easy"].model == "qwen/qwen3.7-flash"
+    assert restored["hard"].timeout == 420
+
+
 
 
 

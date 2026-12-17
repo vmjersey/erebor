@@ -35,6 +35,18 @@ max_retries = 1
 # max_input_tokens = 128000  # cap input tokens per request (0 = unlimited; context_length = max_input_tokens + max_output_tokens)
 max_output_tokens = 32768
 
+# Optional per-difficulty worker LLM overrides (`[llm.easy]`, `[llm.medium]`, `[llm.hard]`),
+# published automatically to the daemon so worker agents inherit them without editing agent.toml.
+# Any omitted field (api_key, base_url, timeout, ca_file, etc.) inherits from `[llm]` above.
+# [llm.easy]
+# model = "gpt-4o-mini"
+#
+# [llm.medium]
+# model = "gpt-4o-mini"
+#
+# [llm.hard]
+# model = "gpt-4o"
+
 # Optional dedicated LLM for task verification (`[verifier.llm]`).
 # Inherits any omitted fields (api_key, base_url, timeout, ca_file, etc.) from `[llm]` above.
 # [verifier.llm]
@@ -84,10 +96,10 @@ level = "INFO"
 # append_system_prompt = ""         # extra instructions appended to every agent
 # append_system_prompt_file = ""    # or path to a .md file
 #
-[skills]
-dir = "/home/james/research/new/skills"
-global_skills = []                # attached to every agent type
-disabled_skills = []              # suppress built-in or inherited skills globally
+#[skills]
+#dir = ""
+#global_skills = []                # attached to every agent type
+#disabled_skills = []              # suppress built-in or inherited skills globally
 
 # ---------------------------------------------------------------------------
 # Tool definitions ([tools.<name>], published automatically to the daemon so

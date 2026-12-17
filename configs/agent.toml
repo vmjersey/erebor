@@ -11,9 +11,6 @@ daemon_endpoint = "http://127.0.0.1:8000/mcp"
 # allowed_types = ["code", "planner"]
 # allowed_difficulties = ["easy", "medium"]
 
-# (All [tools.*], [[agent_types]], [prompts], and [skills] are configured in
-# orchestrator.toml and synced automatically from the daemon.)
-
 [llm]
 api_key = ""            # set your API key
 base_url = "https://api.openai.com/v1"
@@ -26,16 +23,9 @@ max_retries = 1
 # max_output_tokens = 8192   # cap output tokens per completion (default 8192; too low truncates mid-sentence)
 reasoning_effort = "medium"  # optional: "low" | "medium" | "high" (caps reasoning-token exhaustion on reasoning models)
 
-# Optional per-difficulty LLM overrides (easy | medium | hard).
-# Any omitted field (api_key, base_url, timeout, etc.) inherits from [llm] above.
-# [llm.easy]
-# model = "gpt-4o-mini"
-#
-# [llm.medium]
-# model = "gpt-4o-mini"
-#
-# [llm.hard]
-# model = "gpt-4o"
+# Per-difficulty worker LLM overrides (`[llm.easy]`, `[llm.medium]`, `[llm.hard]`) are configured
+# centrally in `orchestrator.toml` and synced automatically via the daemon on connect/claim.
+# (Local `[llm.easy|medium|hard]` sections here still work as per-worker overrides if needed.)
 
 # Per-difficulty max_tool_turns caps (0 = auto: max_loop_iterations * 3).
 # Any omitted difficulty inherits `default`.
@@ -44,8 +34,4 @@ default = 30
 easy = 15
 medium = 30
 hard = 60
-
-# (Per-model [pricing.*], [[agent_types]], [prompts], and [skills] are configured in
-# erebor.toml / orchestrator.toml and synced automatically from the daemon.)
-
 
