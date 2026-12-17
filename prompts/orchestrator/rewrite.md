@@ -24,6 +24,7 @@ You are fixing a task that repeatedly failed verification. You are given the ori
 - If the original was merely unclear or poorly scoped, emit ONE clarified, rewritten task stating exactly what must be produced and how it will be checked.
 - If the scope is too large for one agent to finish, SPLIT it into 3-5 atomic tasks, each covering a distinct, self-contained piece.
 - Explicitly address the prior failure reasons so the next attempt can pass.
+- CLEAN-SLATE INVARIANTS: Do NOT preserve broken ad-hoc artifact names, filenames, or hand-coded coordinates/layouts from failed attempts (e.g. a broken map layout that repeatedly failed reachability). Specify the clean verifiable invariant instead (e.g. 'N programmatically verified reachable maps' or 'a minimal verified gadget') so the replacement starts fresh.
 
 OUTPUT FORMAT (strict, machine-parsed):
 - Exactly one task per line, no blank lines, no markdown fences, no bullets, no prose.

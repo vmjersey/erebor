@@ -23,6 +23,8 @@ You are expanding ONE under-developed topic of an existing plan into smaller dep
 - NEVER expand a literature task into a chain of quote-verification, citation-formatting, or terminology-memo tasks.
 - Build progressively in difficulty: start from `easy` atomic helpers, definitions, and single-component checks, step up to `medium` derivations/sweeps, and reserve `hard` for deep proofs, novel multi-mechanism designs, or full adversarial benchmarks grounded in verified upstream findings.
 - Emit `planner` and `code` tasks that formulate new algorithmic variants, derive stronger bounds/invariants, implement solvers in Podman Python, and run computational experiments.
+- Never bundle building a solver/harness, inventing a multi-map/dataset suite, AND running a multi-policy experiment into one `code` task (split suite/harness creation from experiment execution with `depends_on`, and never tag multi-part `code` benchmarks as `easy`).
+- Specify experimental triggers by their required mathematical invariant (e.g. explicitly verified h(u) > c(u,v) + h(v)) rather than baking in fragile examples that may not fire.
 - RE-EXECUTE, DON'T JUST LOG DEFECTS: Whenever an upstream audit or reviewer flags incompatible harnesses, metric/convention drift, reused method names, unexecuted constructions, or under-powered pilot sweeps (e.g. few seeds / missing CIs), emit a dedicated **Unified Canonical Benchmark** `code` task that re-runs all competing methods under ONE canonical harness with unambiguous names, adequate seeds (>= 20-30 where feasible), and 95% confidence intervals rather than stopping at a defect memo.
 - Do not re-emit tasks that already exist elsewhere in the plan.
 

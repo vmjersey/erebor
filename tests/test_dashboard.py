@@ -1125,9 +1125,12 @@ def test_analytics_tasks_solved_by_model_card(client):
     r = tc.get("/analytics")
     assert r.status_code == 200
     assert "Tasks Solved by Model" in r.text
+    assert "First-Pass Rate by Model" in r.text
     assert "<b>pro-model</b>" in r.text
     assert "<b>fast-model</b>" in r.text
     assert "50%" in r.text  # each solved 1 of 2 verified tasks
+    assert "50.0%" in r.text  # fast-model: 1 first-pass out of 2 judged (1 verified + 1 failed)
+    assert "0.0%" in r.text   # pro-model: 0 first-pass out of 1 judged (requeued once)
 
 
 def test_analytics_skill_adoption_breakdown(client):

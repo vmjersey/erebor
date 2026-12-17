@@ -122,6 +122,45 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             else ""
         )
 
+        fp_model_rows_list: list[str] = []
+        fp_sorted_models = sorted(
+            model_task_stats,
+            key=lambda m: (
+                -(int(m["first_pass"]) / max(1, int(m["verified"]) + int(m["failed"]))),
+                -int(m["first_pass"]),
+                m["model"],
+            ),
+        )
+        for ms in fp_sorted_models:
+            m_ver = int(ms["verified"])
+            m_fail = int(ms["failed"])
+            m_fp = int(ms["first_pass"])
+            m_retried = max(0, m_ver - m_fp)
+            m_judged = m_ver + m_fail
+            if m_judged == 0:
+                continue
+            fp_ver_pct = (100.0 * m_fp / m_ver) if m_ver else 0.0
+            fp_judged_pct = 100.0 * m_fp / m_judged
+            bar_cls = "ok" if fp_judged_pct >= 70.0 else ("gold" if fp_judged_pct >= 45.0 else "bad")
+            fp_ver_cell = f"{fp_ver_pct:.1f}%" if m_ver else "-"
+            fp_model_rows_list.append(
+                f"<tr><td><b>{_escape(ms['model'])}</b></td>"
+                f"<td><div class='sw-hbar-wrap'><span><b>{fp_judged_pct:.1f}%</b></span>"
+                f"<div class='sw-hbar'><div class='sw-hbar-fill {bar_cls}' style='width:{min(100.0, fp_judged_pct):.1f}%'></div></div></div></td>"
+                f"<td>{fp_ver_cell}</td>"
+                f"<td>{m_fp}</td><td>{m_retried}</td><td>{m_fail}</td><td>{m_judged}</td></tr>"
+            )
+        model_first_pass_card = (
+            "<div class='sw-card'><h3>First-Pass Rate by Model</h3>"
+            "<p class='dim' style='margin-top:0'>Zero-requeue verified tasks as a share of all judged (verified + failed) and verified tasks per model.</p>"
+            "<div class='sw-table-wrap'><table><thead><tr>"
+            "<th>Model</th><th>1st-Pass (of Judged)</th><th>1st-Pass (of Verified)</th>"
+            "<th>1st-Pass Verified</th><th>Retried Verified</th><th>Failed</th><th>Judged</th>"
+            f"</tr></thead><tbody>{''.join(fp_model_rows_list)}</tbody></table></div></div>"
+            if fp_model_rows_list
+            else ""
+        )
+
         all_tasks = store.get_tasks()
         task_by_id = {t.id: t for t in all_tasks}
         by_task_rows = store.get_usage_by_task()
@@ -486,6 +525,7 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             f"{charts_row}"
             f"{model_chart}"
             f"{model_solved_card}"
+            f"{model_first_pass_card}"
             f"{diff_bar_card}"
             f"{slow_card}"
             f"<div class='sw-card'><h3>Performance &amp; Cost by Difficulty</h3>"

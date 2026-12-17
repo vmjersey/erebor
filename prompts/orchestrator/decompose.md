@@ -26,6 +26,10 @@ PROGRESSIVE DIFFICULTY RULE (CRITICAL for the initial batch):
 1. FOUNDATIONS & FRONTIER (`depends_on: #0`, `easy`, so workers start in parallel at t=0): (a) focused `research` tasks establishing exact prior-art baselines and open bottlenecks, (b) `planner` tasks defining exact notation, problem setup, metric/benchmark protocols, and baseline/mechanism specs, and (c) `code` tasks building standalone data generators, unit-tested baseline implementations, or sanity-check harnesses.
 2. NOVEL MECHANISMS & INTERMEDIATE DERIVATIONS (`planner`, depends on stage 1, `medium`): invent concrete new algorithms, formal mechanisms, or theoretical constructions building on the verified stage-1 definitions and bottlenecks, with explicit pseudocode and specs.
 3. EXPERIMENTAL EVALUATION & AUDIT (`code` / `reviewer`, depends on stages 1-2, `medium` or dependent `hard` capstones): benchmark the newly proposed mechanisms against the stage-1 baselines and audit mathematical/empirical soundness. Deep multi-step proofs and full adversarial suites can also be expanded as `hard` tasks in later waves once foundations are verified.
+SCOPING & INVARIANT RULES FOR `code` EXPERIMENTS:
+- Never bundle building a solver/harness, inventing a multi-map/dataset suite, AND running a multi-policy experiment into one task—split shared harness/suite creation into an upstream `code` task and wire dependent experiments via `depends_on: #k`.
+- Never tag multi-part `code` benchmarks or suite-generation experiments as `easy`.
+- When specifying an experimental trigger or pathology (e.g. inconsistent heuristics, closed-list reopening, tie-breaking traps), state the exact mathematical invariant required (e.g. an explicitly inconsistent heuristic verified to satisfy h(u) > c(u,v) + h(v) on at least one edge) rather than locking agents to a fragile example that may rarely trigger the effect.
 
 OUTPUT FORMAT (strict, machine-parsed):
 - Exactly one task per line, no blank lines, no markdown fences, no bullets, no prose.
