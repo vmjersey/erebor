@@ -93,6 +93,7 @@ class PaperAgentLoop:
         self._audit_history: list[dict[str, Any]] = []
         self._reviewer_notes: list[str] = []
         self._reviewer_turn_count: int = 0
+        self._retry_backoff_base: float = 2.0
         self._tool_ctx = ToolContext(workdir=artefacts_path)
         self._dispatcher = PaperToolDispatcher(self)
 
@@ -120,6 +121,45 @@ class PaperAgentLoop:
 
     def _llm_temp(self, default: float) -> float:
         return self.temperature if self.temperature is not None else default
+
+    def _call_llm_with_retry(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        stage: str = "",
+        label: str = "LLM call",
+        max_attempts: int = 3,
+        **kwargs: Any,
+    ) -> Any:
+        """Invoke an LLM method with retry + exponential backoff on transient `LLMConnectionError`."""
+        from ..agent_loop import _call_with_llm_overrides
+        from ..llm import LLMConnectionError
+
+        attempts = max(1, int(max_attempts))
+        for attempt in range(1, attempts + 1):
+            try:
+                return _call_with_llm_overrides(fn, *args, **kwargs)
+            except LLMConnectionError as exc:
+                if exc.is_fatal_auth_or_quota or attempt >= attempts:
+                    raise
+                delay = max(0.0, float(self._retry_backoff_base)) * (2 ** (attempt - 1))
+                short_err = str(exc).replace("\n", " ")[:160]
+                log.warning(
+                    "paper-agent %s failed (attempt %d/%d, %s); retrying in %.1fs",
+                    label,
+                    attempt,
+                    attempts,
+                    short_err,
+                    delay,
+                )
+                if stage:
+                    self._emit(
+                        stage,
+                        f"Transient LLM error during {label} (attempt {attempt}/{attempts}: {short_err}); retrying...",
+                    )
+                if delay > 0:
+                    time.sleep(delay)
+        raise RuntimeError(f"Unreachable retry exit for {label}")
 
     def _write_metadata_file(self, filename: str, content: str) -> Path | None:
         """Persist a paper-creation inspection artifact into both `paper_metadata/v<N>/` and `paper_metadata/`."""
@@ -951,7 +991,8 @@ class PaperAgentLoop:
         """Stage 0: Review EVERY verified task in dynamic context-safe batches so zero work is missed."""
         if not tasks or self.llm is None or not hasattr(self.llm, "chat"):
             return ""
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from ..llm import LLMConnectionError
 
         batches = self._batch_tasks_by_budget(tasks)
         self._batch_count = len(batches)
@@ -971,7 +1012,7 @@ class PaperAgentLoop:
             "Cite source task IDs as [#id] for traceability (the final paper author will strip them)."
         )
 
-        def _summarize_batch(idx_batch: tuple[int, list[dict[str, Any]]]) -> tuple[int, str, list[int]]:
+        def _summarize_batch(idx_batch: tuple[int, list[dict[str, Any]]]) -> tuple[int, str, list[int], str | None]:
             b_idx, batch = idx_batch
             tids = [int(t["id"]) for t in batch]
             blocks = [
@@ -983,51 +1024,91 @@ class PaperAgentLoop:
                 f"Batch {b_idx}/{len(batches)} covering {len(batch)} verified task(s) "
                 f"({', '.join(f'#{i}' for i in tids)}):\n\n" + "\n\n---\n\n".join(blocks)
             )
-            from ..agent_loop import _call_with_llm_overrides
-
-            digest = _call_with_llm_overrides(
-                self.llm.chat,
-                [
-                    {"role": "system", "content": batch_sys},
-                    {"role": "user", "content": user_msg},
-                ],
-                max_tokens=self.max_output_tokens,
-                temperature=self._llm_temp(0.1),
-            )
+            try:
+                digest = self._call_llm_with_retry(
+                    self.llm.chat,
+                    [
+                        {"role": "system", "content": batch_sys},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    stage="review_corpus",
+                    label=f"Stage 0 batch {b_idx}/{len(batches)}",
+                    max_tokens=self.max_output_tokens,
+                    temperature=self._llm_temp(0.1),
+                )
+            except LLMConnectionError as exc:
+                if exc.is_fatal_auth_or_quota:
+                    raise
+                err_msg = f"{type(exc).__name__}: {str(exc)[:180]}"
+                log.warning("paper-agent Stage 0 batch %d/%d failed after retries (%s)", b_idx, len(batches), err_msg)
+                self._emit(
+                    "review_corpus",
+                    f"Batch {b_idx}/{len(batches)} failed after retries ({err_msg}); preserving other batches",
+                )
+                return b_idx, "", tids, err_msg
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"{type(exc).__name__}: {str(exc)[:180]}"
+                log.warning("paper-agent Stage 0 batch %d/%d failed (%s)", b_idx, len(batches), err_msg)
+                self._emit(
+                    "review_corpus",
+                    f"Batch {b_idx}/{len(batches)} failed ({err_msg}); preserving other batches",
+                )
+                return b_idx, "", tids, err_msg
             tid_summary = ", ".join(f"#{i}" for i in tids)
             self._emit(
                 "review_corpus",
                 f"Reviewed batch {b_idx}/{len(batches)} ({len(batch)} task(s): {tid_summary})",
             )
-            return b_idx, (digest or "").strip(), tids
+            return b_idx, (digest or "").strip(), tids, None
 
         workers = min(self.thread_num, max(1, len(batches)))
-        results: list[tuple[int, str, list[int]]] = []
+        results: list[tuple[int, str, list[int], str | None]] = []
         if workers == 1:
-            results.append(_summarize_batch((1, batches[0])))
+            for item in enumerate(batches, 1):
+                results.append(_summarize_batch(item))
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                for res in pool.map(_summarize_batch, enumerate(batches, 1)):
-                    results.append(res)
+                future_map = {pool.submit(_summarize_batch, item): item[0] for item in enumerate(batches, 1)}
+                for fut in as_completed(future_map):
+                    results.append(fut.result())
 
         results.sort(key=lambda x: x[0])
         parts: list[str] = []
         batch_records: list[dict[str, Any]] = []
-        for (b_idx, text, tids), batch in zip(results, batches):
-            self.reviewed_task_ids.update(tids)
-            if text:
-                parts.append(f"## Batch {b_idx} (Tasks {', '.join(f'#{i}' for i in tids)})\n{text}")
-            batch_records.append(
-                {
-                    "batch": b_idx,
-                    "task_count": len(batch),
-                    "task_ids": tids,
-                    "titles": [str(t.get("title") or "") for t in batch],
-                    "input_chars": sum(len(str(t.get("result") or "")) for t in batch),
-                    "digest_chars": len(text),
-                    "digest": text,
-                }
-            )
+        succeeded_batches = 0
+        failed_batches = 0
+        for (b_idx, text, tids, err_msg), batch in zip(results, batches):
+            if err_msg is None:
+                succeeded_batches += 1
+                self.reviewed_task_ids.update(tids)
+                if text:
+                    parts.append(f"## Batch {b_idx} (Tasks {', '.join(f'#{i}' for i in tids)})\n{text}")
+            else:
+                failed_batches += 1
+                fallback_lines = "\n".join(
+                    f"- [#{t['id']}] {t['title']}: {(t.get('preview') or '')[:160]}"
+                    for t in batch
+                )
+                parts.append(
+                    f"## Batch {b_idx} (Tasks {', '.join(f'#{i}' for i in tids)} — digest unavailable; inspect via `read_task_results`)\n"
+                    f"{fallback_lines}"
+                )
+            rec: dict[str, Any] = {
+                "batch": b_idx,
+                "task_count": len(batch),
+                "task_ids": tids,
+                "titles": [str(t.get("title") or "") for t in batch],
+                "input_chars": sum(len(str(t.get("result") or "")) for t in batch),
+                "digest_chars": len(text),
+                "digest": text,
+            }
+            if err_msg is not None:
+                rec["error"] = err_msg
+            batch_records.append(rec)
+
+        if succeeded_batches == 0:
+            raise RuntimeError(f"All {len(batches)} Stage 0 corpus review batch(es) failed.")
+
         self.stage0_batches = batch_records
         self._write_metadata_file(
             "stage0_batches.json",
@@ -1035,6 +1116,8 @@ class PaperAgentLoop:
                 {
                     "total_tasks": len(tasks),
                     "batch_count": len(batches),
+                    "succeeded_batches": succeeded_batches,
+                    "failed_batches": failed_batches,
                     "char_budget": self._batch_char_budget(),
                     "batches": batch_records,
                 },
@@ -1048,14 +1131,12 @@ class PaperAgentLoop:
         # the authoring loop starts with a context-safe master digest covering all 100% of tasks.
         max_digest_chars = self._batch_char_budget()
         if len(combined) > max_digest_chars:
-            from ..agent_loop import _call_with_llm_overrides
-
             self._emit(
                 "review_corpus",
                 f"Consolidating {len(batches)} batch digests ({len(combined):,} chars) into master digest...",
             )
-            combined = (
-                _call_with_llm_overrides(
+            try:
+                consolidated = self._call_llm_with_retry(
                     self.llm.chat,
                     [
                         {
@@ -1071,11 +1152,22 @@ class PaperAgentLoop:
                         },
                         {"role": "user", "content": combined},
                     ],
+                    stage="review_corpus",
+                    label="Stage 0 master digest consolidation",
                     max_tokens=self.max_output_tokens,
                     temperature=self._llm_temp(0.1),
                 )
-                or combined[:max_digest_chars]
-            ).strip()
+                combined = (consolidated or combined[:max_digest_chars]).strip()
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "paper-agent Stage 0 consolidation failed (%s); keeping truncated combined batch digests",
+                    exc,
+                )
+                self._emit(
+                    "review_corpus",
+                    f"Master digest consolidation failed ({type(exc).__name__}); preserving truncated batch digests",
+                )
+                combined = combined[:max_digest_chars].rsplit("\n", 1)[0].rstrip()
 
         self.corpus_digest = combined
         if combined:
@@ -1088,9 +1180,10 @@ class PaperAgentLoop:
                 if r.strip().lower() not in seen:
                     seen.add(r.strip().lower())
                     self.source_refs.append(r)
+        fail_note = f" ({failed_batches} batch(es) fell back to task index)" if failed_batches else ""
         self._emit(
             "review_corpus",
-            f"Completed full review of all {len(self.reviewed_task_ids)}/{len(tasks)} verified task(s) "
+            f"Completed review of {len(self.reviewed_task_ids)}/{len(tasks)} verified task(s){fail_note} "
             f"({len(self.corpus_digest):,} char master digest)",
         )
         return self.corpus_digest
@@ -1272,15 +1365,15 @@ class PaperAgentLoop:
         if kg_brief:
             user_parts.append(f"=== KNOWLEDGE GRAPH STRUCTURAL BRIEF ===\n{kg_brief[:16000]}")
         try:
-            from ..agent_loop import _call_with_llm_overrides
-
             memo = (
-                _call_with_llm_overrides(
+                self._call_llm_with_retry(
                     self.llm.chat,
                     [
                         {"role": "system", "content": sys_prompt},
                         {"role": "user", "content": "\n\n".join(user_parts)},
                     ],
+                    stage="synthesize_links",
+                    label="Stage 0.5 cross-task synthesis",
                     max_tokens=self.max_output_tokens,
                     temperature=self._llm_temp(0.2),
                 )
@@ -1288,6 +1381,7 @@ class PaperAgentLoop:
             ).strip()
         except Exception as exc:  # noqa: BLE001
             log.warning("paper-agent Stage 0.5 cross-task synthesis failed (%s); continuing", exc)
+            self._emit("synthesize_links", f"Stage 0.5 synthesis error ({type(exc).__name__}: {str(exc)[:140]}); continuing")
             return ""
         if len(memo) > 24000:
             memo = memo[:23960].rsplit("\n", 1)[0].rstrip() + "\n... (truncated)"
@@ -1334,8 +1428,6 @@ class PaperAgentLoop:
         ):
             return ""
 
-        from ..agent_loop import _call_with_llm_overrides
-
         self._emit(
             "outline_blueprint",
             f"Stage 0.75: Building deep hierarchical outline blueprint ({self.outline_passes} pass(es))...",
@@ -1375,12 +1467,14 @@ class PaperAgentLoop:
 
         try:
             raw_bp = (
-                _call_with_llm_overrides(
+                self._call_llm_with_retry(
                     self.llm.chat,
                     [
                         {"role": "system", "content": architect_sys},
                         {"role": "user", "content": shared_context},
                     ],
+                    stage="outline_blueprint",
+                    label="Stage 0.75 outline pass 1",
                     max_tokens=self.max_output_tokens,
                     reasoning_effort="low",
                     temperature=self._llm_temp(0.2),
@@ -1389,6 +1483,7 @@ class PaperAgentLoop:
             ).strip()
         except Exception as exc:  # noqa: BLE001
             log.warning("paper-agent Stage 0.75 outline pass 1 failed (%s); continuing", exc)
+            self._emit("outline_blueprint", f"Stage 0.75 pass 1 error ({type(exc).__name__}: {str(exc)[:140]}); skipping blueprint")
             return ""
 
         blueprint = self._clean_outline_blueprint(raw_bp)
@@ -1428,7 +1523,7 @@ class PaperAgentLoop:
                     f"Stage 0.75: Outline critique & deepening pass {p_idx}/{self.outline_passes}...",
                 )
                 critique = (
-                    _call_with_llm_overrides(
+                    self._call_llm_with_retry(
                         self.llm.chat,
                         [
                             {"role": "system", "content": critic_sys},
@@ -1440,6 +1535,8 @@ class PaperAgentLoop:
                                 ),
                             },
                         ],
+                        stage="outline_blueprint",
+                        label=f"Stage 0.75 pass {p_idx}/{self.outline_passes} critique",
                         max_tokens=self.max_output_tokens,
                         reasoning_effort="low",
                         temperature=self._llm_temp(0.2),
@@ -1457,8 +1554,12 @@ class PaperAgentLoop:
                     )
                     break
 
+                self._emit(
+                    "outline_blueprint",
+                    f"Stage 0.75: Pass {p_idx}/{self.outline_passes} critique complete ({len(critique):,} chars); revising blueprint...",
+                )
                 raw_revised = (
-                    _call_with_llm_overrides(
+                    self._call_llm_with_retry(
                         self.llm.chat,
                         [
                             {"role": "system", "content": deepen_sys},
@@ -1470,6 +1571,8 @@ class PaperAgentLoop:
                                 ),
                             },
                         ],
+                        stage="outline_blueprint",
+                        label=f"Stage 0.75 pass {p_idx}/{self.outline_passes} revision",
                         max_tokens=self.max_output_tokens,
                         reasoning_effort="low",
                         temperature=self._llm_temp(0.2),
@@ -1487,6 +1590,10 @@ class PaperAgentLoop:
                     )
             except Exception as exc:  # noqa: BLE001
                 log.warning("paper-agent Stage 0.75 outline pass %d failed (%s); keeping previous blueprint", p_idx, exc)
+                self._emit(
+                    "outline_blueprint",
+                    f"Stage 0.75 pass {p_idx}/{self.outline_passes} error ({type(exc).__name__}: {str(exc)[:140]}); keeping previous blueprint",
+                )
                 break
 
         if len(blueprint) > 48000:
@@ -1507,8 +1614,6 @@ class PaperAgentLoop:
         rendered = self.manuscript.render()
         if not rendered.strip():
             return ""
-        from ..agent_loop import _call_with_llm_overrides
-
         self._emit("critique", "Running fresh-context Independent Reviewer #2 referee pass...")
         referee_sys = (
             "You are an independent, ruthless External Reviewer #2 (Conference Area Chair) seeing this completed "
@@ -1542,12 +1647,14 @@ class PaperAgentLoop:
             user_parts.append(f"=== STAGE 0 MANDATORY COVERAGE CHECKLIST ===\n{checklist}")
         try:
             report = (
-                _call_with_llm_overrides(
+                self._call_llm_with_retry(
                     self.llm.chat,
                     [
                         {"role": "system", "content": referee_sys},
                         {"role": "user", "content": "\n\n".join(user_parts)},
                     ],
+                    stage="critique",
+                    label="Independent Reviewer #2",
                     max_tokens=self.max_output_tokens,
                     reasoning_effort="low",
                     temperature=self._llm_temp(0.15),
@@ -1601,7 +1708,10 @@ class PaperAgentLoop:
                 self._review_all_tasks(tasks)
             except Exception as exc:  # noqa: BLE001
                 log.warning("paper-agent Stage 0 corpus review failed (%s); continuing with direct tools", exc)
-                self._emit("review_corpus", f"Corpus review error ({type(exc).__name__}); continuing with direct tools")
+                self._emit(
+                    "review_corpus",
+                    f"Corpus review error ({type(exc).__name__}: {str(exc)[:160]}); continuing with direct tools",
+                )
 
         toc = "\n".join(f"- [#{t['id']}] {t['title']}" for t in tasks)
         refs_preview = "\n".join(f"- {r}" for r in self.source_refs[:40])
@@ -1688,8 +1798,6 @@ class PaperAgentLoop:
                 content = ""
                 if hasattr(self.llm, "chat_tools"):
                     try:
-                        from ..agent_loop import _call_with_llm_overrides
-
                         call_kw: dict[str, Any] = {
                             "max_tokens": eff_max_tokens,
                             "reasoning_effort": eff_reasoning,
@@ -1705,10 +1813,12 @@ class PaperAgentLoop:
                                     call_kw["temperature"] = self.temperature
                             except (TypeError, ValueError):
                                 pass
-                        cr = _call_with_llm_overrides(
+                        cr = self._call_llm_with_retry(
                             self.llm.chat_tools,
                             messages,
                             PAPER_TOOLS,
+                            stage="llm_turn",
+                            label=f"Turn {turn}/{self.max_turns}",
                             **call_kw,
                         )
                         content = cr.content or ""

@@ -1170,6 +1170,151 @@ def test_outline_early_stop_and_independent_reviewer(tmp_path):
     assert "Conclusion should state exact bound W = N/2" in rev_txt
 
 
+def test_stage0_single_worker_reviews_all_batches(tmp_path):
+    """Regression: thread_num=1 with multiple batches must review EVERY batch, not just batch 1."""
+    from erebor.paper.loop import PaperAgentLoop
+    from erebor.store.db import TaskStore
+
+    store = TaskStore(tmp_path / "single_worker.db")
+    created_ids: list[int] = []
+    for i in range(1, 10):
+        t = store.add_task(f"Task {i}", f"Goal {i}", "research", 10, "verified", "o")
+        store.set_result(t.id, f"Finding {i}: " + ("detail " * 450))
+        created_ids.append(t.id)
+
+    class SimpleLLM:
+        def __init__(self) -> None:
+            self.config = type("_C", (), {"max_input_tokens": 5000, "max_output_tokens": 2048, "reasoning_effort": ""})()
+
+        def chat(self, messages, **_kw):
+            return f"Digest: {messages[-1]['content'][:80]}"
+
+    loop = PaperAgentLoop(
+        report_text="# Report\n\nSummary.",
+        question="Q?",
+        llm=SimpleLLM(),
+        store=store,
+        artefacts_path=str(tmp_path / "art"),
+        thread_num=1,
+    )
+    tasks = loop._verified_tasks_list()
+    digest = loop._review_all_tasks(tasks)
+    assert loop._batch_count >= 2
+    assert loop.reviewed_task_ids == set(created_ids)
+    assert len(loop.stage0_batches) == loop._batch_count
+    assert digest.strip()
+
+
+def test_stage0_retries_transient_error_and_preserves_partial_batches(tmp_path):
+    """Stage 0 must retry transient LLMConnectionError per batch and preserve completed batches if one fails."""
+    from erebor.llm import LLMConnectionError
+    from erebor.paper.loop import PaperAgentLoop
+    from erebor.store.db import TaskStore
+
+    store = TaskStore(tmp_path / "stage0_resilience.db")
+    created_ids: list[int] = []
+    for i in range(1, 13):
+        t = store.add_task(f"Task {i}", f"Goal {i}", "research", 10, "verified", "o")
+        store.set_result(t.id, f"Finding F{i}: " + ("detail " * 450))
+        created_ids.append(t.id)
+
+    attempts: dict[str, int] = {}
+
+    class FlakyBatchLLM:
+        def __init__(self) -> None:
+            self.config = type("_C", (), {"max_input_tokens": 5000, "max_output_tokens": 2048, "reasoning_effort": ""})()
+
+        def chat(self, messages, **_kw):
+            user_text = messages[-1]["content"]
+            # Identify batch number from header "Batch X/Y"
+            import re
+
+            m = re.search(r"Batch (\d+)/(\d+)", user_text)
+            key = f"batch-{m.group(1)}" if m else "consolidate"
+            attempts[key] = attempts.get(key, 0) + 1
+            # Batch 1 fails once with transient timeout, then succeeds on retry
+            if key == "batch-1" and attempts[key] == 1:
+                raise LLMConnectionError("http://llm", "APITimeoutError: Request timed out")
+            # Batch 2 always fails with transient timeout (exhausts retries)
+            if key == "batch-2":
+                raise LLMConnectionError("http://llm", "APITimeoutError: Connection reset")
+            # Master consolidation fails with timeout — must NOT discard the completed batch digests!
+            if key == "consolidate":
+                raise LLMConnectionError("http://llm", "APITimeoutError: Consolidation timed out")
+            return f"Digest for {key}: verified results."
+
+    events: list[tuple[str, str]] = []
+    loop = PaperAgentLoop(
+        report_text="# Report\n\nSummary.",
+        question="Q?",
+        llm=FlakyBatchLLM(),
+        store=store,
+        artefacts_path=str(tmp_path / "art"),
+        thread_num=4,
+        on_progress=lambda stage, msg, _md: events.append((stage, msg)),
+    )
+    loop._retry_backoff_base = 0.0
+    tasks = loop._verified_tasks_list()
+    digest = loop._review_all_tasks(tasks)
+
+    # Batch 1 was retried and succeeded; batch 2 failed after retries but other batches were preserved
+    assert attempts.get("batch-1", 0) == 2
+    assert attempts.get("batch-2", 0) >= 2
+    assert digest.strip()
+    assert "Digest for batch-1" in digest
+    # Completed tasks from non-failed batches are in reviewed_task_ids
+    assert len(loop.reviewed_task_ids) > 0
+    assert len(loop.reviewed_task_ids) < len(created_ids)
+    # stage0_batches.json and corpus_digest.md were written
+    assert (tmp_path / "art" / "paper_metadata" / "v1" / "stage0_batches.json").is_file()
+    assert (tmp_path / "art" / "paper_metadata" / "v1" / "corpus_digest.md").is_file()
+
+
+def test_chat_tools_retries_transient_connection_error(tmp_path):
+    """A single transient LLMConnectionError in the main tool loop must be retried, not abort to fallback."""
+    from erebor.llm import ChatResult, ChatToolCall, LLMConnectionError
+    from erebor.paper.loop import PaperAgentLoop
+
+    class FlakyToolLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.last_finish_reason = "stop"
+            self.config = type("_C", (), {"max_input_tokens": 32000, "max_output_tokens": 4096, "reasoning_effort": ""})()
+
+        def chat(self, messages, **_kw):
+            return "Digest."
+
+        def chat_tools(self, messages, tools, **_kw):
+            self.calls += 1
+            if self.calls == 1:
+                raise LLMConnectionError("http://llm", "APITimeoutError: transient blip")
+            if self.calls == 2:
+                return ChatResult(
+                    content="",
+                    tool_calls=[
+                        ChatToolCall(id="o1", name="set_outline", arguments={"title": "Recovered Paper", "sections": ["Intro", "Conclusion"]}),
+                        ChatToolCall(id="s1", name="write_section", arguments={"heading": "Intro", "content": "Body."}),
+                        ChatToolCall(id="s2", name="write_section", arguments={"heading": "Conclusion", "content": "Done."}),
+                        ChatToolCall(id="a1", name="set_abstract", arguments={"abstract": "Abs."}),
+                    ],
+                )
+            return ChatResult(content="", tool_calls=[ChatToolCall(id=f"f{self.calls}", name="finalize_paper", arguments={})])
+
+    llm = FlakyToolLLM()
+    loop = PaperAgentLoop(
+        report_text="# Report\n\nSummary.",
+        question="Q?",
+        llm=llm,
+        artefacts_path=str(tmp_path / "art"),
+        max_turns=8,
+    )
+    loop._retry_backoff_base = 0.0
+    out = loop.run()
+    assert "# Recovered Paper" in out
+    assert llm.calls >= 3
+
+
+
 
 
 
