@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from erebor.config import BudgetConfig
-from erebor.llm import Budget
+from erebor.config import BudgetConfig, LLMConfig
+from erebor.llm import Budget, LLMClient, TaggedBudget
 
 
 def test_record_uses_api_cost():
@@ -37,3 +37,24 @@ def test_no_caps():
     b = Budget()
     b.record(500, 500, cost=0.0, model="m")
     assert b.exhausted() is None
+
+
+def test_tagged_budget_and_llm_with_budget():
+    inner = Budget(pricing={"m": (1.0, 2.0)})
+    seen: list[tuple[int, int, float, str]] = []
+    tagged = TaggedBudget(inner, lambda i, o, c, m: seen.append((i, o, c, m)))
+
+    resolved = tagged.record(1_000_000, 500_000, cost=None, model="m")
+    assert resolved == pytest.approx(2.0)
+    assert inner.tokens_in == 1_000_000
+    assert inner.tokens_out == 500_000
+    assert inner.cost == pytest.approx(2.0)
+    assert seen == [(1_000_000, 500_000, pytest.approx(2.0), "m")]
+
+    # LLMClient.with_budget shares _client and config while swapping budget
+    llm = LLMClient(LLMConfig(model="m", api_key=""), inner)
+    cloned = llm.with_budget(tagged)
+    assert cloned is not llm
+    assert cloned.budget is tagged
+    assert cloned.config is llm.config
+    assert cloned._client is llm._client

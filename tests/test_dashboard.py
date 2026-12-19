@@ -1289,6 +1289,98 @@ def test_paper_viewer_renders_tables_and_math(tmp_path):
     assert "katex.min.css" in r.text
 
 
+def test_analytics_daemon_spend_breakdown_and_orchestrator_separation(client):
+    tc, store = client
+    t1 = store.add_task("Task A", "d", "code", 10, "verified", "o")
+    # Total run cost = $1.00: $0.50 task, $0.30 daemon ($0.20 paper + $0.08 kg + $0.02 embeddings), $0.20 orchestrator
+    store.record_global_usage(10_000, 5_000, 0.50, "worker-m")
+    store.record_task_usage(t1.id, "worker-m", 10_000, 5_000, 0.50)
+
+    store.record_global_usage(8_000, 4_000, 0.20, "daemon-llm")
+    store.record_daemon_usage("paper", "daemon-llm", 8_000, 4_000, 0.20)
+
+    store.record_global_usage(4_000, 1_000, 0.08, "daemon-llm")
+    store.record_daemon_usage("kg", "daemon-llm", 4_000, 1_000, 0.08)
+
+    store.record_global_usage(20_000, 0, 0.02, "embed-m")
+    store.record_daemon_usage("embeddings", "embed-m", 20_000, 0, 0.02)
+
+    store.record_global_usage(5_000, 2_000, 0.20, "orch-m")
+
+    r = tc.get("/analytics")
+    assert r.status_code == 200
+    assert "Daemon spend" in r.text
+    assert "Daemon Spend Breakdown" in r.text
+    assert "Paper Generation" in r.text
+    assert "KG Extraction" in r.text
+    assert "Embeddings" in r.text
+    assert "daemon-llm" in r.text
+    assert "embed-m" in r.text
+    # Total daemon spend = $0.3000 (30.0% of $1.00 total)
+    assert "$0.3000" in r.text
+    assert "30.0% of total" in r.text
+    # Daemon and orchestrator are shown separately in Performance by Agent Type
+    assert "chip-daemon" in r.text
+    assert "chip-orchestrator" in r.text
+    assert "$0.2000" in r.text  # orchestrator residual ($1.00 - $0.50 - $0.30)
+
+
+def test_analytics_daemon_spend_empty_state(client):
+    tc, _store = client
+    r = tc.get("/analytics")
+    assert r.status_code == 200
+    assert "Daemon Spend Breakdown" in r.text
+    assert "No daemon LLM or embedding spend recorded yet" in r.text
+
+
+def test_mcp_server_attributes_kg_spend_to_daemon_not_report_usage(tmp_path):
+    from types import SimpleNamespace
+    from erebor.config import LLMConfig
+    from erebor.llm import Budget, LLMClient
+    from erebor.mcp_server import EreborServer
+
+    store = TaskStore(tmp_path / "srv.db")
+    budget = Budget(pricing={"daemon-m": (1.0, 2.0), "orch-m": (1.0, 2.0)})
+    budget.on_record = lambda inp, out, cost, model: store.record_global_usage(inp, out, cost, model)
+
+    llm = LLMClient(LLMConfig(model="daemon-m", api_key="test-key"), budget)
+    fake_resp = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content='{"nodes":[{"name":"X","kind":"Symbol","summary":"s"}],"edges":[]}',
+                    tool_calls=None,
+                ),
+                finish_reason="stop",
+            )
+        ],
+        usage=SimpleNamespace(prompt_tokens=1000, completion_tokens=500, cost=0.05),
+    )
+    llm._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: fake_resp))
+    )
+
+    srv = EreborServer(store, None, budget, llm=llm)
+    t = store.add_task("T1", "desc", "research", 0, "verified", "o")
+    store.set_result(t.id, "result text")
+    srv._index_verified_task(t.id, store.get_task(t.id))
+
+    # Simulate external orchestrator report_usage (must NOT be attributed to daemon)
+    budget.record(2000, 1000, 0.10, "orch-m")
+
+    daemon_rows = store.get_daemon_usage()
+    assert len(daemon_rows) == 1
+    assert daemon_rows[0]["category"] == "kg"
+    assert daemon_rows[0]["model"] == "daemon-m"
+    assert daemon_rows[0]["tokens_in"] == 1000
+    assert daemon_rows[0]["tokens_out"] == 500
+    assert daemon_rows[0]["cost"] == pytest.approx(0.05)
+    assert daemon_rows[0]["calls"] == 1
+    # Global counters include both daemon KG ($0.05) and external ($0.10)
+    assert store.get_counters()["cost"] == pytest.approx(0.15)
+
+
+
 
 
 

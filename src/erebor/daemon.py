@@ -8,7 +8,7 @@ import time
 
 from .config import EreborConfig, load_problem
 from .dashboard.app import build_app
-from .llm import Budget, LLMClient, ModelUsage
+from .llm import Budget, LLMClient, ModelUsage, TaggedBudget
 from .logging import AuditLog, console, get_logger, setup_logging
 from .mcp_server import EreborServer
 from .store.db import TaskStore
@@ -37,13 +37,17 @@ class Daemon:
             )
 
         self.budget.on_record = lambda inp, out, cost, model: self.store.record_global_usage(inp, out, cost, model)
+        embeddings_budget = TaggedBudget(
+            self.budget,
+            lambda inp, out, cost, model: self.store.record_daemon_usage("embeddings", model, inp, out, cost),
+        )
         self.vectors = VectorStore(
             cfg.vector_db_path,
             cfg.embeddings if cfg.embeddings.api_key else None,
             chunk_chars=cfg.vector_chunk_chars,
             chunk_overlap=cfg.vector_chunk_overlap,
             max_distance=cfg.vector_max_distance,
-            budget=self.budget,
+            budget=embeddings_budget,
         )
         self.llm = LLMClient(cfg.llm, self.budget) if cfg.llm.api_key else None
         self.server = EreborServer(

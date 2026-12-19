@@ -24,6 +24,13 @@ from ..rendering import (
 
 _FALLBACK_PALETTE = ("#38bdf8", "#e6b74c", "#4ade80", "#c084fc", "#f97316", "#f472b6", "#22d3ee")
 
+_DAEMON_CATEGORY_META: dict[str, tuple[str, str]] = {
+    "kg": ("KG Extraction", "#a855f7"),
+    "paper": ("Paper Generation", "#14b8a6"),
+    "embeddings": ("Embeddings", "#38bdf8"),
+    "other": ("Other", "#94a3b8"),
+}
+
 
 def build_analytics_router(ctx: DashboardContext) -> APIRouter:
     router = APIRouter()
@@ -55,6 +62,14 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
                 f"<div class='sw-gauge'><div class='sw-gauge-fill {gcls}' style='width:{pct:.1f}%'></div></div>"
             )
 
+        daemon_usage_rows = store.get_daemon_usage() if hasattr(store, "get_daemon_usage") else []
+        daemon_by_cat = store.get_daemon_usage_by_category() if hasattr(store, "get_daemon_usage_by_category") else []
+        daemon_tin = sum(int(r.get("tokens_in", 0)) for r in daemon_usage_rows)
+        daemon_tout = sum(int(r.get("tokens_out", 0)) for r in daemon_usage_rows)
+        daemon_cost = sum(float(r.get("cost", 0.0)) for r in daemon_usage_rows)
+        daemon_calls = sum(int(r.get("calls", 0)) for r in daemon_usage_rows)
+        daemon_share_pct = (100.0 * daemon_cost / total_cost) if total_cost > 1e-9 else 0.0
+
         usage_kpi_cards = (
             f"<div class='sw-kpi-grid'>"
             f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Total tokens in</div><div class='sw-stat-value'>{tin:,}</div><small>prompt / input</small></div>"
@@ -63,6 +78,8 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             f"{_gauge(tot_tokens, max_tok, f'cap {max_tok:,}')}</div>"
             f"<div class='sw-card sw-kpi kpi-gold' style='margin:0'><div class='sw-stat-label'>Total cost</div><div class='sw-stat-value'>${total_cost:.4f}</div>"
             f"{_gauge(total_cost, max_money, f'cap ${max_money:.2f}')}</div>"
+            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Daemon spend</div><div class='sw-stat-value'>${daemon_cost:.4f}</div>"
+            f"<small>{daemon_share_pct:.1f}% of total · {daemon_tin + daemon_tout:,} tok</small></div>"
             f"</div>"
         )
 
@@ -211,7 +228,16 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             row["cost"] += float(by_task_usage.get(t.id, {}).get("cost", 0.0))
 
         task_attributed_cost = sum(d["cost"] for d in by_type.values())
-        orch_cost = max(0.0, float(total_cost) - task_attributed_cost)
+        orch_cost = max(0.0, float(total_cost) - task_attributed_cost - daemon_cost)
+        if daemon_cost > 1e-6:
+            by_type["daemon"] = {
+                "total": 0,
+                "verified": 0,
+                "first_pass": 0,
+                "failed": 0,
+                "requeues": 0,
+                "cost": daemon_cost,
+            }
         if orch_cost > 1e-6:
             by_type["orchestrator"] = {
                 "total": 0,
@@ -221,6 +247,57 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
                 "requeues": 0,
                 "cost": orch_cost,
             }
+
+        max_d_cost = max((float(r.get("cost", 0.0)) for r in daemon_usage_rows), default=0.0) or 1.0
+        daemon_table_rows = "".join(
+            (
+                f"<tr><td><b>{_escape(_DAEMON_CATEGORY_META.get(str(r.get('category') or ''), (str(r.get('category') or 'Other').title(), '#94a3b8'))[0])}</b></td>"
+                f"<td><code>{_escape(str(r.get('model') or '-'))}</code></td>"
+                f"<td>{int(r.get('calls', 0)):,}</td>"
+                f"<td>{int(r.get('tokens_in', 0)):,}</td>"
+                f"<td>{int(r.get('tokens_out', 0)):,}</td>"
+                f"<td><div class='sw-hbar-wrap'><span>${float(r.get('cost', 0.0)):.4f}</span>"
+                f"<div class='sw-hbar'><div class='sw-hbar-fill gold' style='width:{min(100.0, 100.0 * float(r.get('cost', 0.0)) / max_d_cost):.1f}%'></div></div></div></td>"
+                f"<td>{(100.0 * float(r.get('cost', 0.0)) / daemon_cost):.1f}%</td></tr>"
+                if daemon_cost > 1e-9
+                else f"<tr><td><b>{_escape(_DAEMON_CATEGORY_META.get(str(r.get('category') or ''), (str(r.get('category') or 'Other').title(), '#94a3b8'))[0])}</b></td>"
+                f"<td><code>{_escape(str(r.get('model') or '-'))}</code></td>"
+                f"<td>{int(r.get('calls', 0)):,}</td>"
+                f"<td>{int(r.get('tokens_in', 0)):,}</td>"
+                f"<td>{int(r.get('tokens_out', 0)):,}</td>"
+                f"<td>$0.0000</td><td>-</td></tr>"
+            )
+            for r in daemon_usage_rows
+        ) or _empty_row(7)
+        daemon_slices = [
+            (
+                _DAEMON_CATEGORY_META.get(str(c_row.get("category") or ""), (str(c_row.get("category") or "Other").title(), _FALLBACK_PALETTE[i % len(_FALLBACK_PALETTE)]))[0],
+                float(c_row.get("cost", 0.0)),
+                _DAEMON_CATEGORY_META.get(str(c_row.get("category") or ""), ("", _FALLBACK_PALETTE[i % len(_FALLBACK_PALETTE)]))[1],
+                f"${float(c_row.get('cost', 0.0)):.4f}",
+            )
+            for i, c_row in enumerate(daemon_by_cat)
+            if float(c_row.get("cost", 0.0)) > 0
+        ]
+        daemon_donut_html = (
+            f"<div style='margin-bottom:12px'>{_svg_donut(daemon_slices, f'${daemon_cost:.4f}', f'{daemon_share_pct:.1f}% of run')}</div>"
+            if daemon_slices
+            else ""
+        )
+        daemon_summary_line = (
+            f"<p class='dim' style='margin-top:0'><b>${daemon_cost:.4f}</b> ({daemon_share_pct:.1f}% of total run cost) "
+            f"&middot; {daemon_tin:,} tokens in / {daemon_tout:,} tokens out &middot; {daemon_calls:,} calls across KG extraction, paper generation, and embeddings.</p>"
+            if daemon_usage_rows
+            else "<p class='dim' style='margin-top:0'>No daemon LLM or embedding spend recorded yet (tracks KG extraction, paper generation, and embeddings).</p>"
+        )
+        daemon_spend_card = (
+            "<div class='sw-card'><h3>Daemon Spend Breakdown</h3>"
+            f"{daemon_summary_line}"
+            f"{daemon_donut_html}"
+            "<div class='sw-table-wrap'><table><thead><tr>"
+            "<th>Component</th><th>Model</th><th>Calls</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th><th>Daemon Share</th>"
+            f"</tr></thead><tbody>{daemon_table_rows}</tbody></table></div></div>"
+        )
 
         max_type_cost = max((d["cost"] for d in by_type.values()), default=0.0) or 1.0
         type_rows_list: list[str] = []
@@ -470,7 +547,10 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
                 if d["cost"] > 0
             ]
             agent_chart_title = "Cost by Agent Type"
-            agent_center = (f"${tot_type_cost:.4f}", "total cost" if orch_cost > 1e-6 else "attributed")
+            agent_center = (
+                f"${tot_type_cost:.4f}",
+                "total cost" if (orch_cost > 1e-6 or daemon_cost > 1e-6) else "attributed",
+            )
         else:
             agent_slices = [
                 (
@@ -523,6 +603,7 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             f"{usage_kpi_cards}"
             f"{summary_cards}"
             f"{charts_row}"
+            f"{daemon_spend_card}"
             f"{model_chart}"
             f"{model_solved_card}"
             f"{model_first_pass_card}"

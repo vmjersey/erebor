@@ -8,7 +8,7 @@ import threading
 from typing import Any
 
 from ..config import PaperConfig
-from ..llm import Budget, LLMClient
+from ..llm import Budget, LLMClient, TaggedBudget
 from ..paper import generate_research_paper, write_paper_markdown
 from ..store.db import RunState, TaskStore
 from ..store.vectors import VectorStore
@@ -25,10 +25,12 @@ class PaperJobRunner:
         artefacts_path: str,
         max_turns: int = 30,
         paper: PaperConfig | None = None,
+        budget: Budget | None = None,
     ) -> None:
         self._store = store
         self._vectors = vectors
         self._llm = llm
+        self._budget = budget
         self._artefacts_path = artefacts_path
         self._paper_cfg = paper or PaperConfig(max_turns=max(1, int(max_turns or 30)))
         self._max_turns = max(1, int(self._paper_cfg.max_turns or max_turns or 30))
@@ -162,10 +164,17 @@ class PaperJobRunner:
         def _worker() -> None:
             try:
                 paper_stats: dict[str, Any] = {}
+                paper_llm: Any = self._llm
+                if paper_llm is not None and hasattr(paper_llm, "with_budget") and self._budget is not None:
+                    tagged = TaggedBudget(
+                        self._budget,
+                        lambda inp, out, cost, model: self._store.record_daemon_usage("paper", model, inp, out, cost),
+                    )
+                    paper_llm = paper_llm.with_budget(tagged)
                 paper_text = generate_research_paper(
                     report_text,
                     question=rs.question,
-                    llm=self._llm,
+                    llm=paper_llm,
                     store=self._store,
                     vectors=self._vectors,
                     artefacts_path=self._artefacts_path,
@@ -221,6 +230,7 @@ class DashboardContext:
             artefacts_path=self.artefacts_path,
             max_turns=self.paper_max_turns,
             paper=self.paper,
+            budget=self.budget,
         )
 
     def artefact_path(self, relpath: str) -> Path:

@@ -180,6 +180,22 @@ class Budget:
         return None
 
 
+class TaggedBudget:
+    """Thin proxy around Budget that also invokes a callback with every recorded delta."""
+
+    def __init__(self, inner: Budget, on_record: Callable[[int, int, float, str], None]) -> None:
+        self._inner = inner
+        self._on_record = on_record
+
+    def record(self, input_tokens: int, output_tokens: int, cost: float | None, model: str) -> float:
+        resolved_cost = self._inner.record(input_tokens, output_tokens, cost, model)
+        self._on_record(int(input_tokens), int(output_tokens), float(resolved_cost), str(model or ""))
+        return resolved_cost
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 @dataclass
 class ChatToolCall:
     id: str
@@ -427,6 +443,15 @@ class LLMClient:
 
     def has_live_api_key(self) -> bool:
         return bool((self.config.api_key or "").strip())
+
+    def with_budget(self, budget: Any) -> "LLMClient":
+        """Return a lightweight view sharing the underlying OpenAI client with a different Budget."""
+        clone = object.__new__(LLMClient)
+        clone.config = self.config
+        clone.budget = budget
+        clone._local = threading.local()
+        clone._client = self._client
+        return clone
 
     def _require_client(self) -> OpenAI:
         if not self._client:

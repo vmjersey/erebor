@@ -749,5 +749,45 @@ def test_store_phase1_regressions(tmp_path):
     assert store.kg_stats()["nodes"] == 0
 
 
+def test_daemon_usage_recording_and_aggregation(tmp_path):
+    store = TaskStore(tmp_path / "daemon_usage.db")
+    assert store.get_daemon_usage() == []
+    assert store.get_daemon_usage_by_category() == []
+
+    store.record_daemon_usage("kg", "gpt-4o-mini", 1000, 200, 0.015)
+    store.record_daemon_usage("kg", "gpt-4o-mini", 500, 100, 0.005)
+    store.record_daemon_usage("paper", "gpt-4o", 4000, 1500, 0.08)
+    store.record_daemon_usage("embeddings", "text-embedding-3-small", 2000, 0, 0.002)
+
+    rows = store.get_daemon_usage()
+    assert len(rows) == 3
+    # Sorted by cost descending
+    assert rows[0]["category"] == "paper"
+    assert rows[0]["model"] == "gpt-4o"
+    assert rows[0]["calls"] == 1
+    assert rows[0]["cost"] == pytest.approx(0.08)
+
+    assert rows[1]["category"] == "kg"
+    assert rows[1]["calls"] == 2
+    assert rows[1]["tokens_in"] == 1500
+    assert rows[1]["tokens_out"] == 300
+    assert rows[1]["cost"] == pytest.approx(0.02)
+
+    assert rows[2]["category"] == "embeddings"
+    assert rows[2]["calls"] == 1
+    assert rows[2]["tokens_in"] == 2000
+    assert rows[2]["tokens_out"] == 0
+    assert rows[2]["cost"] == pytest.approx(0.002)
+
+    # Category aggregation sums across models
+    store.record_daemon_usage("kg", "gpt-4o", 1000, 500, 0.05)
+    by_cat = {r["category"]: r for r in store.get_daemon_usage_by_category()}
+    assert by_cat["kg"]["calls"] == 3
+    assert by_cat["kg"]["tokens_in"] == 2500
+    assert by_cat["kg"]["tokens_out"] == 800
+    assert by_cat["kg"]["cost"] == pytest.approx(0.07)
+
+
+
 
 

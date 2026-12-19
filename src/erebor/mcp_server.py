@@ -15,7 +15,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from .config import RESUME_CONTEXT_CHARS, AgentType, PodmanConfig
-from .llm import Budget
+from .llm import Budget, TaggedBudget
 from .logging import get_logger
 from .store.db import Agent, Task, TaskStore
 from .store.vectors import VectorStore
@@ -207,6 +207,17 @@ class EreborServer:
                 )
         return parent_results, parent_workdirs, parent_artefacts
 
+    def _daemon_llm(self, category: str) -> Any:
+        if self.llm is None:
+            return None
+        if hasattr(self.llm, "with_budget") and self.budget is not None:
+            tagged = TaggedBudget(
+                self.budget,
+                lambda inp, out, cost, model: self.store.record_daemon_usage(category, model, inp, out, cost),
+            )
+            return self.llm.with_budget(tagged)
+        return self.llm
+
     def _index_verified_task(self, task_id: int, task: Task) -> None:
         if self.vectors is not None:
             try:
@@ -223,7 +234,9 @@ class EreborServer:
         try:
             from .store.kg import extract_kg_from_task
 
-            payload = extract_kg_from_task(task.title or "", task.description or "", task.result or "", llm=self.llm)
+            payload = extract_kg_from_task(
+                task.title or "", task.description or "", task.result or "", llm=self._daemon_llm("kg")
+            )
             if payload.get("nodes") or payload.get("edges"):
                 counts = self.store.ingest_kg_payload(task_id, payload)
                 log.info(
@@ -651,7 +664,7 @@ class EreborServer:
             paper_text = generate_research_paper(
                 report_text,
                 question=rs.question,
-                llm=self.llm,
+                llm=self._daemon_llm("paper"),
                 store=self.store,
                 vectors=self.vectors,
                 artefacts_path=self.artefacts_path,

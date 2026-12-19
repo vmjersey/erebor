@@ -712,6 +712,59 @@ class TaskStore:
             )
             self._conn.commit()
 
+    def record_daemon_usage(self, category: str, model: str, tokens_in: int, tokens_out: int, cost: float) -> None:
+        """Accumulate daemon-internal token/cost usage, keyed by (category, model)."""
+        cat = (category or "other").strip().lower() or "other"
+        mdl = str(model or "").strip()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO daemon_usage(category, model, tokens_in, tokens_out, cost, calls) VALUES(?,?,?,?,?,1) "
+                "ON CONFLICT(category, model) DO UPDATE SET "
+                "tokens_in=tokens_in+excluded.tokens_in, "
+                "tokens_out=tokens_out+excluded.tokens_out, "
+                "cost=cost+excluded.cost, "
+                "calls=calls+1",
+                (cat, mdl, int(tokens_in), int(tokens_out), float(cost)),
+            )
+            self._conn.commit()
+
+    def get_daemon_usage(self) -> list[dict[str, Any]]:
+        """Per-(category, model) daemon usage rows, highest cost first."""
+        with self._lock:
+            return [
+                {
+                    "category": r["category"],
+                    "model": r["model"],
+                    "tokens_in": int(r["tokens_in"] or 0),
+                    "tokens_out": int(r["tokens_out"] or 0),
+                    "cost": float(r["cost"] or 0.0),
+                    "calls": int(r["calls"] or 0),
+                }
+                for r in self._conn.execute(
+                    "SELECT category, model, tokens_in, tokens_out, cost, calls "
+                    "FROM daemon_usage ORDER BY cost DESC, (tokens_in + tokens_out) DESC, category ASC, model ASC"
+                )
+            ]
+
+    def get_daemon_usage_by_category(self) -> list[dict[str, Any]]:
+        """Aggregated daemon usage grouped by category, highest cost first."""
+        with self._lock:
+            return [
+                {
+                    "category": r["category"],
+                    "tokens_in": int(r["tokens_in"] or 0),
+                    "tokens_out": int(r["tokens_out"] or 0),
+                    "cost": float(r["cost"] or 0.0),
+                    "calls": int(r["calls"] or 0),
+                }
+                for r in self._conn.execute(
+                    "SELECT category, SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out, "
+                    "SUM(cost) AS cost, SUM(calls) AS calls "
+                    "FROM daemon_usage GROUP BY category "
+                    "ORDER BY cost DESC, (SUM(tokens_in) + SUM(tokens_out)) DESC, category ASC"
+                )
+            ]
+
     def get_task_usage(self, task_id: int) -> list[dict]:
         """Per-model usage rows for a single task."""
         with self._lock:

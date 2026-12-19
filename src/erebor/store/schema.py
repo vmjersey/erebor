@@ -62,6 +62,15 @@ CREATE TABLE IF NOT EXISTS task_usage (
     cost REAL DEFAULT 0,
     PRIMARY KEY (task_id, model)
 );
+CREATE TABLE IF NOT EXISTS daemon_usage (
+    category TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    tokens_in INTEGER DEFAULT 0,
+    tokens_out INTEGER DEFAULT 0,
+    cost REAL DEFAULT 0,
+    calls INTEGER DEFAULT 0,
+    PRIMARY KEY (category, model)
+);
 CREATE TABLE IF NOT EXISTS embeddings (
     task_id INTEGER PRIMARY KEY,
     chroma_id TEXT
