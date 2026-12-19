@@ -1195,6 +1195,74 @@ def test_agent_inherits_per_difficulty_llms_from_daemon(tmp_path):
         h.shutdown()
 
 
+def test_compact_tool_history_preserves_recent_turns_and_skills():
+    import json
+    from erebor.agent_loop import _compact_tool_history
+
+    big_script = "print('step')\n" * 200  # ~2,600 chars
+    big_output = "exit_code: 0\n" + ("row data " * 300) + "\nFINAL_SUMMARY: ok"
+    big_skill = "# Skill: proof_sanity_check\n\n" + ("check rule " * 200)
+    big_write = "x = 1\n" * 200
+
+    messages = [
+        {"role": "system", "content": "S" * 5000},
+        {"role": "user", "content": "U" * 5000},
+        # Turn 1 (old): load_skill -> must NOT be compacted
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "load_skill", "arguments": json.dumps({"name": "proof_sanity_check"})}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": big_skill},
+        # Turn 2 (old): execute -> both code arg and tool output should be compacted
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "execute", "arguments": json.dumps({"code": big_script})}}],
+        },
+        {"role": "tool", "tool_call_id": "c2", "content": big_output},
+        # Turn 3 (old): write -> content arg compacted, path preserved
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "write", "arguments": json.dumps({"path": "bench.py", "content": big_write})}}],
+        },
+        {"role": "tool", "tool_call_id": "c3", "content": "wrote bench.py"},
+        # Turn 4 (recent): execute -> must remain verbatim
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c4", "type": "function", "function": {"name": "execute", "arguments": json.dumps({"code": big_script})}}],
+        },
+        {"role": "tool", "tool_call_id": "c4", "content": big_output},
+    ]
+
+    saved = _compact_tool_history(messages, keep_recent_turns=1)
+    assert saved > 4000
+    # System + initial user prompt untouched
+    assert len(messages[0]["content"]) == 5000
+    assert len(messages[1]["content"]) == 5000
+    # load_skill output untouched
+    assert messages[3]["content"] == big_skill
+    # Turn 2 execute args compacted to valid JSON & output compacted keeping head + tail
+    c2_args = json.loads(messages[4]["tool_calls"][0]["function"]["arguments"])
+    assert "compacted earlier execute script" in c2_args["code"]
+    assert messages[5]["content"].startswith("exit_code: 0")
+    assert "FINAL_SUMMARY: ok" in messages[5]["content"]
+    assert "compacted" in messages[5]["content"]
+    # Turn 3 write preserves path and compacts content
+    c3_args = json.loads(messages[6]["tool_calls"][0]["function"]["arguments"])
+    assert c3_args["path"] == "bench.py"
+    assert "compacted earlier write content" in c3_args["content"]
+    # Turn 4 (recent) completely untouched
+    c4_args = json.loads(messages[8]["tool_calls"][0]["function"]["arguments"])
+    assert c4_args["code"] == big_script
+    assert messages[9]["content"] == big_output
+    # Second call is idempotent (0 additional chars saved)
+    assert _compact_tool_history(messages, keep_recent_turns=1) == 0
+
+
+
 
 
 

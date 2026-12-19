@@ -87,6 +87,84 @@ def _exec_log_has_failure(log_text: str) -> bool:
     return bool(log_text and _EXEC_FAIL_RE.search(log_text))
 
 
+_COMPACT_START_TURN = 10
+_COMPACT_EVERY_TURNS = 8
+_COMPACT_KEEP_RECENT_TURNS = 5
+_COMPACT_ARG_MAX_CHARS = 400
+_COMPACT_TOOL_OUT_MAX_CHARS = 650
+_COMPACT_HEAD_CHARS = 300
+_COMPACT_TAIL_CHARS = 200
+
+
+def _compact_tool_history(messages: list[dict], *, keep_recent_turns: int = _COMPACT_KEEP_RECENT_TURNS) -> int:
+    """Compact older tool-call arguments and tool outputs in-place, preserving recent turns.
+
+    Leaves `messages[0:2]` (system + initial user prompt), the last `keep_recent_turns`
+    tool turns, and all `load_skill` outputs verbatim. Returns total characters saved.
+    """
+    turn_indices = [
+        i
+        for i in range(2, len(messages))
+        if messages[i].get("role") == "assistant" and messages[i].get("tool_calls")
+    ]
+    if len(turn_indices) <= keep_recent_turns:
+        return 0
+    cutoff = turn_indices[-keep_recent_turns]
+
+    saved = 0
+    call_names: dict[str, str] = {}
+    for idx in range(2, cutoff):
+        msg = messages[idx]
+        role = msg.get("role")
+        if role == "assistant" and msg.get("tool_calls"):
+            for tc in msg["tool_calls"]:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if not isinstance(fn, dict):
+                    continue
+                fn_name = str(fn.get("name") or "")
+                tc_id = tc.get("id")
+                if tc_id:
+                    call_names[str(tc_id)] = fn_name
+                raw_args = fn.get("arguments")
+                if fn_name not in ("execute", "write") or not isinstance(raw_args, str) or len(raw_args) <= _COMPACT_ARG_MAX_CHARS:
+                    continue
+                try:
+                    parsed = json.loads(raw_args)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(parsed, dict):
+                    continue
+                changed = False
+                if fn_name == "execute" and isinstance(parsed.get("code"), str) and len(parsed["code"]) > _COMPACT_ARG_MAX_CHARS:
+                    orig_len = len(parsed["code"])
+                    parsed["code"] = f"# [compacted earlier execute script: {orig_len} chars]"
+                    changed = True
+                elif fn_name == "write" and isinstance(parsed.get("content"), str) and len(parsed["content"]) > _COMPACT_ARG_MAX_CHARS:
+                    orig_len = len(parsed["content"])
+                    parsed["content"] = f"[compacted earlier write content: {orig_len} chars]"
+                    changed = True
+                if changed:
+                    new_args = json.dumps(parsed)
+                    if len(new_args) < len(raw_args):
+                        saved += len(raw_args) - len(new_args)
+                        fn["arguments"] = new_args
+        elif role == "tool":
+            tc_id = str(msg.get("tool_call_id") or "")
+            fn_name = call_names.get(tc_id, "tool")
+            if fn_name == "load_skill":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and len(content) > _COMPACT_TOOL_OUT_MAX_CHARS:
+                head = content[:_COMPACT_HEAD_CHARS].rstrip()
+                tail = content[-_COMPACT_TAIL_CHARS:].lstrip()
+                omitted = max(0, len(content) - len(head) - len(tail))
+                compact = f"{head}\n...[compacted {omitted:,} chars from earlier {fn_name} output]...\n{tail}"
+                if len(compact) < len(content):
+                    saved += len(content) - len(compact)
+                    msg["content"] = compact
+    return saved
+
+
 def _call_with_llm_overrides(
     fn,
     *args,
@@ -815,6 +893,18 @@ class AgentHarness:
                         ran_exec = True
                         wrote_since_exec = False
                 await self._execute_tool_calls(c, tid, task, result, tool_calls, messages)
+                if (
+                    tool_turns >= _COMPACT_START_TURN
+                    and (tool_turns - _COMPACT_START_TURN) % _COMPACT_EVERY_TURNS == 0
+                ):
+                    saved_chars = _compact_tool_history(messages, keep_recent_turns=_COMPACT_KEEP_RECENT_TURNS)
+                    if saved_chars > 0:
+                        await self._act(
+                            c,
+                            tid,
+                            "compact",
+                            f"compacted older tool history at turn {tool_turns} (saved ~{saved_chars // 4:,} est tokens)",
+                        )
                 if max_tool_turns >= 4 and tool_turns == max_tool_turns - 2:
                     await self._act(c, tid, "nudge", f"tool-budget warning ({tool_turns}/{max_tool_turns} turns used; 2 left)")
                     messages.append(
