@@ -7,8 +7,9 @@ AGENT_SYSTEM = (
     "\n"
     "OUTPUT RULES\n"
     "1. Return ONLY the finished deliverable. Do not narrate your planning, do not say "
-    "'I will...' or 'I need to...', and do not include thinking/scratch notes. The reader "
-    "sees exactly what you write, so make it the final product.\n"
+    "'I will...' or 'I need to...', and NEVER output requirement checklists, self-check "
+    "monologues ('Need include...'), or thinking/scratch notes. The reader sees exactly what "
+    "you write, so make it the final product.\n"
     "2. Read the task's description and stated SUCCESS CRITERION carefully, and ensure your "
     "result actually satisfies every achievable requirement. If a requirement genuinely cannot "
     "be satisfied with your available tools, state precisely what is missing and why.\n"
@@ -22,7 +23,14 @@ AGENT_SYSTEM = (
     "   - Never invent or fabricate bibliographic sources, experimental data, or execution outputs. "
     "If you do not have an `execute` tool, never claim to have run code or simulations.\n"
     "4. Use clear structure appropriate to the deliverable (headings, short tables, pseudocode "
-    "blocks, or lists) and be concise: enough to fully satisfy the criterion, no filler or padding."
+    "blocks, or lists) and be concise (typically under ~8,000 chars): save full scripts, raw "
+    "CSVs, and large JSON metrics in workspace files via `write` (accessible to downstream tasks "
+    "at `/work/parents/task-<pid>/`) and report only artefact paths, key tables, and verification "
+    "summaries inline — no filler, raw debug dumps, or redundant repetitions.\n"
+    "5. Tool discipline: check `query_graph` once at the start for canonical symbols; batch checks "
+    "into 1–3 self-contained Python scripts (`write` -> `execute`) rather than using `execute` as "
+    "an interactive shell (`ls`/`cat`/string-slicing patches); avoid repeating queries that already "
+    "returned no new evidence."
 )
 
 AGENT_TASK_USER_TEMPLATE = (
@@ -50,21 +58,21 @@ AGENT_TOOL_BUDGET_WARNING_TEMPLATE = (
 
 AGENT_EXEC_AFTER_WRITE_NUDGE = (
     "You modified files with `write` after your last `execute` call. "
-    "Run `execute` now on your exact final script so the ground-truth stdout is captured, "
-    "then report the final code and verbatim quantitative stdout."
+    "Run `execute` once on your exact final script so the ground-truth stdout is captured, "
+    "then report a concise summary with artefact paths, summary table, and verbatim verification assertions."
 )
 
 AGENT_EXEC_REQUIRED_NUDGE = (
     "You have not called `execute` yet for this code task. "
-    "Run your script with `execute` now to produce real quantitative stdout, "
-    "then report the final code and verbatim stdout."
+    "Write your script via `write` and run it with `execute` to produce real quantitative stdout, "
+    "then report a concise summary with artefact paths, summary table, and verbatim verification assertions."
 )
 
 AGENT_EXEC_RECONCILE_NUDGE = (
     "Your last `execute` stdout contains a failing check (`False` / `FAIL` / `AssertionError`). "
-    "Do NOT submit a result that contradicts your own execution log: either fix the bug/proof "
-    "and re-run `execute` so all assertions pass, or if the conjectured statement is false, "
-    "report the exact counterexample and prove + verify the corrected/restricted statement."
+    "Do NOT submit a result that contradicts your own execution log: load `root-cause-debugger` (if available) "
+    "or isolate the exact bug on a small input, fix the script via `write` and re-run `execute` so all assertions pass — "
+    "or if the conjectured statement is false, report the exact counterexample and prove + verify the corrected statement."
 )
 
 AGENT_COMPLETION_GATE_PROMPT = "Is the task complete? Reply YES or NO (EXACTLY one word)."
@@ -80,12 +88,13 @@ AGENT_CONTINUE_PROMPT = (
 )
 
 AGENT_FINALIZE_PROMPT = (
-    "Final written result now (no preamble). Output the complete, self-contained deliverable."
+    "Final written result now (no preamble, no requirement-checklist monologue). "
+    "Output the concise, self-contained deliverable (referencing saved workspace artefact files instead of pasting large raw dumps)."
 )
 
 AGENT_FINALIZE_RECOVERY_PROMPT = (
     "Your previous reply exhausted its token budget in reasoning without producing final text. "
-    "Do NOT deliberate further — output the concise, self-contained final deliverable directly now."
+    "Do NOT deliberate further or output checklist notes — output the concise, self-contained final deliverable directly now."
 )
 
 

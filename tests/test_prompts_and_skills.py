@@ -423,3 +423,21 @@ def test_load_skill_records_skill_activity_event(tmp_path):
     assert len(skill_events) == 1
     assert skill_events[0]["detail"] == "math-verifier"
     assert "math-verifier" in skill_events[0]["message"]
+
+
+def test_repo_skills_and_selective_catalog_prompt_validate():
+    from erebor.skills import format_skill_catalog
+
+    repo_root = Path(__file__).resolve().parent.parent
+    catalog = discover_skills(base_dir=repo_root)
+    for expected in ("experiment-runner", "math-verifier", "literature-grounding", "root-cause-debugger"):
+        assert expected in catalog
+        assert catalog[expected]["description"]
+
+    formatted = format_skill_catalog(catalog)
+    assert "AVAILABLE ON-DEMAND SKILLS" in formatted
+    assert "typically 0 skills on straightforward `easy` tasks" in formatted
+    assert "root-cause-debugger" in formatted
+    # No longer forces loading EVERY skill on turn 1
+    assert "FOR EVERY skill" not in formatted.upper()
+

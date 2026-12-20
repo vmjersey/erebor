@@ -1879,6 +1879,89 @@ def test_orchestrator_uses_dedicated_verifier_llm():
     assert calls == ["verifier", "main", "planner", "planner"]
 
 
+def test_expand_work_respects_backlog_gate_and_expansion_cap(server_env):
+    port = server_env["port"]
+    url = f"http://127.0.0.1:{port}/mcp"
+    store = server_env["store"]
+    _arm_running(store)
+
+    # 1 verified task + 3 already-queued tasks (at max_queued_tasks=3)
+    v = store.add_task("Verified root", "desc", "research", 10, "verified", "orchestrator")
+    q1 = store.add_task("Queued 1", "desc", "code", 5, "queued", "orchestrator")
+    q2 = store.add_task("Queued 2", "desc", "code", 5, "queued", "orchestrator")
+    q3 = store.add_task("Queued 3", "desc", "code", 5, "queued", "orchestrator")
+
+    cfg = EreborConfig(
+        max_decomposition_tasks=50,
+        max_decomposition_per_call=15,
+        max_expansion_per_call=2,
+        max_queued_tasks=3,
+    )
+    orch = Orchestrator(cfg)
+    orch.url = url
+    orch._decomposed_question = "Q?"
+
+    seen_per_call: list[int] = []
+
+    async def fake_expand(topic, per_call, existing_titles=None, diff_counts=None, kg_ctx=""):
+        seen_per_call.append(per_call)
+        return [(f"Child {i}", f"Do child {i}", "code", set(), "easy") for i in range(1, per_call + 3)]
+
+    orch._expand_topic = fake_expand  # type: ignore[method-assign]
+
+    async def _go():
+        async with EreborClient(url).connect() as c:
+            # 1) Queued == 3 >= max_queued_tasks (3): automatic expansion is paused
+            await orch._expand_work(c, run={"status": "running", "expand_request": 0})
+            assert seen_per_call == []
+
+            # 2) Drain one queued task -> queued == 2 < 3: expansion runs capped at max_expansion_per_call=2
+            store.transition(q1.id, "running")
+            await orch._expand_work(c, run={"status": "running", "expand_request": 0})
+            assert seen_per_call == [2]
+
+            # 3) Human expand_request bypasses backlog gate even when queued >= 3
+            assert len(store.get_tasks(["queued"])) >= 3
+            store.add_task("Verified 2", "desc", "research", 10, "verified", "orchestrator")
+            await orch._expand_work(c, run={"status": "running", "expand_request": 4})
+            assert seen_per_call == [2, 4]
+
+    asyncio.run(_go())
+    assert store.get_task(v.id).children_generated == 1
+
+
+def test_load_orchestrator_config_parses_backlog_and_expansion_caps(tmp_path):
+    from erebor.config import load_orchestrator_config
+
+    p = tmp_path / "orchestrator.toml"
+    p.write_text(
+        "max_decomposition_tasks = 150\n"
+        "max_decomposition_per_call = 15\n"
+        "max_expansion_per_call = 4\n"
+        "max_queued_tasks = 18\n",
+        encoding="utf-8",
+    )
+    cfg = load_orchestrator_config(p)
+    assert cfg.max_decomposition_per_call == 15
+    assert cfg.max_expansion_per_call == 4
+    assert cfg.max_queued_tasks == 18
+
+
+def test_parse_decomposition_handles_swapped_difficulty_and_type():
+    from erebor.decomposition import parse_decomposition
+
+    raw = (
+        "medium | planner | Expansion-set characterization lemma | Prove or falsify the lemma. | depends_on: #3\n"
+        "easy | reviewer | Audit metric loopholes | Audit the spec and proof. | depends_on: #3\n"
+    )
+    parsed = parse_decomposition(raw)
+    assert len(parsed) == 2
+    assert parsed[0] == ("Expansion-set characterization lemma", "Prove or falsify the lemma.", "planner", {3}, "medium")
+    assert parsed[1] == ("Audit metric loopholes", "Audit the spec and proof.", "reviewer", {3}, "easy")
+
+
+
+
 
 
 

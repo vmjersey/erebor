@@ -343,6 +343,8 @@ def test_exec_log_has_failure_detection():
     assert _exec_log_has_failure("AssertionError: sum != 1.0") is True
     assert _exec_log_has_failure("All<=5: ✗") is True
     assert _exec_log_has_failure("ALL PASS (<0.02): True\nsum=1.000000") is False
+    assert _exec_log_has_failure("TEST a vs b: p=0.317 significant=False\nconverged=False\nreopened=False") is False
+    assert _exec_log_has_failure("ok=False") is True
     assert _exec_log_has_failure("") is False
 
 
@@ -1260,6 +1262,106 @@ def test_compact_tool_history_preserves_recent_turns_and_skills():
     assert messages[9]["content"] == big_output
     # Second call is idempotent (0 additional chars saved)
     assert _compact_tool_history(messages, keep_recent_turns=1) == 0
+
+
+def test_requeued_planner_auto_injects_root_cause_debugger(tmp_path):
+    from erebor.config import AgentType
+
+    planner_type = AgentType(
+        id="planner",
+        name="Planner",
+        description="Planner",
+        system_prompt="Planner role.",
+        tools=["read", "write", "execute"],
+        skills=["proof_sanity_check"],
+        available_skills=[
+            {
+                "name": "root-cause-debugger",
+                "description": "Isolate root cause before editing.",
+                "content": "DEBUG MANDATE: 2-attempt cap.",
+            }
+        ],
+    )
+    cfg = AgentConfig(daemon_endpoint="http://127.0.0.1:8000/mcp", agent_types=[planner_type])
+    h = AgentHarness(cfg, name="agent-plan-dbg", workdir=str(tmp_path))
+    try:
+        msgs1, _ = h._build_initial_messages(
+            {"title": "T", "description": "D", "required_agent_type": "planner", "requeue_count": 1},
+            context=[],
+        )
+        assert "AUTO-INJECTED RETRY SKILL (root-cause-debugger)" in msgs1[0]["content"]
+        assert "DEBUG MANDATE: 2-attempt cap." in msgs1[0]["content"]
+        assert "root-cause-debugger" not in h._current_on_demand_skills
+    finally:
+        h.shutdown()
+
+
+def test_write_non_code_file_after_execute_does_not_nudge_rerun(monkeypatch, tmp_path):
+    from erebor.config import AgentType, LLMConfig
+    from erebor.llm import ChatResult, ChatToolCall
+    import erebor.tools as tools_mod
+
+    monkeypatch.setattr(tools_mod, "run_tool", lambda tc, ctx, args: "exit_code: 0\nALL ASSERTIONS PASSED\n")
+
+    code_type = AgentType(
+        id="code",
+        name="Code",
+        description="Code",
+        system_prompt="Code role.",
+        tools=["read", "write", "execute"],
+    )
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="sk-test", model="test-model"),
+        agent_types=[code_type],
+        max_loop_iterations=4,
+        max_tool_turns=10,
+    )
+    h = AgentHarness(cfg, name="agent-nudge", workdir=str(tmp_path))
+    nudges: list[str] = []
+
+    class FakeLLM:
+        last_finish_reason = "tool_calls"
+        last_from_reasoning = False
+        step = 0
+
+        def chat_tools(self, messages, tools, **_kw):
+            self.step += 1
+            if self.step == 1:
+                return ChatResult(
+                    content="",
+                    tool_calls=[ChatToolCall(id="t1", name="execute", arguments={"code": "print('ok')"})],
+                )
+            if self.step == 2:
+                return ChatResult(
+                    content="",
+                    tool_calls=[ChatToolCall(id="t2", name="write", arguments={"path": "summary.csv", "content": "a,b\n1,2\n"})],
+                )
+            self.last_finish_reason = "stop"
+            return ChatResult(content="Final concise summary referencing summary.csv.", tool_calls=[])
+
+        def chat(self, messages, **_kw):
+            self.last_finish_reason = "stop"
+            self.last_from_reasoning = False
+            if "Reply YES or NO" in messages[-1]["content"]:
+                return "YES"
+            return "Final concise summary referencing summary.csv."
+
+    class FakeCL:
+        async def tool(self, name, **kw):
+            if name == "task_activity" and kw.get("stage") == "nudge":
+                nudges.append(kw.get("message", ""))
+            return "{}"
+
+    h.llm = FakeLLM()  # type: ignore[assignment]
+    try:
+        out = asyncio.run(
+            h._work(FakeCL(), {"id": 5, "title": "T", "description": "D", "required_agent_type": "code", "difficulty": "easy"}, 5, [])
+        )
+    finally:
+        h.shutdown()
+
+    assert "summary.csv" in out
+    assert not any("run execute before finishing" in n for n in nudges)
 
 
 

@@ -18,9 +18,12 @@ max_followup_depth = 5
 escalate_on_requeue = true
 
 # Decomposition: grow the research question into a dependency tree toward this ceiling,
-# adding up to ~per_call sub-tasks each expand step (until the depth cap or early-stop).
+# starting with up to max_decomposition_per_call root tasks, then expanding verified tasks
+# by up to max_expansion_per_call children once queued tasks drop below max_queued_tasks.
 max_decomposition_tasks = 60
 max_decomposition_per_call = 15
+max_expansion_per_call = 4
+max_queued_tasks = 10
 max_decomposition_depth = 10
 allow_early_stop = true
 
@@ -29,7 +32,7 @@ allow_early_stop = true
 api_key = ""
 base_url = "https://openrouter.ai/api/v1"
 model = "~deepseek/deepseek-flash-latest"
-temperator = 0.7
+temperature = 0.7
 timeout = 390
 max_retries = 1 
 # max_input_tokens = 128000  # cap input tokens per request (0 = unlimited; context_length = max_input_tokens + max_output_tokens)
@@ -162,7 +165,7 @@ params = [
 id = "research"
 name = "Research"
 description = "Web & arXiv research: gathers state-of-the-art baselines and identifies open bottlenecks."
-system_prompt = "You are a research specialist who identifies accurate prior-art baselines, de-duplicates real sources with authors and dates, and pinpoints concrete theoretical or algorithmic bottlenecks motivating new designs."
+system_prompt = "You are a research specialist who identifies accurate prior-art baselines, de-duplicates real sources with authors and dates, and pinpoints concrete theoretical or algorithmic bottlenecks motivating new designs. Keep searches bounded to at most 8–12 queries total (arxiv_search and fetch_arxiv first, then web_search): if exact equations or parameters of a classic pre-arXiv or paywalled paper cannot be retrieved cleanly after 2–3 focused queries, report what was verified and mark unretrieved details explicitly as unverified rather than exhausting tool turns."
 tools = ["web_search", "arxiv_search", "fetch_arxiv", "read", "write"]
 skills = ["prior_context_check", "exact_theorem_verification"]
 
@@ -170,7 +173,7 @@ skills = ["prior_context_check", "exact_theorem_verification"]
 id = "code"
 name = "Code"
 description = "Implements novel algorithms and benchmarks them against baselines in a sandboxed container."
-system_prompt = "You are an experimental algorithmist who implements novel methods and baselines in Python inside the sandboxed container and evaluates them quantitatively."
+system_prompt = "You are an experimental algorithmist who implements novel methods and baselines in Python inside the sandboxed container and evaluates them quantitatively. First read parent contracts in /work/parents/task-<pid>/, write clean .py scripts via write and run them via execute (never patch via execute string replacement, and never end with a trailing ls/cat), run a 1-seed smoke check before scaling, cover all requested variants/maps, save full scripts/CSVs/JSONs as files, and keep your final text concise (artefact paths, summary table, and verbatim assertion output)."
 tools = ["read", "write", "execute"]
 skills = ["prior_context_check", "code_rigor_check"]
 
@@ -178,7 +181,7 @@ skills = ["prior_context_check", "code_rigor_check"]
 id = "planner"
 name = "Planner"
 description = "Invents novel algorithms, heuristics, and theoretical constructions with formal specifications."
-system_prompt = "You are an algorithmic innovator and theoretical designer. Deliver a self-contained document (Assumptions & Domain, Formal Statement or Pseudocode, Complete Proof/Analysis, and a compact Verification Summary)—never submit a raw script or debugging transcript."
+system_prompt = "You are an algorithmic innovator and theoretical designer. Deliver a self-contained document (Assumptions & Domain, Formal Statement or Pseudocode, Complete Proof/Analysis, and a compact Verification Summary)—never submit only a raw script or debugging transcript. Use execute ONLY for 1–3 fast batched small-N exact or symbolic sanity checks (sympy, fractions.Fraction, N <= 10)—leave large multi-seed parameter sweeps to code. Before finalizing, ensure every required theorem/proof is written in prose, all conditional branches are addressed, and every number matches your final execute stdout verbatim."
 tools = ["read", "write", "execute"]
 skills = ["prior_context_check", "proof_sanity_check", "adversarial_boundary_audit"]
 

@@ -146,7 +146,9 @@ class EreborConfig:
     max_requeues: int = 3  # 0 = unlimited: requeues granted per task before it's given up on
     escalate_on_requeue: bool = True  # bump easy -> medium -> hard on requeue/rewrite
     max_decomposition_tasks: int = 60  # ceiling for the number of sub-tasks to grow toward; 0 = unlimited
-    max_decomposition_per_call: int = 15  # how many sub-tasks a single decompose/expand call returns
+    max_decomposition_per_call: int = 15  # how many sub-tasks the initial decompose call returns
+    max_expansion_per_call: int = 4  # how many sub-tasks each verified-task expansion call returns (0 = use max_decomposition_per_call)
+    max_queued_tasks: int = 10  # pause automatic expansion while queued tasks >= this backlog cap (0 = unlimited)
     max_decomposition_depth: int = 10  # max depth of the sub-task dependency tree
     allow_early_stop: bool = True  # allow orchestrator to halt DAG expansion early once question is answered
     difficulty_target: dict[str, int] = field(default_factory=lambda: {"easy": 55, "medium": 30, "hard": 15})
@@ -283,6 +285,8 @@ class OrchestratorConfig:
     escalate_on_requeue: bool = True
     max_decomposition_tasks: int = 60
     max_decomposition_per_call: int = 15
+    max_expansion_per_call: int = 4
+    max_queued_tasks: int = 10
     max_decomposition_depth: int = 10
     allow_early_stop: bool = True
     difficulty_target: dict[str, int] = field(default_factory=lambda: {"easy": 55, "medium": 30, "hard": 15})
@@ -390,6 +394,8 @@ def _apply_orchestration_fields(cfg: EreborConfig | OrchestratorConfig, data: di
     cfg.escalate_on_requeue = bool(data.get("escalate_on_requeue", cfg.escalate_on_requeue))
     cfg.max_decomposition_tasks = int(data.get("max_decomposition_tasks", cfg.max_decomposition_tasks))
     cfg.max_decomposition_per_call = int(data.get("max_decomposition_per_call", cfg.max_decomposition_per_call))
+    cfg.max_expansion_per_call = int(data.get("max_expansion_per_call", cfg.max_expansion_per_call))
+    cfg.max_queued_tasks = int(data.get("max_queued_tasks", cfg.max_queued_tasks))
     cfg.max_decomposition_depth = int(data.get("max_decomposition_depth", cfg.max_decomposition_depth))
     cfg.allow_early_stop = bool(data.get("allow_early_stop", cfg.allow_early_stop))
     if isinstance(data.get("difficulty"), dict):

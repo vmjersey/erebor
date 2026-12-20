@@ -94,10 +94,18 @@ def parse_decomposition_line(
     raw_type = parts[0].strip("*_` ")
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_\-]{1,24}", raw_type):
         return None
+    first_tok = raw_type.lower()
     second_tok = parts[1].strip("*_` ").lower()
     if second_tok in ("difficulty", "<difficulty>", "[difficulty]"):
         return None
-    if len(parts) >= 4 and second_tok in TASK_DIFFICULTIES:
+    pool = allowed_types if allowed_types is not None else ALLOWED_AGENT_TYPES
+    if len(parts) >= 4 and first_tok in TASK_DIFFICULTIES and second_tok in pool:
+        # Handle models that swap the first two columns: `DIFFICULTY | TYPE | TITLE | DESCRIPTION`
+        difficulty = first_tok
+        raw_type = second_tok
+        title = parts[2]
+        desc = " | ".join(parts[3:]) or title
+    elif len(parts) >= 4 and second_tok in TASK_DIFFICULTIES:
         difficulty = second_tok
         title = parts[2]
         desc = " | ".join(parts[3:]) or title
@@ -108,7 +116,6 @@ def parse_decomposition_line(
     if title.strip().upper() in ("TITLE", "<TITLE>", "[TITLE]") or desc.strip().lower() in ("description", "desc", "<description>"):
         return None
     atype = map_agent_type(raw_type, allowed=allowed_types)
-    pool = allowed_types if allowed_types is not None else ALLOWED_AGENT_TYPES
     if atype in ("research", "extraction", "reviewer", "editor") and "code" in pool and needs_code_execution(title, desc):
         atype = "code"
     refs |= extract_refs(desc)

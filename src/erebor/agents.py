@@ -48,9 +48,8 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "name": "load_skill",
             "description": (
                 "Load the full instructions and verification gates for an on-demand skill listed in "
-                "AVAILABLE ON-DEMAND SKILLS. Call this on your first turn (in parallel if multiple skills "
-                "apply) before writing code, running benchmarks, or proving theorems whenever a task matches "
-                "a skill's scope."
+                "AVAILABLE ON-DEMAND SKILLS. Load only when genuinely needed (at most 1–2 matching skills "
+                "for non-trivial tasks, or `root-cause-debugger` when debugging a failing script)."
             ),
             "parameters": {
                 "type": "object",

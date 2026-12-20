@@ -70,8 +70,32 @@ def _bump_max_tokens(current: int | None, ceiling: int = _MAX_ADAPTIVE_OUTPUT_TO
 
 
 _EXEC_FAIL_RE = re.compile(
-    r"(?:AssertionError|Traceback \(most recent call last\)|:\s*False\b|=\s*False\b|\bALL\s+PASS\b.*False|\bFAIL(?:ED)?\b|✗)",
+    r"(?:AssertionError|Traceback \(most recent call last\)|:\s*False\b|\bALL\s+PASS\b.*False|\bFAIL(?:ED)?\b|✗)",
     re.IGNORECASE,
+)
+_EXEC_EQ_FALSE_RE = re.compile(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*==?\s*False\b", re.IGNORECASE)
+_BENIGN_FALSE_IDENTIFIERS = frozenset(
+    {
+        "significant",
+        "is_significant",
+        "sig",
+        "reject",
+        "rejected",
+        "converged",
+        "reachable",
+        "feasible",
+        "optimal",
+        "dominated",
+        "improved",
+        "better",
+        "monotone",
+        "unique",
+        "reopened",
+        "reopening",
+        "consistent",
+        "admissible",
+        "solvable",
+    }
 )
 
 
@@ -84,7 +108,14 @@ def _format_kg_response(res: Any, max_chars: int = 4000, max_edges_per_node: int
 
 def _exec_log_has_failure(log_text: str) -> bool:
     """Return True if the last container execution log contains an explicit check failure."""
-    return bool(log_text and _EXEC_FAIL_RE.search(log_text))
+    if not log_text:
+        return False
+    if _EXEC_FAIL_RE.search(log_text):
+        return True
+    for m in _EXEC_EQ_FALSE_RE.finditer(log_text):
+        if m.group(1).lower() not in _BENIGN_FALSE_IDENTIFIERS:
+            return True
+    return False
 
 
 _COMPACT_START_TURN = 10
@@ -576,7 +607,7 @@ class AgentHarness:
         )
         retry_skill_block = ""
         if (
-            (task.get("required_agent_type") or "") == "code"
+            (task.get("required_agent_type") or "") in ("code", "planner")
             and int(task.get("requeue_count") or 0) >= 1
             and "root-cause-debugger" in self._current_on_demand_skills
         ):
@@ -888,7 +919,9 @@ class AgentHarness:
                 tool_turns += 1
                 for tc in tool_calls:
                     if tc.name == "write":
-                        wrote_since_exec = True
+                        wpath = str((tc.arguments or {}).get("path") or "").strip().lower()
+                        if not wpath or wpath.endswith((".py", ".sh")):
+                            wrote_since_exec = True
                     elif tc.name == "execute":
                         ran_exec = True
                         wrote_since_exec = False
@@ -948,7 +981,8 @@ class AgentHarness:
                     await self._act(c, tid, "nudge", f"nudging agent to fix non-zero execute exit_code={self._last_exec_exit_code}")
                     nudge_msg = (
                         f"Your last `execute` call failed with non-zero exit_code={self._last_exec_exit_code}. "
-                        "Do NOT submit a result with failing execution or Podman errors — fix the code and re-run `execute` "
+                        "Do NOT submit a result with failing execution or Podman errors — load `root-cause-debugger` "
+                        "(if available) or bisect on a minimal input, fix the code via `write`, and re-run `execute` "
                         "until it exits with exit_code: 0."
                     )
                 else:

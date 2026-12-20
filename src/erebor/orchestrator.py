@@ -1151,9 +1151,16 @@ class Orchestrator:
                 return
             if ceiling and len(tasks) >= ceiling:
                 return
+            max_queued = int(getattr(self.cfg, "max_queued_tasks", 10) or 0)
+            if max_queued > 0:
+                queued_count = sum(1 for t in tasks if t.get("state") == "queued")
+                if queued_count >= max_queued:
+                    return
             if await self._maybe_early_stop(c, tasks, ceiling):
                 return
-            per_call = max(1, int(self.cfg.max_decomposition_per_call or 15))
+            decomp_per_call = max(1, int(self.cfg.max_decomposition_per_call or 15))
+            exp_per_call = int(getattr(self.cfg, "max_expansion_per_call", 0) or 0)
+            per_call = min(decomp_per_call, exp_per_call) if exp_per_call > 0 else decomp_per_call
             if ceiling:
                 per_call = min(per_call, ceiling - len(tasks))
             if per_call <= 0:

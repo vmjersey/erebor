@@ -321,11 +321,11 @@ def format_skill_catalog(catalog: dict[str, dict[str, str]]) -> str:
     if not catalog:
         return ""
     lines = [
-        "AVAILABLE ON-DEMAND SKILLS (FIRST-TURN PROTOCOL)",
-        "BEFORE writing code, running experiments, deriving proofs, or drafting your final deliverable, "
-        "scan this catalog and call `load_skill(name)` for EVERY skill whose scope matches this task "
-        "(you may invoke multiple `load_skill` calls in parallel in a single turn). "
-        "Skipping a matching skill risks missing mandatory verification gates and getting requeued:",
+        "AVAILABLE ON-DEMAND SKILLS",
+        "Call `load_skill(name)` ONLY when a skill adds non-trivial methodology not already covered by your "
+        "role rules (typically 0 skills on straightforward `easy` tasks, and at most 1–2 matching skills on "
+        "`medium`/`hard` tasks — avoid loading redundant skills). If an `execute` script fails repeatedly or "
+        "this task was requeued, call `load_skill('root-cause-debugger')` before editing again:",
     ]
     for name, info in catalog.items():
         desc = (info.get("description") or "").strip()
