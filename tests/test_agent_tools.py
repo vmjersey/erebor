@@ -354,6 +354,70 @@ def test_agent_inherits_agent_types_from_daemon(tmp_path):
     assert any(t["function"]["name"] == "fetch_arxiv" for t in tools)
 
 
+def test_persist_execute_log_attaches_launched_script(tmp_path):
+    from erebor.agent_loop import _resolve_executed_script
+
+    h, _ = _harness(tmp_path)
+    script = tmp_path / "extremal_comb_check.py"
+    script_body = "def bound(n):\n    return n * (n - 1) // 2\nprint(bound(5))\n"
+    script.write_text(script_body, encoding="utf-8")
+
+    saved: dict[str, str] = {}
+
+    class RecordingClient:
+        async def tool(self, tool_name, **kwargs):
+            if tool_name == "save_artefact":
+                saved[kwargs["name"]] = kwargs["content"]
+            return "{}"
+
+    try:
+        asyncio.run(
+            h._persist_execute_log(
+                RecordingClient(),
+                19,
+                {"code": "exec(open('/work/extremal_comb_check.py').read())"},
+                "exit_code: 0\n10\n",
+            )
+        )
+    finally:
+        h.shutdown()
+
+    assert saved["extremal_comb_check.py"] == script_body
+    assert "# launcher: exec(open('/work/extremal_comb_check.py').read())" in saved["last_execute.py"]
+    assert "def bound(n):" in saved["last_execute.py"]
+    assert "exit_code: 0" in saved["last_execute.log"]
+
+    # Reject paths escaping workdir or pointing at read-only parent mounts
+    assert _resolve_executed_script("exec(open('/work/../etc/passwd.py').read())", str(tmp_path)) is None
+    assert _resolve_executed_script("exec(open('/work/parents/task-1/helper.py').read())", str(tmp_path)) is None
+
+
+def test_call_search_context_packs_valid_json_within_budget(tmp_path):
+    import json
+
+    h, _ = _harness(tmp_path)
+    long_hits = [
+        {"id": f"task-{i}", "task_id": i, "title": f"Task {i}", "text": ("word " * 550), "distance": 0.25 + i * 0.05}
+        for i in range(1, 5)
+    ]
+
+    class SearchClient:
+        async def tool(self, tool_name, **kwargs):
+            if tool_name == "search_context":
+                return json.dumps(long_hits)
+            return "{}"
+
+    try:
+        raw = asyncio.run(h._call_search_context(SearchClient(), {"query": "funnel bound", "k": 4}))
+    finally:
+        h.shutdown()
+
+    parsed = json.loads(raw)
+    assert isinstance(parsed, list)
+    assert len(parsed) >= 2
+    assert len(raw) <= 8000
+
+
 
 
 

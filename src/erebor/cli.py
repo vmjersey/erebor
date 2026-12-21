@@ -167,6 +167,14 @@ def _print_usage(usage: dict, prefix: str = "", indent: str = "  ") -> None:
     for m in usage.get("by_model") or []:
         model_cost = float(m.get("cost") or 0.0)
         print(f"{indent}{m.get('model')}: in={m.get('tokens_in')} out={m.get('tokens_out')} cost={model_cost:.4f}")
+    for d in usage.get("by_daemon") or []:
+        d_cost = float(d.get("cost") or 0.0)
+        cat = str(d.get("category") or "other")
+        mdl = str(d.get("model") or "-")
+        print(
+            f"{indent}daemon/{cat} ({mdl}): in={d.get('tokens_in')} out={d.get('tokens_out')} "
+            f"cost={d_cost:.4f} calls={d.get('calls', 0)}"
+        )
 
 
 def ctl_status(args) -> None:

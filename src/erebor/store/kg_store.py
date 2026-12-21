@@ -84,10 +84,12 @@ class KnowledgeGraphStore:
     ) -> dict[str, Any] | None:
         if not src_name.strip() or not dst_name.strip():
             return None
-        if normalize_entity_name(src_name) == normalize_entity_name(dst_name):
+        s_kind = normalize_node_kind(src_kind)
+        d_kind = normalize_node_kind(dst_kind)
+        if s_kind == d_kind and normalize_entity_name(src_name, kind=s_kind) == normalize_entity_name(dst_name, kind=d_kind):
             return None
-        src_node = self.upsert_node(src_name, src_kind, source_task_id=source_task_id)
-        dst_node = self.upsert_node(dst_name, dst_kind, source_task_id=source_task_id)
+        src_node = self.upsert_node(src_name, s_kind, source_task_id=source_task_id)
+        dst_node = self.upsert_node(dst_name, d_kind, source_task_id=source_task_id)
         norm_rel = normalize_relation(relation)
         clean_detail = " ".join(str(detail or "").split())[:180]
         now = _now_iso()
@@ -176,6 +178,26 @@ class KnowledgeGraphStore:
         by_kind = {str(r["kind"]): int(r["cnt"]) for r in rows}
         by_relation = {str(r["relation"]): int(r["cnt"]) for r in rel_rows}
         return {"nodes": n_nodes, "edges": n_edges, "by_kind": by_kind, "by_relation": by_relation}
+
+    def list_canonical_nodes(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Return top KG nodes ordered by degree then recency for entity reuse during extraction."""
+        lim = max(1, min(200, int(limit or 50)))
+        with self._lock:
+            deg_map = self._degree_map()
+            rows = self._conn.execute("SELECT id, name, kind, updated_at FROM kg_nodes").fetchall()
+        items = [
+            {
+                "id": int(r["id"]),
+                "name": str(r["name"] or ""),
+                "kind": str(r["kind"] or ""),
+                "degree": deg_map.get(int(r["id"]), 0),
+                "updated_at": str(r["updated_at"] or ""),
+            }
+            for r in rows
+        ]
+        items.sort(key=lambda x: (x["updated_at"], x["id"]), reverse=True)
+        items.sort(key=lambda x: x["degree"], reverse=True)
+        return items[:lim]
 
     @staticmethod
     def _build_query_filter(query: str, kind: str, task_id: int | None) -> tuple[str, list[Any], str, list[str]]:

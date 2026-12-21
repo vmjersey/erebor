@@ -32,6 +32,38 @@ _DAEMON_CATEGORY_META: dict[str, tuple[str, str]] = {
 }
 
 
+def _kpi_card(label: str, value_html: str, sub_html: str, tip: str, *, tone: str = "", value_cls: str = "") -> str:
+    """Render a KPI card with a hover tooltip explaining the metric and formula."""
+    card_cls = f"sw-card sw-kpi {tone}".strip()
+    val_cls = f"sw-stat-value {value_cls}".strip()
+    esc_tip = _escape(tip)
+    return (
+        f"<div class='{card_cls}' style='margin:0' data-tooltip='{esc_tip}' title='{esc_tip}'>"
+        f"<div class='sw-stat-label'>{label}</div>"
+        f"<div class='{val_cls}'>{value_html}</div>"
+        f"{sub_html}"
+        "</div>"
+    )
+
+
+def _card_head(title_html: str, tip: str, *, interactive: bool = True) -> str:
+    """Render a card title bar with a hover `?` badge explaining the card and calculation."""
+    esc_tip = _escape(tip)
+    if interactive:
+        return (
+            f"<div class='sw-card-head' data-tooltip='{esc_tip}' title='{esc_tip}'>"
+            f"<h3>{title_html}</h3>"
+            f"<span class='sw-help' tabindex='0' aria-label='{esc_tip}'>?</span>"
+            "</div>"
+        )
+    return (
+        "<div class='sw-card-head'>"
+        f"<h3>{title_html}</h3>"
+        f"<span class='sw-help' tabindex='0' aria-label='{esc_tip}'>?</span>"
+        "</div>"
+    )
+
+
 def build_analytics_router(ctx: DashboardContext) -> APIRouter:
     router = APIRouter()
     store = ctx.store
@@ -71,16 +103,40 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
         daemon_share_pct = (100.0 * daemon_cost / total_cost) if total_cost > 1e-9 else 0.0
 
         usage_kpi_cards = (
-            f"<div class='sw-kpi-grid'>"
-            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Total tokens in</div><div class='sw-stat-value'>{tin:,}</div><small>prompt / input</small></div>"
-            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Total tokens out</div><div class='sw-stat-value'>{tout:,}</div><small>completion / output</small></div>"
-            f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>Total tokens</div><div class='sw-stat-value'>{tot_tokens:,}</div>"
-            f"{_gauge(tot_tokens, max_tok, f'cap {max_tok:,}')}</div>"
-            f"<div class='sw-card sw-kpi kpi-gold' style='margin:0'><div class='sw-stat-label'>Total cost</div><div class='sw-stat-value'>${total_cost:.4f}</div>"
-            f"{_gauge(total_cost, max_money, f'cap ${max_money:.2f}')}</div>"
-            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Daemon spend</div><div class='sw-stat-value'>${daemon_cost:.4f}</div>"
-            f"<small>{daemon_share_pct:.1f}% of total · {daemon_tin + daemon_tout:,} tok</small></div>"
-            f"</div>"
+            "<div class='sw-kpi-grid'>"
+            + _kpi_card(
+                "Total tokens in",
+                f"{tin:,}",
+                "<small>prompt / input</small>",
+                "Total prompt/input tokens across the entire run (worker tasks, orchestrator LLM calls, and daemon KG/embeddings/paper calls), summed from persistent run counters.",
+            )
+            + _kpi_card(
+                "Total tokens out",
+                f"{tout:,}",
+                "<small>completion / output</small>",
+                "Total completion/output tokens across the entire run (worker tasks, orchestrator LLM calls, and daemon KG/paper calls), summed from persistent run counters.",
+            )
+            + _kpi_card(
+                "Total tokens",
+                f"{tot_tokens:,}",
+                _gauge(tot_tokens, max_tok, f"cap {max_tok:,}"),
+                "Combined run tokens (tokens_in + tokens_out) across all processes, compared against [budget].max_tokens when a token cap is configured.",
+                tone="kpi-ok",
+            )
+            + _kpi_card(
+                "Total cost",
+                f"${total_cost:.4f}",
+                _gauge(total_cost, max_money, f"cap ${max_money:.2f}"),
+                "Total run spend in USD across all models and processes (worker tasks + orchestrator + daemon), summed from provider costs or [pricing.*] estimates and compared against [budget].max_money.",
+                tone="kpi-gold",
+            )
+            + _kpi_card(
+                "Daemon spend",
+                f"${daemon_cost:.4f}",
+                f"<small>{daemon_share_pct:.1f}% of total &middot; {daemon_tin + daemon_tout:,} tok</small>",
+                "LLM and embedding spend incurred directly by the daemon process (KG extraction, paper generation, and ChromaDB embeddings). Share % = daemon_cost / total_cost.",
+            )
+            + "</div>"
         )
 
         per = store.get_model_usage()
@@ -90,8 +146,13 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             (m, float(d.get("cost", 0.0)), _FALLBACK_PALETTE[i % len(_FALLBACK_PALETTE)], f"${float(d.get('cost', 0.0)):.4f}")
             for i, (m, d) in enumerate(sorted_models)
         ]
+        model_share_tip = (
+            "Share of total run USD cost incurred by each model across all processes (workers, orchestrator, and daemon), "
+            "reconstructed from per-model run counters (cost.<model>)."
+        )
         model_chart = (
-            f"<div class='sw-card'><h3>Cost Share by Model</h3>"
+            f"<div class='sw-card sw-chart-card' data-tooltip='{_escape(model_share_tip)}' title='{_escape(model_share_tip)}'>"
+            f"{_card_head('Cost Share by Model', model_share_tip, interactive=False)}"
             f"{_svg_donut(model_slices, f'${total_cost:.4f}', f'{len(sorted_models)} models')}</div>"
             if any(v > 0 for _, v, _, _ in model_slices)
             else ""
@@ -103,8 +164,12 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             for m, d in sorted_models
         ) or _empty_row(4)
         model_breakdown = (
-            f"<div class='sw-card'><h3>By model</h3>"
-            f"<div class='sw-table-wrap'><table><thead><tr><th>Model</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr></thead>"
+            "<div class='sw-card'>"
+            + _card_head(
+                "By model",
+                "Run-wide input tokens, output tokens, and USD cost per model across workers, orchestrator, and daemon (from persisted per-model counters).",
+            )
+            + "<div class='sw-table-wrap'><table><thead><tr><th>Model</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr></thead>"
             f"<tbody>{model_rows}</tbody></table></div></div>"
             if per
             else ""
@@ -130,8 +195,12 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
                 f"<td>{m_tot}</td><td>${float(ms['cost']):.4f}</td></tr>"
             )
         model_solved_card = (
-            "<div class='sw-card'><h3>Tasks Solved by Model</h3>"
-            "<div class='sw-table-wrap'><table><thead><tr>"
+            "<div class='sw-card'>"
+            + _card_head(
+                "Tasks Solved by Model",
+                "Task outcomes attributed to the model from each task's latest claim event (falling back to highest-token model in task_usage). Share = model verified / all verified; Verify Rate = verified / (verified + failed); 1st-Pass Rate = zero-requeue verified / verified; Attributed Cost = sum of task_usage.cost billed to that model.",
+            )
+            + "<div class='sw-table-wrap'><table><thead><tr>"
             "<th>Model</th><th>Solved (Verified)</th><th>Share</th><th>Failed</th>"
             "<th>Verify Rate</th><th>1st-Pass Rate</th><th>Total Tasks</th><th>Attributed Cost</th>"
             f"</tr></thead><tbody>{''.join(solved_rows_list)}</tbody></table></div></div>"
@@ -168,8 +237,12 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
                 f"<td>{m_fp}</td><td>{m_retried}</td><td>{m_fail}</td><td>{m_judged}</td></tr>"
             )
         model_first_pass_card = (
-            "<div class='sw-card'><h3>First-Pass Rate by Model</h3>"
-            "<p class='dim' style='margin-top:0'>Zero-requeue verified tasks as a share of all judged (verified + failed) and verified tasks per model.</p>"
+            "<div class='sw-card'>"
+            + _card_head(
+                "First-Pass Rate by Model",
+                "How often each attributed model passes verification on the first attempt (requeue_count = 0). 1st-Pass (of Judged) = first_pass / (verified + failed); 1st-Pass (of Verified) = first_pass / verified.",
+            )
+            + "<p class='dim' style='margin-top:0'>Zero-requeue verified tasks as a share of all judged (verified + failed) and verified tasks per model.</p>"
             "<div class='sw-table-wrap'><table><thead><tr>"
             "<th>Model</th><th>1st-Pass (of Judged)</th><th>1st-Pass (of Verified)</th>"
             "<th>1st-Pass Verified</th><th>Retried Verified</th><th>Failed</th><th>Judged</th>"
@@ -191,8 +264,12 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             for u in by_task_rows
         ) or _empty_row(4)
         by_task_card = (
-            f"<div class='sw-card'><h3>By task</h3>"
-            f"<div class='sw-table-wrap'><table><thead><tr><th>Task</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr></thead>"
+            "<div class='sw-card'>"
+            + _card_head(
+                "By task",
+                "Worker LLM input/output tokens and USD cost per task, summed across all attempts and models in task_usage (excludes orchestrator verification/planning and daemon KG/embedding overhead).",
+            )
+            + "<div class='sw-table-wrap'><table><thead><tr><th>Task</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr></thead>"
             f"<tbody>{task_usage_rows}</tbody></table></div></div>"
             if by_task_rows
             else ""
@@ -228,15 +305,28 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             row["cost"] += float(by_task_usage.get(t.id, {}).get("cost", 0.0))
 
         task_attributed_cost = sum(d["cost"] for d in by_type.values())
+        kg_daemon_rows = [r for r in daemon_usage_rows if str(r.get("category") or "") == "kg"]
+        kg_cost = sum(float(r.get("cost", 0.0)) for r in kg_daemon_rows)
+        kg_calls = sum(int(r.get("calls", 0)) for r in kg_daemon_rows)
+        other_daemon_cost = max(0.0, daemon_cost - kg_cost)
         orch_cost = max(0.0, float(total_cost) - task_attributed_cost - daemon_cost)
-        if daemon_cost > 1e-6:
+        if kg_cost > 1e-6 or kg_calls > 0:
+            by_type["kg"] = {
+                "total": 0,
+                "verified": 0,
+                "first_pass": 0,
+                "failed": 0,
+                "requeues": 0,
+                "cost": kg_cost,
+            }
+        if other_daemon_cost > 1e-6:
             by_type["daemon"] = {
                 "total": 0,
                 "verified": 0,
                 "first_pass": 0,
                 "failed": 0,
                 "requeues": 0,
-                "cost": daemon_cost,
+                "cost": other_daemon_cost,
             }
         if orch_cost > 1e-6:
             by_type["orchestrator"] = {
@@ -291,8 +381,12 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             else "<p class='dim' style='margin-top:0'>No daemon LLM or embedding spend recorded yet (tracks KG extraction, paper generation, and embeddings).</p>"
         )
         daemon_spend_card = (
-            "<div class='sw-card'><h3>Daemon Spend Breakdown</h3>"
-            f"{daemon_summary_line}"
+            "<div class='sw-card'>"
+            + _card_head(
+                "Daemon Spend Breakdown",
+                "Daemon-internal LLM and embedding cost split by component (Paper Generation, KG Extraction, Embeddings) and model from daemon_usage. Daemon Share % = row_cost / total_daemon_cost.",
+            )
+            + f"{daemon_summary_line}"
             f"{daemon_donut_html}"
             "<div class='sw-table-wrap'><table><thead><tr>"
             "<th>Component</th><th>Model</th><th>Calls</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th><th>Daemon Share</th>"
@@ -341,8 +435,12 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
                 f"<td>{s_avg_req:.2f}</td><td>${s_cost:.4f}</td></tr>"
             )
         skill_card = (
-            "<div class='sw-card'><h3>Skill Effectiveness (On-Demand <code>load_skill</code>)</h3>"
-            "<div class='sw-table-wrap'><table><thead><tr>"
+            "<div class='sw-card'>"
+            + _card_head(
+                "Skill Effectiveness (On-Demand <code>load_skill</code>)",
+                "Verification efficiency across tasks that called load_skill(name). Verify Rate = verified / (verified + failed); 1st-Pass Rate = zero-requeue verified / verified; Attributed Cost = sum of task_usage.cost on tasks that loaded each skill.",
+            )
+            + "<div class='sw-table-wrap'><table><thead><tr>"
             "<th>Skill</th><th>Loads</th><th>Tasks</th><th>Verified</th><th>Failed</th>"
             "<th>Verify Rate</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Attributed Cost</th>"
             f"</tr></thead><tbody>{''.join(skill_rows_list)}</tbody></table></div></div>"
@@ -426,8 +524,12 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             )
 
         skill_adoption_card = (
-            "<div class='sw-card'><h3>On-Demand Skill Adoption (<code>load_skill</code>)</h3>"
-            f"<p class='dim' style='margin-top:0'><b>{n_any_skill} / {n_active_tasks}</b> tasks ({pct_any_all:.1f}%) loaded &ge;1 skill "
+            "<div class='sw-card'>"
+            + _card_head(
+                "On-Demand Skill Adoption (<code>load_skill</code>)",
+                "Share of non-removed tasks that loaded >=1 or 2+ distinct on-demand skills via load_skill, broken down by attributed model, difficulty, and required_agent_type.",
+            )
+            + f"<p class='dim' style='margin-top:0'><b>{n_any_skill} / {n_active_tasks}</b> tasks ({pct_any_all:.1f}%) loaded &ge;1 skill "
             f"&middot; <b>{n_multi_skill}</b> tasks ({pct_multi_all:.1f}%) loaded 2+ distinct skills.</p>"
             "<div class='sw-chart-grid'>"
             "<div class='sw-table-wrap'><h4>By Model</h4><table><thead><tr>"
@@ -508,8 +610,12 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
                     f"<td>{_fmt_dur(run_s)}</td><td>{_fmt_dur(idle_s)}</td></tr>"
                 )
         slow_card = (
-            "<div class='sw-card'><h3>Slow / Potentially Stuck Tasks</h3>"
-            "<div class='sw-table-wrap'><table><thead><tr>"
+            "<div class='sw-card'>"
+            + _card_head(
+                "Slow / Potentially Stuck Tasks",
+                "Currently running tasks whose elapsed duration since updated_at is >= 10 minutes or whose idle time since the latest task_activity event is >= 5 minutes.",
+            )
+            + "<div class='sw-table-wrap'><table><thead><tr>"
             "<th>Task</th><th>Agent</th><th>Difficulty</th><th>Running</th><th>Since Last Activity</th>"
             f"</tr></thead><tbody>{''.join(slow_rows_list)}</tbody></table></div></div>"
             if slow_rows_list
@@ -547,6 +653,11 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
                 if d["cost"] > 0
             ]
             agent_chart_title = "Cost by Agent Type"
+            agent_chart_tip = (
+                "Share of total run USD cost by role. Worker roles sum task_usage.cost for tasks of that required_agent_type; "
+                "kg sums daemon_usage KG extraction spend; daemon sums remaining daemon_usage (paper & embeddings); "
+                "orchestrator is residual non-task/non-daemon spend (total_cost - task_cost - daemon_cost)."
+            )
             agent_center = (
                 f"${tot_type_cost:.4f}",
                 "total cost" if (orch_cost > 1e-6 or daemon_cost > 1e-6) else "attributed",
@@ -563,12 +674,16 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
                 if d["total"] > 0
             ]
             agent_chart_title = "Tasks by Agent Type"
+            agent_chart_tip = "Distribution of all non-removed and removed tasks grouped by required_agent_type."
             agent_center = (str(total_tasks), "tasks")
+        state_chart_tip = "Breakdown of all tasks by lifecycle state (Verified, Running, Awaiting verify, Queued, Failed, Proposed)."
         charts_row = (
             f"<div class='sw-chart-grid'>"
-            f"<div class='sw-card' style='margin:0'><h3>Task State Distribution</h3>"
+            f"<div class='sw-card sw-chart-card' style='margin:0' data-tooltip='{_escape(state_chart_tip)}' title='{_escape(state_chart_tip)}'>"
+            f"{_card_head('Task State Distribution', state_chart_tip, interactive=False)}"
             f"{_svg_donut(state_slices, str(total_tasks), 'total tasks')}</div>"
-            f"<div class='sw-card' style='margin:0'><h3>{agent_chart_title}</h3>"
+            f"<div class='sw-card sw-chart-card' style='margin:0' data-tooltip='{_escape(agent_chart_tip)}' title='{_escape(agent_chart_tip)}'>"
+            f"{_card_head(agent_chart_title, agent_chart_tip, interactive=False)}"
             f"{_svg_donut(agent_slices, agent_center[0], agent_center[1])}</div>"
             f"</div>"
         )
@@ -577,8 +692,13 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
         e_pct = 100.0 * by_diff["easy"]["total"] / tot_active_diff
         m_pct = 100.0 * by_diff["medium"]["total"] / tot_active_diff
         h_pct = 100.0 * by_diff["hard"]["total"] / tot_active_diff
+        diff_bar_tip = (
+            "Actual share of non-removed tasks assigned each difficulty tier (tier_count / active_tasks * 100) "
+            "compared against the orchestrator's target mix."
+        )
         diff_bar_card = (
-            f"<div class='sw-card'><h3>Difficulty Mix (Actual vs Target)</h3>"
+            f"<div class='sw-card sw-chart-card' data-tooltip='{_escape(diff_bar_tip)}' title='{_escape(diff_bar_tip)}'>"
+            f"{_card_head('Difficulty Mix (Actual vs Target)', diff_bar_tip, interactive=False)}"
             f"<div style='font-size:.82rem; color:var(--muted); display:flex; justify-content:space-between'>"
             f"<span>Actual: Easy {e_pct:.0f}% · Medium {m_pct:.0f}% · Hard {h_pct:.0f}%</span>"
             f"<span>Target: Easy 55% · Medium 30% · Hard 15%</span></div>"
@@ -590,16 +710,47 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
         )
 
         summary_cards = (
-            f"<div class='sw-kpi-grid'>"
-            f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>Verification pass rate</div><div class='sw-stat-value ok'>{pass_rate:.1f}%</div><small>{len(verified_tasks)}/{judged} terminal judged</small></div>"
-            f"<div class='sw-card sw-kpi kpi-ok' style='margin:0'><div class='sw-stat-label'>First-pass verified</div><div class='sw-stat-value ok'>{first_pass_rate:.1f}%</div><small>{len(first_pass)}/{len(verified_tasks)} zero-requeue</small></div>"
-            f"<div class='sw-card sw-kpi' style='margin:0'><div class='sw-stat-label'>Throughput &amp; Avg Duration</div><div class='sw-stat-value'>{verified_per_hr:.1f}/hr</div><small>avg {avg_dur_label} / task</small></div>"
-            f"<div class='sw-card sw-kpi kpi-gold' style='margin:0'><div class='sw-stat-label'>Cost / verified task</div><div class='sw-stat-value'>${cost_per_verified:.4f}</div><small>avg {avg_requeues:.2f} requeues/task</small></div>"
-            f"<div class='sw-card sw-kpi kpi-bad' style='margin:0'><div class='sw-stat-label'>Productive vs Failed spend</div><div class='sw-stat-value'>${productive_cost:.4f}</div><small class='bad'>${wasted_cost:.4f} on failed tasks</small></div>"
-            f"</div>"
+            "<div class='sw-kpi-grid'>"
+            + _kpi_card(
+                "Verification pass rate",
+                f"{pass_rate:.1f}%",
+                f"<small>{len(verified_tasks)}/{judged} terminal judged</small>",
+                "Share of terminal judged tasks that passed verification: verified / (verified + failed) * 100 (excludes running, queued, awaiting verify, and removed tasks).",
+                tone="kpi-ok",
+                value_cls="ok",
+            )
+            + _kpi_card(
+                "First-pass verified",
+                f"{first_pass_rate:.1f}%",
+                f"<small>{len(first_pass)}/{len(verified_tasks)} zero-requeue</small>",
+                "Share of verified tasks that passed verification on their first attempt without any requeues: (verified with requeue_count = 0) / verified * 100.",
+                tone="kpi-ok",
+                value_cls="ok",
+            )
+            + _kpi_card(
+                "Throughput &amp; Avg Duration",
+                f"{verified_per_hr:.1f}/hr",
+                f"<small>avg {avg_dur_label} / task</small>",
+                "Verified tasks divided by elapsed run hours since started_at. Avg duration is the mean active runtime across completed/verified tasks.",
+            )
+            + _kpi_card(
+                "Cost / verified task",
+                f"${cost_per_verified:.4f}",
+                f"<small>avg {avg_requeues:.2f} requeues/task</small>",
+                "Direct worker LLM cost spent per verified task: sum(task_usage.cost for verified tasks) / len(verified tasks). Excludes failed/running tasks, orchestrator, and daemon spend.",
+                tone="kpi-gold",
+            )
+            + _kpi_card(
+                "Productive vs Failed spend",
+                f"${productive_cost:.4f}",
+                f"<small class='bad'>${wasted_cost:.4f} on failed tasks</small>",
+                "Productive spend is the sum of task_usage.cost on verified tasks; failed spend (subtitle) is the sum of task_usage.cost on failed tasks. Excludes running tasks, orchestrator, and daemon overhead.",
+                tone="kpi-bad",
+            )
+            + "</div>"
         )
         return _base_html("analytics") + (
-            f"<div class='sw-card'><h1>Run Analytics &amp; Usage</h1><p class='dim'>Token consumption, budget caps, verification efficiency, throughput, retry rates, and cost attribution across models, agent types, difficulties, and tasks.</p></div>"
+            "<div class='sw-card'><h1>Run Analytics &amp; Usage</h1><p class='dim'>Token consumption, budget caps, verification efficiency, throughput, retry rates, and cost attribution across models, agent types, difficulties, and tasks. Hover any KPI card or <code>?</code> header for its formula.</p></div>"
             f"{usage_kpi_cards}"
             f"{summary_cards}"
             f"{charts_row}"
@@ -609,21 +760,33 @@ def build_analytics_router(ctx: DashboardContext) -> APIRouter:
             f"{model_first_pass_card}"
             f"{diff_bar_card}"
             f"{slow_card}"
-            f"<div class='sw-card'><h3>Performance &amp; Cost by Difficulty</h3>"
-            f"<div class='sw-table-wrap'><table><thead><tr>"
-            f"<th>Difficulty</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Escalated</th><th>Attributed Cost</th>"
+            "<div class='sw-card'>"
+            + _card_head(
+                "Performance &amp; Cost by Difficulty",
+                "Non-removed task outcomes, 1st-Pass Rate (zero-requeue verified / verified), average requeues per task, escalated retries (requeued medium/hard tasks), and summed task_usage.cost grouped by difficulty.",
+            )
+            + "<div class='sw-table-wrap'><table><thead><tr>"
+            "<th>Difficulty</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Escalated</th><th>Attributed Cost</th>"
             f"</tr></thead><tbody>{diff_rows}</tbody></table></div></div>"
-            f"<div class='sw-card'><h3>Performance by Agent Type</h3>"
-            f"<div class='sw-table-wrap'><table><thead><tr>"
-            f"<th>Agent Type</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Attributed Cost</th>"
+            "<div class='sw-card'>"
+            + _card_head(
+                "Performance by Agent Type",
+                "Task volume, outcomes, 1st-Pass Rate (zero-requeue verified / verified), average requeues, and summed task_usage.cost by required_agent_type, plus separate rows for KG extraction (daemon_usage category='kg'), remaining daemon spend (paper & embeddings), and residual orchestrator spend (total_cost - task_cost - daemon_cost).",
+            )
+            + "<div class='sw-table-wrap'><table><thead><tr>"
+            "<th>Agent Type</th><th>Total</th><th>Verified</th><th>Failed</th><th>1st-Pass Rate</th><th>Avg Requeues</th><th>Attributed Cost</th>"
             f"</tr></thead><tbody>{type_rows}</tbody></table></div></div>"
             f"{skill_card}"
             f"{skill_adoption_card}"
             f"{model_breakdown}"
             f"{by_task_card}"
-            f"<div class='sw-card'><h3>Recent Retries &amp; Issues</h3>"
-            f"<div class='sw-table-wrap'><table><thead><tr>"
-            f"<th>Time</th><th>Task</th><th>Event</th><th>Detail</th>"
+            "<div class='sw-card'>"
+            + _card_head(
+                "Recent Retries &amp; Issues",
+                "Most recent 20 non-verified task events (requeues, failures, errors, or nudges) ordered newest first.",
+            )
+            + "<div class='sw-table-wrap'><table><thead><tr>"
+            "<th>Time</th><th>Task</th><th>Event</th><th>Detail</th>"
             f"</tr></thead><tbody>{issue_rows}</tbody></table></div></div>"
         ) + _end_html()
 

@@ -43,3 +43,30 @@ def test_vector_chunking_metadata_filter_and_distance_cutoff(tmp_path):
     assert vs.enabled is True
     vs_disabled = VectorStore(tmp_path / "vs2")
     assert vs_disabled.enabled is False
+
+
+def test_vector_defaults_and_fence_aware_chunking():
+    from erebor.config import EreborConfig
+    from erebor.store.vectors import (
+        DEFAULT_CHUNK_CHARS,
+        DEFAULT_CHUNK_OVERLAP,
+        DEFAULT_MAX_DISTANCE,
+        chunk_text,
+    )
+
+    cfg = EreborConfig()
+    assert DEFAULT_CHUNK_CHARS == cfg.vector_chunk_chars == 3000
+    assert DEFAULT_CHUNK_OVERLAP == cfg.vector_chunk_overlap == 300
+    assert DEFAULT_MAX_DISTANCE == cfg.vector_max_distance == 0.55
+
+    doc = (
+        "Intro paragraph.\n\n"
+        + ("Context background line.\n" * 6)
+        + "\n```python\n"
+        + "\n".join(f"line_{i} = {i}" for i in range(12))
+        + "\n```\n\n"
+        + "Closing summary paragraph.\n"
+    )
+    chunks = chunk_text(doc, chunk_chars=260, overlap=30)
+    assert len(chunks) >= 2
+    assert all(c.count("```") % 2 == 0 for c in chunks)

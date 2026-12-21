@@ -111,6 +111,7 @@ class EreborServer:
         artefacts_path: str = "artefacts",
         lease_ttl_seconds: float = 240.0,
         llm: Any = None,
+        kg_llm: Any = None,
         podman: PodmanConfig | None = None,
         max_requeues: int = 3,
         api_key: str = "",
@@ -126,6 +127,7 @@ class EreborServer:
         self.artefacts_path = artefacts_path
         self.lease_ttl_seconds = lease_ttl_seconds
         self.llm = llm
+        self.kg_llm = kg_llm if kg_llm is not None else llm
         self.podman = podman or PodmanConfig()
         self.max_requeues = int(max_requeues)
         self.api_key = (api_key or "").strip()
@@ -208,15 +210,16 @@ class EreborServer:
         return parent_results, parent_workdirs, parent_artefacts
 
     def _daemon_llm(self, category: str) -> Any:
-        if self.llm is None:
+        base = self.kg_llm if (category or "").strip().lower() == "kg" else self.llm
+        if base is None:
             return None
-        if hasattr(self.llm, "with_budget") and self.budget is not None:
+        if hasattr(base, "with_budget") and self.budget is not None:
             tagged = TaggedBudget(
                 self.budget,
                 lambda inp, out, cost, model: self.store.record_daemon_usage(category, model, inp, out, cost),
             )
-            return self.llm.with_budget(tagged)
-        return self.llm
+            return base.with_budget(tagged)
+        return base
 
     def _index_verified_task(self, task_id: int, task: Task) -> None:
         if self.vectors is not None:
@@ -234,8 +237,13 @@ class EreborServer:
         try:
             from .store.kg import extract_kg_from_task
 
+            existing_nodes = self.store.kg_canonical_nodes(limit=50)
             payload = extract_kg_from_task(
-                task.title or "", task.description or "", task.result or "", llm=self._daemon_llm("kg")
+                task.title or "",
+                task.description or "",
+                task.result or "",
+                llm=self._daemon_llm("kg"),
+                existing_nodes=existing_nodes,
             )
             if payload.get("nodes") or payload.get("edges"):
                 counts = self.store.ingest_kg_payload(task_id, payload)
@@ -748,6 +756,6 @@ class EreborServer:
         def kg() -> str:
             return json.dumps(self.store.query_kg(limit=KG_RESOURCE_LIMIT))
 
-        @s.resource("erebor://usage", name="usage", description="Token and cost counters (total plus per-model breakdown).")
+        @s.resource("erebor://usage", name="usage", description="Token and cost counters (total, per-model, and daemon category breakdowns).")
         def usage() -> str:
-            return json.dumps(self.budget.to_dict())
+            return json.dumps({**self.budget.to_dict(), "by_daemon": self.store.get_daemon_usage()})

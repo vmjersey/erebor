@@ -1862,6 +1862,9 @@ class TaskStore:
     def kg_cross_task_bridges(self, limit: int = 12, *, max_hops: int = 2) -> dict[str, Any]:
         return self._kg.cross_task_bridges(limit=limit, max_hops=max_hops)
 
+    def kg_canonical_nodes(self, limit: int = 50) -> list[dict[str, Any]]:
+        return self._kg.list_canonical_nodes(limit=limit)
+
     def get_task_grouping_signals(self, task_ids: Iterable[int]) -> dict[str, Any]:
         """Return DAG parent edges (`depends_on` + `followup_of`) and weighted KG entity affinities per task."""
         id_set = {int(i) for i in task_ids}

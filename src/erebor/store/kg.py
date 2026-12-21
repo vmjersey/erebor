@@ -6,6 +6,7 @@ theorems, assumptions, algorithms, experiments, and citations with high precisio
 """
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from typing import Any
@@ -102,8 +103,8 @@ def normalize_entity_name(name: str | None, kind: str | None = None) -> str:
         if dm:
             return f"doi:{dm.group(1).rstrip('.').lower()}"
 
-    # Strip surrounding LaTeX math delimiters ($...$) and leading backslash (\alpha -> alpha)
-    cleaned = raw.strip("$").strip()
+    # Strip surrounding LaTeX math delimiters ($...$), normalize Unicode dashes/minus, and trim leading backslash
+    cleaned = re.sub(r"[\u2010-\u2015\u2212]+", "-", raw.strip("$").strip())
     if cleaned.startswith("\\") and len(cleaned) > 1 and cleaned[1:].isalpha():
         cleaned = cleaned[1:]
 
@@ -120,6 +121,8 @@ def normalize_entity_name(name: str | None, kind: str | None = None) -> str:
     # Multi-word / concept normalization: split CamelCase, replace _ / - with spaces, strip outer punct
     split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", cleaned)
     de_sep = re.sub(r"[_\-]+", " ", split_camel)
+    if k == "Citation":
+        de_sep = re.sub(r"\band\b|&", " ", de_sep, flags=re.IGNORECASE)
     de_punct = re.sub(r"[().,;:]+", " ", de_sep)
     return " ".join(de_punct.lower().split())
 
@@ -212,41 +215,127 @@ def _heuristic_extract(title: str, result: str) -> dict[str, list[dict[str, Any]
     return {"nodes": nodes[:10], "edges": []}
 
 
+_KG_MAX_DELIVERABLE_CHARS = 12_000
+_KG_MIN_OUTPUT_TOKENS = 16_384
+
+
+def _clip_deliverable(body: str, max_chars: int = _KG_MAX_DELIVERABLE_CHARS) -> str:
+    """Keep head and tail of long deliverables so neither setup nor final results are lost."""
+    if len(body) <= max_chars:
+        return body
+    head = int(max_chars * 0.65)
+    tail = max_chars - head
+    return f"{body[:head]}\n\n...[middle {len(body) - max_chars} chars omitted]...\n\n{body[-tail:]}"
+
+
+def _format_existing_entities(existing_nodes: list[dict[str, Any]] | None, max_items: int = 50) -> str:
+    """Format existing high-degree KG nodes as a compact canonical-name reuse block."""
+    if not existing_nodes:
+        return ""
+    lines: list[str] = []
+    for n in existing_nodes[:max_items]:
+        if not isinstance(n, dict):
+            continue
+        name = " ".join(str(n.get("name") or "").split())[:100]
+        kind = normalize_node_kind(n.get("kind"))
+        if name:
+            lines.append(f"- [{kind}] {name}")
+    if not lines:
+        return ""
+    return (
+        "Existing canonical KG entities (reuse these exact `name` and `kind` values "
+        "when referring to the same concept instead of inventing synonyms):\n"
+        + "\n".join(lines)
+        + "\n\n"
+    )
+
+
+def _call_kg_chat(
+    llm: Any,
+    messages: list[dict[str, str]],
+    *,
+    max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
+) -> str:
+    """Call `llm.chat`, forwarding `max_tokens`/`reasoning_effort` only when accepted by its signature."""
+    extra: dict[str, Any] = {}
+    try:
+        params = inspect.signature(llm.chat).parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if max_tokens is not None and (has_varkw or "max_tokens" in params):
+            extra["max_tokens"] = max_tokens
+        if reasoning_effort is not None and (has_varkw or "reasoning_effort" in params):
+            extra["reasoning_effort"] = reasoning_effort
+    except (TypeError, ValueError):
+        pass
+    return str(llm.chat(messages, temperature=0.0, **extra) or "")
+
+
 def extract_kg_from_task(
     title: str,
     description: str,
     result: str,
     llm: Any = None,
+    existing_nodes: list[dict[str, Any]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Extract typed KG nodes & edges from a verified task deliverable.
 
-    Never raises: returns an empty or heuristic payload on LLM/parse failure so
-    KG ingestion never blocks task verification.
+    Never raises: retries once on truncated/empty JSON, then falls back to
+    heuristic extraction so KG indexing never blocks task verification.
     """
     body = (result or "").strip()
     if not body:
         return {"nodes": [], "edges": []}
     if llm is None:
         return _heuristic_extract(title, body)
+    canon_block = _format_existing_entities(existing_nodes)
     prompt = (
         f"Task title: {title}\n"
         f"Task goal: {(description or '')[:500]}\n\n"
-        f"Verified deliverable:\n{body[:6000]}"
+        f"{canon_block}"
+        f"Verified deliverable:\n{_clip_deliverable(body)}"
     )
+    messages = [
+        {"role": "system", "content": resolve_kg_prompt("extract")},
+        {"role": "user", "content": prompt},
+    ]
+    cfg_max = int(getattr(getattr(llm, "config", None), "max_output_tokens", 0) or 0)
+    first_max = max(cfg_max, _KG_MIN_OUTPUT_TOKENS)
     try:
-        raw = llm.chat(
-            [
-                {"role": "system", "content": resolve_kg_prompt("extract")},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.0,
-        )
+        raw = _call_kg_chat(llm, messages, max_tokens=first_max)
         parsed = _parse_json_object(raw)
         sanitized = _sanitize_payload(parsed)
         if sanitized["nodes"] or sanitized["edges"]:
             return sanitized
+        from_reasoning = bool(getattr(llm, "last_from_reasoning", False))
+        if not parsed or from_reasoning:
+            log.warning(
+                "kg extraction returned unusable output for %r (raw_len=%d, from_reasoning=%s); retrying compact",
+                title[:60],
+                len(raw),
+                from_reasoning,
+            )
+            retry_msgs = messages + [
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous reply could not be parsed as complete JSON. "
+                        "Return ONLY valid compact JSON with <=12 concise nodes and <=15 edges."
+                    ),
+                }
+            ]
+            raw2 = _call_kg_chat(llm, retry_msgs, max_tokens=max(first_max, 32768), reasoning_effort="low")
+            parsed2 = _parse_json_object(raw2)
+            sanitized2 = _sanitize_payload(parsed2)
+            if sanitized2["nodes"] or sanitized2["edges"]:
+                return sanitized2
+            log.warning(
+                "kg extraction retry failed for %r (raw_len=%d); falling back to heuristic",
+                title[:60],
+                len(raw2),
+            )
     except Exception as exc:  # noqa: BLE001
-        log.warning("kg extraction failed (%s); falling back to heuristic", type(exc).__name__)
+        log.warning("kg extraction failed for %r (%s); falling back to heuristic", title[:60], type(exc).__name__)
     return _heuristic_extract(title, body)
 
 

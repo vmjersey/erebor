@@ -10,29 +10,74 @@ import chromadb
 from ..config import EmbeddingsConfig
 from ..llm import embeddings_client
 
-DEFAULT_CHUNK_CHARS = 1500
-DEFAULT_CHUNK_OVERLAP = 200
-DEFAULT_MAX_DISTANCE = 0.75
+DEFAULT_CHUNK_CHARS = 3000
+DEFAULT_CHUNK_OVERLAP = 300
+DEFAULT_MAX_DISTANCE = 0.55
+
+
+def _line_fence_map(text: str) -> list[tuple[int, int, bool, bool]]:
+    """Return `(line_start, line_end, in_fence_after_line, is_blank)` for each line of `text`."""
+    entries: list[tuple[int, int, bool, bool]] = []
+    fence_tok = ""
+    pos = 0
+    for line in text.splitlines(keepends=True):
+        nxt = pos + len(line)
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            tok = "```" if stripped.startswith("```") else "~~~"
+            if not fence_tok:
+                fence_tok = tok
+            elif fence_tok == tok:
+                fence_tok = ""
+        entries.append((pos, nxt, bool(fence_tok), not stripped))
+        pos = nxt
+    return entries
+
+
+def _choose_split_point(
+    line_map: list[tuple[int, int, bool, bool]],
+    start: int,
+    end: int,
+    min_split: int,
+) -> int:
+    """Pick the latest boundary in `(min_split, end)`, preferring paragraph breaks outside code fences."""
+    outside_par = -1
+    outside_ln = -1
+    any_par = -1
+    any_ln = -1
+    for _lstart, lend, in_fence, is_blank in line_map:
+        if lend <= min_split:
+            continue
+        if lend >= end:
+            break
+        any_ln = lend
+        if is_blank:
+            any_par = lend
+        if not in_fence:
+            outside_ln = lend
+            if is_blank:
+                outside_par = lend
+    for cand in (outside_par, outside_ln, any_par, any_ln):
+        if cand > start:
+            return cand
+    return end
 
 
 def chunk_text(text: str, chunk_chars: int = DEFAULT_CHUNK_CHARS, overlap: int = DEFAULT_CHUNK_OVERLAP) -> list[str]:
-    """Split long task outputs into overlapping chunks aligned on paragraph/line boundaries."""
+    """Split long task outputs into overlapping chunks aligned on paragraph/line boundaries outside code fences."""
     text = (text or "").strip()
     if not text:
         return []
     if len(text) <= chunk_chars:
         return [text]
+    line_map = _line_fence_map(text)
     chunks: list[str] = []
     start = 0
     n = len(text)
     while start < n:
         end = min(n, start + chunk_chars)
         if end < n:
-            split_at = text.rfind("\n\n", start + chunk_chars // 2, end)
-            if split_at == -1:
-                split_at = text.rfind("\n", start + chunk_chars // 2, end)
-            if split_at != -1 and split_at > start:
-                end = split_at
+            end = _choose_split_point(line_map, start, end, start + chunk_chars // 2)
         piece = text[start:end].strip()
         if piece:
             chunks.append(piece)

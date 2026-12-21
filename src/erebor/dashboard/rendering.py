@@ -40,6 +40,7 @@ AGENT_TYPE_COLORS: dict[str, str] = {
     "synthesis": "#6366f1",
     "orchestrator": "#d97706",
     "daemon": "#14b8a6",
+    "kg": "#8b5cf6",
 }
 
 KG_KIND_COLORS: dict[str, str] = {
@@ -585,10 +586,41 @@ def _base_html(current: str = "queue") -> str:
         background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
         padding:1.15rem 1.35rem; margin-bottom:1.15rem; box-shadow:var(--shadow);
       }}
-      .sw-kpi{{border-top:3px solid var(--accent)}}
+      .sw-kpi{{border-top:3px solid var(--accent); position:relative}}
       .sw-kpi.kpi-ok{{border-top-color:var(--ok)}}
       .sw-kpi.kpi-gold{{border-top-color:var(--gold)}}
       .sw-kpi.kpi-bad{{border-top-color:var(--bad)}}
+      .sw-kpi[data-tooltip], .sw-card-head[data-tooltip], .sw-chart-card[data-tooltip]{{cursor:help; position:relative}}
+      .sw-kpi[data-tooltip]::before{{
+        content:"?"; position:absolute; top:.6rem; right:.7rem;
+        width:16px; height:16px; border-radius:999px; border:1px solid var(--border);
+        background:var(--surface-2); color:var(--muted); font-size:.68rem; font-weight:700;
+        display:flex; align-items:center; justify-content:center; line-height:1; opacity:.75;
+      }}
+      .sw-kpi[data-tooltip]:hover::before{{opacity:1; border-color:var(--accent); color:var(--accent)}}
+      .sw-card-head{{display:flex; align-items:center; gap:.45rem; margin-bottom:.5rem}}
+      .sw-card-head h3{{margin:0}}
+      .sw-help{{
+        display:inline-flex; align-items:center; justify-content:center;
+        width:17px; height:17px; border-radius:999px; border:1px solid var(--border);
+        background:var(--surface-2); color:var(--muted); font-size:.7rem; font-weight:700;
+        line-height:1; flex:none; opacity:.8; transition:all .15s ease;
+      }}
+      .sw-card-head:hover .sw-help, .sw-help:focus{{opacity:1; border-color:var(--accent); color:var(--accent); outline:none}}
+      .sw-kpi[data-tooltip]::after, .sw-card-head[data-tooltip]::after, .sw-chart-card[data-tooltip]::after{{
+        content:attr(data-tooltip);
+        position:absolute; left:0; top:calc(100% + 8px);
+        width:min(340px, 85vw); padding:.6rem .8rem; border-radius:8px;
+        background:#0f172a; color:#f8fafc; font-size:.76rem; font-weight:400; line-height:1.45;
+        box-shadow:0 8px 24px rgba(0,0,0,.32); border:1px solid #334155;
+        opacity:0; visibility:hidden; pointer-events:none;
+        transition:opacity .15s ease, visibility .15s ease; z-index:40; white-space:normal; text-align:left;
+      }}
+      .sw-kpi-grid > .sw-kpi[data-tooltip]:not(:first-child):not(:last-child)::after{{left:50%; transform:translateX(-50%)}}
+      .sw-kpi-grid > .sw-kpi[data-tooltip]:last-child::after{{left:auto; right:0}}
+      .sw-chart-card[data-tooltip]::after{{top:2.85rem; left:1.15rem}}
+      .sw-kpi[data-tooltip]:hover, .sw-card-head[data-tooltip]:hover, .sw-chart-card[data-tooltip]:hover{{z-index:25}}
+      .sw-kpi[data-tooltip]:hover::after, .sw-card-head[data-tooltip]:hover::after, .sw-card-head[data-tooltip]:focus-within::after, .sw-chart-card[data-tooltip]:hover::after{{opacity:1; visibility:visible}}
       .sw-banner{{
         background:linear-gradient(135deg, var(--surface) 0%, var(--surface-2) 100%);
         border:1px solid var(--border); border-left:4px solid var(--gold);
@@ -639,11 +671,11 @@ def _base_html(current: str = "queue") -> str:
       .chip-research{{border-color:#38bdf8; color:#0284c7}} .chip-planner{{border-color:#a855f7; color:#7e22ce}}
       .chip-code{{border-color:#10b981; color:#047857}} .chip-reviewer{{border-color:#f59e0b; color:#b45309}}
       .chip-extraction{{border-color:#06b6d4; color:#0e7490}} .chip-editor{{border-color:#ec4899; color:#be185d}}
-      .chip-synthesis{{border-color:#6366f1; color:#4338ca}} .chip-orchestrator{{border-color:#d97706; color:#b45309}} .chip-daemon{{border-color:#14b8a6; color:#0f766e}}
+      .chip-synthesis{{border-color:#6366f1; color:#4338ca}} .chip-orchestrator{{border-color:#d97706; color:#b45309}} .chip-daemon{{border-color:#14b8a6; color:#0f766e}} .chip-kg{{border-color:#8b5cf6; color:#6d28d9}}
       html[data-theme="dark"] .chip-research{{color:#38bdf8}} html[data-theme="dark"] .chip-planner{{color:#c084fc}}
       html[data-theme="dark"] .chip-code{{color:#34d399}} html[data-theme="dark"] .chip-reviewer{{color:#fbbf24}}
       html[data-theme="dark"] .chip-extraction{{color:#22d3ee}} html[data-theme="dark"] .chip-editor{{color:#f472b6}}
-      html[data-theme="dark"] .chip-synthesis{{color:#818cf8}} html[data-theme="dark"] .chip-orchestrator{{color:#fbbf24}} html[data-theme="dark"] .chip-daemon{{color:#2dd4bf}}
+      html[data-theme="dark"] .chip-synthesis{{color:#818cf8}} html[data-theme="dark"] .chip-orchestrator{{color:#fbbf24}} html[data-theme="dark"] .chip-daemon{{color:#2dd4bf}} html[data-theme="dark"] .chip-kg{{color:#c4b5fd}}
       .sw-stat-value.warn{{color:var(--warn)}}
       .sw-stat-pct{{font-size:.76rem; font-weight:500; color:var(--muted); margin-left:.2rem}}
       .sw-form{{display:inline}}

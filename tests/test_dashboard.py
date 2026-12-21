@@ -1319,8 +1319,11 @@ def test_analytics_daemon_spend_breakdown_and_orchestrator_separation(client):
     # Total daemon spend = $0.3000 (30.0% of $1.00 total)
     assert "$0.3000" in r.text
     assert "30.0% of total" in r.text
-    # Daemon and orchestrator are shown separately in Performance by Agent Type
+    # KG, remaining daemon (paper+embeddings), and orchestrator are shown separately in Performance by Agent Type
+    assert "chip-kg" in r.text
+    assert "$0.0800" in r.text
     assert "chip-daemon" in r.text
+    assert "$0.2200" in r.text  # remaining daemon ($0.20 paper + $0.02 embeddings)
     assert "chip-orchestrator" in r.text
     assert "$0.2000" in r.text  # orchestrator residual ($1.00 - $0.50 - $0.30)
 
@@ -1378,6 +1381,28 @@ def test_mcp_server_attributes_kg_spend_to_daemon_not_report_usage(tmp_path):
     assert daemon_rows[0]["calls"] == 1
     # Global counters include both daemon KG ($0.05) and external ($0.10)
     assert store.get_counters()["cost"] == pytest.approx(0.15)
+
+
+def test_analytics_cards_include_hover_descriptions_and_formulas(client):
+    tc, store = client
+    t1 = store.add_task("T1", "d", "code", 10, "verified", "o")
+    t2 = store.add_task("T2", "d", "planner", 10, "failed", "o")
+    store.record_global_usage(1000, 500, 0.05, "m1")
+    store.record_task_usage(t1.id, "m1", 600, 300, 0.03)
+    store.record_task_usage(t2.id, "m1", 200, 100, 0.01)
+    store.record_daemon_usage("kg", "m1", 200, 100, 0.01)
+    store.add_activity(t1.id, "skill", "loaded skill 'math-verifier' (400 chars)", detail="math-verifier")
+
+    r = tc.get("/analytics")
+    assert r.status_code == 200
+    assert "data-tooltip=" in r.text
+    assert "class='sw-help'" in r.text
+    assert "sum(task_usage.cost for verified tasks) / len(verified tasks)" in r.text
+    assert "verified / (verified + failed) * 100" in r.text
+    assert "(verified with requeue_count = 0) / verified * 100" in r.text
+    assert "daemon_cost / total_cost" in r.text
+    assert "total_cost - task_cost - daemon_cost" in r.text
+
 
 
 

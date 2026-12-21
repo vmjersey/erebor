@@ -22,9 +22,9 @@ max_requeues = 3
 # Embedded ChromaDB vector store and semantic-search tuning
 [vector_db]
 path = "./vector_store"
-chunk_chars = 1500
-chunk_overlap = 200
-max_distance = 0.75
+chunk_chars = 3000
+chunk_overlap = 300
+max_distance = 0.55
 
 [llm]
 api_key = ""            # set your API key (env or here)
@@ -34,8 +34,16 @@ temperature = 0.2
 timeout = 60            # per-request timeout (seconds); prevents hangs on unresponsive endpoints
 max_retries = 1
 # max_input_tokens = 128000  # cap input tokens per request (0 = unlimited; context_length = max_input_tokens + max_output_tokens)
-# max_output_tokens = 8192   # cap output tokens per completion (default 8192)
+# max_output_tokens = 16384  # cap output tokens per completion (daemon default 8192; 16384+ recommended for reasoning/KG extraction)
 # ca_file = "/path/to/ca-bundle.pem"  # optional custom PEM CA bundle (also inherited by [embeddings])
+
+# Optional dedicated LLM for Knowledge Graph entity/relationship extraction (`[llm.kg]`).
+# Inherits any omitted fields (api_key, base_url, timeout, ca_file, etc.) from `[llm]` above.
+# [llm.kg]
+# model = "openai/gpt-oss-20b"
+# temperature = 0.0
+# max_output_tokens = 16384
+# reasoning_effort = "low"
 
 [embeddings]
 api_key = ""            # falls back to [llm].api_key when empty

@@ -1364,6 +1364,315 @@ def test_write_non_code_file_after_execute_does_not_nudge_rerun(monkeypatch, tmp
     assert not any("run execute before finishing" in n for n in nudges)
 
 
+def test_tool_dedup_guard_escalates_repeated_noop_write():
+    from erebor.agent_workspace import ToolDedupGuard
+
+    guard = ToolDedupGuard()
+    args = {"path": "trap_check.py", "content": "print(1)\n"}
+    assert guard.check_and_record(7, "write", args) is None
+    first_dup = guard.check_and_record(7, "write", args)
+    second_dup = guard.check_and_record(7, "write", args)
+    assert first_dup is not None
+    assert second_dup is not None
+    assert "REPEATED NO-OP WRITE" in second_dup
+    assert first_dup != second_dup
+
+    exec_args = {"code": "exec(open('/work/trap_check.py').read())"}
+    assert guard.check_and_record(7, "execute", exec_args) is None
+    exec_dup = guard.check_and_record(7, "execute", exec_args)
+    assert exec_dup is not None
+    assert "ALREADY EXECUTED" in exec_dup
+
+
+def test_failed_task_uploads_staged_artefacts_before_mark_failed(tmp_path):
+    from pathlib import Path
+    from erebor.podman_runner import PodmanError
+
+    staged_dir = tmp_path / "staged"
+    staged_dir.mkdir()
+
+    class _FailClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict]] = []
+
+        async def tool(self, tool_name: str, **kwargs: object) -> str:
+            self.calls.append((tool_name, kwargs))
+            if tool_name == "claim_task":
+                return json.dumps(
+                    {
+                        "claimed": True,
+                        "task": {"id": 19, "title": "Code fail", "description": "d", "required_agent_type": "code"},
+                        "workdir": str(staged_dir),
+                        "lease_ttl": 240000.0,
+                    }
+                )
+            if tool_name == "search_context":
+                return "[]"
+            return "{}"
+
+    cfg = AgentConfig(llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"))
+    harness = AgentHarness(cfg, name="test", workdir=str(tmp_path / "ws"))
+
+    async def _fail_after_writing(c, task, tid, context, resume=""):
+        assert harness._current_workdir is not None
+        Path(harness._current_workdir, "helper_script.py").write_text("print('staged helper')\n", encoding="utf-8")
+        raise PodmanError("Container execution failed with non-zero exit_code=1", exit_code=1, stderr="boom")
+
+    harness._work = _fail_after_writing  # type: ignore[method-assign]
+    client = _FailClient()
+    try:
+        asyncio.run(harness._run_once(client))
+    finally:
+        harness.shutdown()
+
+    names = [name for name, _ in client.calls]
+    assert "mark_failed" in names
+    saved_idx = next(
+        i
+        for i, (name, kw) in enumerate(client.calls)
+        if name == "save_artefact" and kw.get("name") == "helper_script.py"
+    )
+    failed_idx = names.index("mark_failed")
+    assert saved_idx < failed_idx
+    assert "print('staged helper')" in str(client.calls[saved_idx][1].get("content", ""))
+
+
+def test_planner_nonzero_exit_preserves_derivation_and_finalizes(tmp_path, monkeypatch):
+    from erebor.config import AgentType
+    from erebor.llm import ChatResult, ChatToolCall
+    from erebor.tools import BUILTIN_TOOLS
+
+    orig_schema, _ = BUILTIN_TOOLS["execute"]
+    monkeypatch.setitem(
+        BUILTIN_TOOLS,
+        "execute",
+        (orig_schema, lambda ctx, args: "exit_code: 1\nAssertionError: bound failed at n=7"),
+    )
+
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"),
+        agent_types=[
+            AgentType(
+                id="planner",
+                name="Planner",
+                description="Plan and derive",
+                system_prompt="You are a planner.",
+                tools=["execute", "write"],
+            )
+        ],
+    )
+    monkeypatch.setattr(cfg, "max_tool_turns_for_difficulty", lambda _d=None: 1)
+
+    class _PlannerLLM:
+        def __init__(self) -> None:
+            self.last_finish_reason = "stop"
+            self.final_messages = None
+
+        def chat_tools(self, messages, tools, **kw):
+            return ChatResult(
+                content="",
+                tool_calls=[ChatToolCall(id="c1", name="execute", arguments={"code": "assert False"})],
+            )
+
+        def chat_stream(self, messages, on_delta=None, **kw):
+            self.final_messages = list(messages)
+            out = "## Derivation\nProof draft; sanity check hit AssertionError at n=7."
+            if on_delta:
+                on_delta(out)
+            return out
+
+        def chat(self, messages, **kw):
+            if str(messages[-1].get("content", "")).startswith("Is the task complete?"):
+                return "YES"
+            self.final_messages = list(messages)
+            return "## Derivation\nProof draft; sanity check hit AssertionError at n=7."
+
+    class _StubClient:
+        async def tool(self, tool_name: str, **kwargs: object) -> str:
+            return "{}"
+
+    harness = AgentHarness(cfg, name="planner-test", workdir=str(tmp_path))
+    fake_llm = _PlannerLLM()
+    harness.llm = fake_llm  # type: ignore[assignment]
+    harness._current_workdir = str(tmp_path)
+
+    task = {"id": 7, "title": "Derive threshold", "description": "d", "required_agent_type": "planner", "difficulty": "medium"}
+    try:
+        out = asyncio.run(harness._work(_StubClient(), task, 7, []))
+    finally:
+        harness.shutdown()
+
+    assert "Proof draft" in out
+    assert fake_llm.final_messages is not None
+    assert any(
+        "exited with non-zero exit_code=1" in str(m.get("content", ""))
+        and "Do NOT claim that the failing check or assertion passed" in str(m.get("content", ""))
+        for m in fake_llm.final_messages
+    )
+
+
+def test_duplicate_tool_loop_injects_user_breaker_and_aborts(tmp_path, monkeypatch):
+    from erebor.config import AgentType
+    from erebor.llm import ChatResult, ChatToolCall
+
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"),
+        agent_types=[
+            AgentType(
+                id="research",
+                name="Research",
+                description="Research",
+                system_prompt="Research.",
+                tools=["write", "read"],
+            )
+        ],
+    )
+    monkeypatch.setattr(cfg, "max_tool_turns_for_difficulty", lambda _d=None: 12)
+
+    class _LoopLLM:
+        def __init__(self) -> None:
+            self.last_finish_reason = "stop"
+            self.tool_turns = 0
+            self.seen_breaker = False
+
+        def chat_tools(self, messages, tools, **kw):
+            self.tool_turns += 1
+            if any(
+                m.get("role") == "user" and "STOP REPEATING IDENTICAL TOOL CALLS" in str(m.get("content", ""))
+                for m in messages
+            ):
+                self.seen_breaker = True
+            return ChatResult(
+                content="",
+                tool_calls=[ChatToolCall(id=f"c{self.tool_turns}", name="write", arguments={"path": "loop.py", "content": "x = 1\n"})],
+            )
+
+        def chat_stream(self, messages, on_delta=None, **kw):
+            return "Final summary after loop break."
+
+        def chat(self, messages, **kw):
+            if str(messages[-1].get("content", "")).startswith("Is the task complete?"):
+                return "YES"
+            return "Final summary after loop break."
+
+    class _ActClient:
+        def __init__(self) -> None:
+            self.acts: list[tuple[str, str]] = []
+
+        async def tool(self, tool_name: str, **kwargs: object) -> str:
+            if tool_name == "report_activity":
+                self.acts.append((str(kwargs.get("stage")), str(kwargs.get("message"))))
+            return "{}"
+
+    harness = AgentHarness(cfg, name="loop-test", workdir=str(tmp_path))
+    llm = _LoopLLM()
+    harness.llm = llm  # type: ignore[assignment]
+    harness._current_workdir = str(tmp_path)
+    client = _ActClient()
+    task = {"id": 22, "title": "Loop", "description": "d", "required_agent_type": "research", "difficulty": "medium"}
+    try:
+        out = asyncio.run(harness._work(client, task, 22, []))
+    finally:
+        harness.shutdown()
+
+    assert "Final summary" in out
+    assert llm.seen_breaker is True
+    # 1 initial write + 4 consecutive dup blocks = 5 turns (aborted well before cap=12)
+    assert llm.tool_turns == 5
+    assert any("aborting duplicate tool loop" in msg for stage, msg in client.acts if stage == "nudge")
+
+
+def test_final_turn_code_edit_grants_one_execute_grace_turn(tmp_path, monkeypatch):
+    from erebor.config import AgentType
+    from erebor.llm import ChatResult, ChatToolCall
+    from erebor.tools import BUILTIN_TOOLS
+
+    exec_runs: list[str] = []
+
+    def _fake_execute(ctx, args):
+        from pathlib import Path
+
+        exec_runs.append(str(args.get("code", "")))
+        src = Path(ctx.workdir, "sanity.py").read_text(encoding="utf-8")
+        if "assert False" in src:
+            return "exit_code: 1\nAssertionError: broken"
+        return "exit_code: 0\nSANITY OK"
+
+    orig_schema, _ = BUILTIN_TOOLS["execute"]
+    monkeypatch.setitem(BUILTIN_TOOLS, "execute", (orig_schema, _fake_execute))
+
+    cfg = AgentConfig(
+        llm=LLMConfig(api_key="x", base_url="http://llm.test/v1"),
+        agent_types=[
+            AgentType(
+                id="code",
+                name="Code",
+                description="Code",
+                system_prompt="Code.",
+                tools=["read", "write", "execute"],
+            )
+        ],
+    )
+    monkeypatch.setattr(cfg, "max_tool_turns_for_difficulty", lambda _d=None: 3)
+
+    class _GraceLLM:
+        def __init__(self) -> None:
+            self.last_finish_reason = "stop"
+            self.turn = 0
+            self.grace_tools: list[str] | None = None
+
+        def chat_tools(self, messages, tools, **kw):
+            self.turn += 1
+            if self.turn == 1:
+                return ChatResult(
+                    content="",
+                    tool_calls=[ChatToolCall(id="t1", name="write", arguments={"path": "sanity.py", "content": "assert False\n"})],
+                )
+            if self.turn == 2:
+                return ChatResult(
+                    content="",
+                    tool_calls=[ChatToolCall(id="t2", name="execute", arguments={"code": "exec(open('/work/sanity.py').read())"})],
+                )
+            if self.turn == 3:
+                return ChatResult(
+                    content="",
+                    tool_calls=[ChatToolCall(id="t3", name="write", arguments={"path": "sanity.py", "content": "print('SANITY OK')\n"})],
+                )
+            self.grace_tools = [t["function"]["name"] for t in tools]
+            return ChatResult(
+                content="",
+                tool_calls=[ChatToolCall(id="t4", name="execute", arguments={"code": "exec(open('/work/sanity.py').read())"})],
+            )
+
+        def chat_stream(self, messages, on_delta=None, **kw):
+            return "Verified SANITY OK."
+
+        def chat(self, messages, **kw):
+            if str(messages[-1].get("content", "")).startswith("Is the task complete?"):
+                return "YES"
+            return "Verified SANITY OK."
+
+    class _StubClient:
+        async def tool(self, tool_name: str, **kwargs: object) -> str:
+            return "{}"
+
+    harness = AgentHarness(cfg, name="grace-test", workdir=str(tmp_path))
+    llm = _GraceLLM()
+    harness.llm = llm  # type: ignore[assignment]
+    harness._current_workdir = str(tmp_path)
+    task = {"id": 22, "title": "Code fix at cap", "description": "d", "required_agent_type": "code", "difficulty": "hard"}
+    try:
+        out = asyncio.run(harness._work(_StubClient(), task, 22, []))
+    finally:
+        harness.shutdown()
+
+    assert "Verified SANITY OK" in out
+    assert llm.turn == 4
+    assert llm.grace_tools == ["execute"]
+    assert len(exec_runs) == 2
+    assert harness._last_exec_exit_code == 0
+
+
 
 
 

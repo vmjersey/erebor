@@ -146,30 +146,42 @@ class ToolDedupGuard:
         self.seen_writes: set[tuple[str, str]] = set()
         self.seen_reads: set[tuple[str, str]] = set()
         self.seen_execs: set[tuple[str, str]] = set()
+        self._dup_write_counts: dict[str, int] = {}
+        self.consecutive_blocked: int = 0
+        self.last_blocked: bool = False
 
     def reset(self) -> None:
         self.seen_queries.clear()
         self.seen_writes.clear()
         self.seen_reads.clear()
         self.seen_execs.clear()
+        self._dup_write_counts.clear()
+        self.consecutive_blocked = 0
+        self.last_blocked = False
 
     def check_and_record(self, tid: int, name: str, args: dict[str, Any]) -> str | None:
         """Return a guard message if the call is a duplicate/capped, else record it and return None."""
+        msg: str | None = None
         if name == "write":
-            return self._check_write(tid, args)
-        if name == "read":
-            return self._check_read(tid, args)
-        if name == "execute":
-            return self._check_execute(tid, args)
-        if name in ("web_search", "arxiv_search"):
-            return self._check_search(tid, name, args)
-        if name == "fetch_arxiv":
-            return self._check_fetch_arxiv(tid, args)
-        if name == "query_graph":
-            return self._check_query_graph(tid, args)
-        if name == "search_context":
-            return self._check_search_context(tid, args)
-        return None
+            msg = self._check_write(tid, args)
+        elif name == "read":
+            msg = self._check_read(tid, args)
+        elif name == "execute":
+            msg = self._check_execute(tid, args)
+        elif name in ("web_search", "arxiv_search"):
+            msg = self._check_search(tid, name, args)
+        elif name == "fetch_arxiv":
+            msg = self._check_fetch_arxiv(tid, args)
+        elif name == "query_graph":
+            msg = self._check_query_graph(tid, args)
+        elif name == "search_context":
+            msg = self._check_search_context(tid, args)
+        self.last_blocked = msg is not None
+        if msg is not None:
+            self.consecutive_blocked += 1
+        else:
+            self.consecutive_blocked = 0
+        return msg
 
     def _check_write(self, tid: int, args: dict[str, Any]) -> str | None:
         w_path = str(args.get("path") or args.get("filename") or "").strip()
@@ -179,12 +191,22 @@ class ToolDedupGuard:
         w_hash = hashlib.sha256(w_content.encode("utf-8", errors="replace")).hexdigest()[:16]
         key = (w_path, w_hash)
         if key in self.seen_writes:
-            log.info("task #%s [dup_guard] blocked duplicate write(%s)", tid, w_path)
+            cnt = self._dup_write_counts.get(w_path, 0) + 1
+            self._dup_write_counts[w_path] = cnt
+            log.info("task #%s [dup_guard] blocked duplicate write(%s) (#%d)", tid, w_path, cnt)
+            if cnt >= 2:
+                return (
+                    f"REPEATED NO-OP WRITE ({w_path}, attempt #{cnt}): you tried to write identical bytes "
+                    "without changing any line. Do NOT create v2/v3 copies or repeat this call — inspect the "
+                    "failing stderr line, make an actual edit to the logic, or report the counterexample/failure "
+                    "and finalize now."
+                )
             return (
                 f"ALREADY WRITTEN ({w_path}): you already wrote these exact file contents in this task. "
                 "Do NOT rewrite the same file again — run `execute` (if available), make a genuine edit, "
                 "or finalize your deliverable now."
             )
+        self._dup_write_counts.pop(w_path, None)
         self.seen_writes.add(key)
         self.seen_reads = {k for k in self.seen_reads if k[0] != w_path}
         self.seen_execs.clear()
@@ -200,8 +222,9 @@ class ToolDedupGuard:
                 log.info("task #%s [dup_guard] blocked duplicate execute(%s, %d chars)", tid, lang, len(code))
                 return (
                     "ALREADY EXECUTED: you already ran this exact code in this task and no workspace files "
-                    "changed since. Use the output already in context, modify your code/files first, "
-                    "or finalize your deliverable now."
+                    "changed since. Use the output already in context, modify the existing file via `write` "
+                    "(do not create numbered v2/v3 copies), or if the check falsified your formula, report the "
+                    "counterexample and finalize now."
                 )
             self.seen_execs.add(key)
         self.seen_reads.clear()

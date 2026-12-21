@@ -129,11 +129,12 @@ class ServerEndpoint:
 @dataclass
 class EreborConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
+    kg_llm: LLMConfig | None = None  # optional [llm.kg] override for daemon KG extraction (inherits from [llm])
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
     vector_db_path: str = "vector_store"
-    vector_chunk_chars: int = 1500
-    vector_chunk_overlap: int = 200
-    vector_max_distance: float = 0.75
+    vector_chunk_chars: int = 3000
+    vector_chunk_overlap: int = 300
+    vector_max_distance: float = 0.55
     sqlite_path: str = "erebor.db"
     artefacts_path: str = "artefacts"
     podman: PodmanConfig = field(default_factory=PodmanConfig)
@@ -432,7 +433,10 @@ def load_erebor_config(path: str | Path) -> EreborConfig:
     cfg.artefacts_path = _resolve_runtime_path(data.get("artefacts_path", cfg.artefacts_path))
 
     if "llm" in data:
-        cfg.llm = parse_llm(data["llm"], config_dir=cfg_dir)
+        raw_llm = data["llm"]
+        cfg.llm = parse_llm(raw_llm, config_dir=cfg_dir)
+        if isinstance(raw_llm, dict):
+            cfg.kg_llm = _parse_llm_override(cfg.llm, raw_llm.get("kg"), config_dir=cfg_dir)
     if "embeddings" in data:
         raw_emb = data["embeddings"]
         cfg.embeddings = EmbeddingsConfig(
@@ -511,6 +515,21 @@ def parse_llm(raw: dict[str, Any], *, config_dir: Path | None = None) -> LLMConf
         reasoning_effort=str(raw.get("reasoning_effort", defaults.reasoning_effort) or "").strip(),
         ca_file=_resolve_ca_file(str(raw.get("ca_file", defaults.ca_file) or ""), config_dir=config_dir),
     )
+
+
+def _parse_llm_override(
+    base: LLMConfig,
+    sub: Any,
+    *,
+    config_dir: Path | None = None,
+) -> LLMConfig | None:
+    """Parse a sub-section (`[llm.<name>]` / `[<role>.llm]`) inheriting unset fields from `base`."""
+    if not isinstance(sub, dict):
+        return None
+    merged = {**asdict(base), **sub}
+    if "context_length" in sub and "max_input_tokens" not in sub:
+        merged.pop("max_input_tokens", None)
+    return parse_llm(merged, config_dir=config_dir)
 
 
 def validate_podman_image(image: str, *, key: str = "") -> str:
@@ -635,23 +654,13 @@ def load_orchestrator_config(path: str | Path) -> OrchestratorConfig:
     if "llm" in data:
         raw_llm = data["llm"]
         cfg.llm = parse_llm(raw_llm, config_dir=cfg_dir)
-        base_fields = asdict(cfg.llm)
         for diff in TASK_DIFFICULTIES:
-            sub = raw_llm.get(diff)
-            if isinstance(sub, dict):
-                merged = {**base_fields, **sub}
-                if "context_length" in sub and "max_input_tokens" not in sub:
-                    merged.pop("max_input_tokens", None)
-                cfg.llm_by_difficulty[diff] = parse_llm(merged, config_dir=cfg_dir)
+            override = _parse_llm_override(cfg.llm, raw_llm.get(diff), config_dir=cfg_dir)
+            if override is not None:
+                cfg.llm_by_difficulty[diff] = override
     def _parse_role_llm(section_name: str) -> LLMConfig | None:
         raw_sec = data.get(section_name)
-        if not (isinstance(raw_sec, dict) and isinstance(raw_sec.get("llm"), dict)):
-            return None
-        sub = raw_sec["llm"]
-        merged = {**asdict(cfg.llm), **sub}
-        if "context_length" in sub and "max_input_tokens" not in sub:
-            merged.pop("max_input_tokens", None)
-        return parse_llm(merged, config_dir=cfg_dir)
+        return _parse_llm_override(cfg.llm, raw_sec.get("llm") if isinstance(raw_sec, dict) else None, config_dir=cfg_dir)
 
     cfg.verifier_llm = _parse_role_llm("verifier")
     cfg.planner_llm = _parse_role_llm("planner")
@@ -715,14 +724,10 @@ def load_agent_config(path: str | Path) -> AgentConfig:
         cfg_dir = _config_dir(path)
         raw_llm = data["llm"]
         cfg.llm = parse_llm(raw_llm, config_dir=cfg_dir)
-        base_fields = asdict(cfg.llm)
         for diff in TASK_DIFFICULTIES:
-            sub = raw_llm.get(diff)
-            if isinstance(sub, dict):
-                merged = {**base_fields, **sub}
-                if "context_length" in sub and "max_input_tokens" not in sub:
-                    merged.pop("max_input_tokens", None)
-                cfg.llm_by_difficulty[diff] = parse_llm(merged, config_dir=cfg_dir)
+            override = _parse_llm_override(cfg.llm, raw_llm.get(diff), config_dir=cfg_dir)
+            if override is not None:
+                cfg.llm_by_difficulty[diff] = override
 
     if "podman" in data:
         cfg.podman = parse_podman(data["podman"])

@@ -345,5 +345,84 @@ def test_kg_multihop_paths_2hop_query_and_cross_task_bridges(tmp_path):
     assert "Algorithm:DownstreamAlgo" in br["theory_vs_empirical"]["both_examples"]
 
 
+def test_kg_citation_punctuation_and_dash_unification():
+    from erebor.store.kg import normalize_entity_name
+
+    assert (
+        normalize_entity_name("Hart, Nilsson & Raphael (1968)", "Citation")
+        == normalize_entity_name("Hart, Nilsson, Raphael (1968)", "Citation")
+        == normalize_entity_name("Hart–Nilsson–Raphael (1968)", "Citation")
+        == "hart nilsson raphael 1968"
+    )
+    assert normalize_entity_name("Dechter & Pearl (1985)", "Citation") == normalize_entity_name(
+        "Dechter–Pearl (1985)", "Citation"
+    )
+
+
+def test_extract_kg_head_tail_clip_retry_and_canonical_reuse(tmp_path):
+    class RetryingLLM:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def chat(self, messages, temperature=0.0, max_tokens=None, reasoning_effort=None):
+            self.calls.append(
+                {
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "reasoning_effort": reasoning_effort,
+                }
+            )
+            if len(self.calls) == 1:
+                # Simulate truncated finish=length output that fails JSON parse
+                return '{"nodes": [{"name": "Truncated"'
+            return json.dumps(
+                {
+                    "nodes": [{"name": "ThmA", "kind": "Theorem", "summary": "Retried cleanly"}],
+                    "edges": [],
+                }
+            )
+
+    llm = RetryingLLM()
+    long_body = ("Start derivation. " * 600) + "\n\nFINAL_TAIL_MARKER: verified ratio = 1.5\n"
+    existing = [{"name": "ThmA", "kind": "Theorem", "degree": 5}]
+    out = extract_kg_from_task("Long Proof", "Verify claim", long_body, llm=llm, existing_nodes=existing)
+
+    assert len(llm.calls) == 2
+    assert llm.calls[0]["max_tokens"] >= 16384
+    assert llm.calls[1]["max_tokens"] >= 32768
+    assert llm.calls[1]["reasoning_effort"] == "low"
+    user_prompt = llm.calls[0]["messages"][1]["content"]
+    assert "FINAL_TAIL_MARKER" in user_prompt
+    assert "Existing canonical KG entities" in user_prompt
+    assert "[Theorem] ThmA" in user_prompt
+    assert out["nodes"][0]["name"] == "ThmA"
+
+    # End-to-end: verify_task passes previously indexed KG nodes to subsequent task extractions
+    store = TaskStore(tmp_path / "canon_verify.db")
+    seen_prompts: list[str] = []
+
+    class CaptureLLM:
+        def chat(self, messages, temperature=0.0):
+            seen_prompts.append(messages[1]["content"])
+            return json.dumps(
+                {
+                    "nodes": [{"name": "Funnel(seed)", "kind": "Algorithm", "summary": "Extremal grid"}],
+                    "edges": [],
+                }
+            )
+
+    srv = EreborServer(store, None, Budget(), llm=CaptureLLM())
+    verify_fn = srv.server._tool_manager._tools["verify_task"].fn
+    t1 = store.add_task("T1", "d", "planner", 10, "completed", "a")
+    store.set_result(t1.id, "Funnel(seed) result.")
+    verify_fn(task_id=t1.id)
+
+    t2 = store.add_task("T2", "d", "reviewer", 10, "completed", "a")
+    store.set_result(t2.id, "Audit of Funnel(seed).")
+    verify_fn(task_id=t2.id)
+    assert len(seen_prompts) == 2
+    assert "[Algorithm] Funnel(seed)" in seen_prompts[1]
+
+
 
 

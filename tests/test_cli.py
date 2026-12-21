@@ -234,10 +234,12 @@ def test_print_usage_handles_none_cost(capsys):
             "tokens_out": 50,
             "cost": None,
             "by_model": [{"model": "m1", "tokens_in": 100, "tokens_out": 50, "cost": None}],
+            "by_daemon": [{"category": "kg", "model": "kg-m", "tokens_in": 40, "tokens_out": 10, "cost": 0.0025, "calls": 2}],
         }
     )
     out = capsys.readouterr().out
     assert "cost=0.0000" in out
     assert "m1: in=100 out=50 cost=0.0000" in out
+    assert "daemon/kg (kg-m): in=40 out=10 cost=0.0025 calls=2" in out
 
 

@@ -15,6 +15,7 @@ import signal
 import socket
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from .agent_workspace import ToolDedupGuard, WorkspaceStager
@@ -69,10 +70,78 @@ def _bump_max_tokens(current: int | None, ceiling: int = _MAX_ADAPTIVE_OUTPUT_TO
     return min(ceiling, base * 2)
 
 
+def _format_search_hits_json(hits: Any, max_chars: int = 8000) -> str:
+    """Serialize search_context hits into bounded, always-valid JSON without breaking objects mid-string."""
+    if not isinstance(hits, list):
+        return json.dumps(hits, default=str)[:max_chars]
+    packed: list[Any] = []
+    for item in hits:
+        cand = packed + [item]
+        if len(json.dumps(cand, default=str)) <= max_chars:
+            packed.append(item)
+            continue
+        if isinstance(item, dict) and item.get("text"):
+            overhead = len(json.dumps(packed + [{**item, "text": ""}], default=str))
+            room = max_chars - overhead - 20
+            if room >= 200:
+                clipped = {**item, "text": str(item["text"])[:room] + "...[truncated]"}
+                if len(json.dumps(packed + [clipped], default=str)) <= max_chars:
+                    packed.append(clipped)
+        break
+    return json.dumps(packed, default=str)
+
+
 _EXEC_FAIL_RE = re.compile(
     r"(?:AssertionError|Traceback \(most recent call last\)|:\s*False\b|\bALL\s+PASS\b.*False|\bFAIL(?:ED)?\b|✗)",
     re.IGNORECASE,
 )
+
+_LAUNCHER_PATTERNS = (
+    re.compile(r"""exec\(\s*open\(\s*(['"])(?P<path>[^'"\n]+\.py)\1[^)]*\)\.read\(\)"""),
+    re.compile(r"""exec\(\s*(?:pathlib\.)?Path\(\s*(['"])(?P<path>[^'"\n]+\.py)\1\s*\)\.read_text\([^)]*\)"""),
+    re.compile(r"""exec\(\s*compile\(\s*open\(\s*(['"])(?P<path>[^'"\n]+\.py)\1[^)]*\)\.read\(\)"""),
+    re.compile(r"""with\s+open\(\s*(['"])(?P<path>[^'"\n]+\.py)\1[^)]*\)\s+as\s+\w+\s*:\s*exec\("""),
+    re.compile(r"""runpy\.run_path\(\s*(['"])(?P<path>[^'"\n]+\.py)\1"""),
+    re.compile(r"""subprocess\.\w+\(\s*\[\s*(['"])python3?(?:\.\d+)?\1\s*,\s*(['"])(?P<path>[^'"\n]+\.py)\2"""),
+    re.compile(r"""os\.system\(\s*(['"])(?:[^'"\n]*?\s+)?python3?(?:\.\d+)?\s+(?P<path>[^\s'"\n]+\.py)"""),
+)
+
+
+def _resolve_executed_script(code_src: str, workdir: str | None) -> tuple[str, str] | None:
+    """If code_src is a thin wrapper launching a local .py file in workdir, return (rel_name, contents)."""
+    if not workdir or not code_src:
+        return None
+    stripped = code_src.strip()
+    if not stripped or len(stripped) > 500:
+        return None
+    raw_path = ""
+    for pat in _LAUNCHER_PATTERNS:
+        m = pat.search(stripped)
+        if m:
+            raw_path = m.group("path").strip()
+            break
+    if not raw_path:
+        return None
+    rel = raw_path[len("/work/"):] if raw_path.startswith("/work/") else raw_path
+    if rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or rel.startswith("/"):
+        return None
+    rel_parts = Path(rel).parts
+    if not rel_parts or ".." in rel_parts or rel_parts[0] in ("parents", "_parents"):
+        return None
+    try:
+        base = Path(workdir).resolve()
+        candidate = (base / rel).resolve()
+        rel_name = candidate.relative_to(base).as_posix()
+        if not candidate.is_file():
+            return None
+        script_src = candidate.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+    if not script_src.strip():
+        return None
+    return rel_name, script_src
 _EXEC_EQ_FALSE_RE = re.compile(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*==?\s*False\b", re.IGNORECASE)
 _BENIGN_FALSE_IDENTIFIERS = frozenset(
     {
@@ -519,6 +588,7 @@ class AgentHarness:
                 result_text = "(agent produced no result)"
             draft = result_text
             await self._upload_staged_artefacts(c, tid, workdir, initial_mtimes)
+            uploaded = True
             await self._save(c, tid, "result.md", result_text, "markdown")
             await self._act(c, tid, "result", f"result ready ({len(result_text)} chars, {elapsed:.1f}s)", "")
             if self._stop:
@@ -537,6 +607,8 @@ class AgentHarness:
             await self._handle_llm_connection_error(c, tid, exc, llm_client=llm_client)
             llm_failed = True
         except PodmanError as exc:
+            if not locals().get("uploaded") and "workdir" in locals() and "initial_mtimes" in locals():
+                await self._safe_upload_staged(c, tid, workdir, initial_mtimes)
             if exc.is_image_error or exc.is_infra_error:
                 # Worker/host Podman image or runtime error: release the task back to queued
                 # instead of poisoning the task as failed, and back off this worker.
@@ -575,6 +647,8 @@ class AgentHarness:
                 await c.tool("mark_failed", task_id=tid, detail=str(exc)[:500])
                 failed = True
         except Exception as exc:  # noqa: BLE001
+            if not locals().get("uploaded") and "workdir" in locals() and "initial_mtimes" in locals():
+                await self._safe_upload_staged(c, tid, workdir, initial_mtimes)
             console(f"erebor-agent {self.name}: FAILED #{tid}: {type(exc).__name__}: {exc}")
             log.warning("agent %s failed task %s: %s", self.name, tid, exc)
             await self._act(c, tid, "error", f"{type(exc).__name__}: {exc}")
@@ -648,7 +722,7 @@ class AgentHarness:
                 "content": AGENT_TASK_USER_TEMPLATE.format(
                     title=task["title"],
                     description=task["description"],
-                    context=json.dumps(context, indent=2)[:RESUME_CONTEXT_CHARS],
+                    context=_format_search_hits_json(context, max_chars=max(RESUME_CONTEXT_CHARS, 6000)),
                     resume=resume,
                 ),
             },
@@ -669,7 +743,7 @@ class AgentHarness:
 
     async def _execute_tool_calls(
         self, c: EreborClient, tid: int, task: dict, result: str, tool_calls: list, messages: list[dict]
-    ) -> None:
+    ) -> tuple[bool, bool]:
         messages.append(
             {
                 "role": "assistant",
@@ -684,8 +758,18 @@ class AgentHarness:
                 ],
             }
         )
+        ran_exec_turn = False
+        wrote_code_turn = False
         for tc in tool_calls:
             out = await self._run_llm_tool(c, tid, task, tc.name, tc.arguments)
+            if not self._dedup.last_blocked:
+                if tc.name == "execute":
+                    ran_exec_turn = True
+                    wrote_code_turn = False
+                elif tc.name == "write":
+                    wpath = str((tc.arguments or {}).get("path") or "").strip().lower()
+                    if not wpath or wpath.endswith((".py", ".sh")):
+                        wrote_code_turn = True
             if tc.name == "load_skill":
                 skill_name = str(tc.arguments.get("name") or "").strip()
                 if skill_name and not out.startswith("ERROR:"):
@@ -699,6 +783,7 @@ class AgentHarness:
                 await self._act(c, tid, "tool", f"{label} -> {len(out)} chars")
                 console(f"  -> tool {label}({json.dumps(tc.arguments)[:80]}) -> {len(out)} chars")
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": out})
+        return ran_exec_turn, wrote_code_turn
 
     async def _maybe_run_inline_code(
         self, c: EreborClient, tid: int, task: dict, result: str, messages: list[dict]
@@ -917,15 +1002,12 @@ class AgentHarness:
             if tool_calls:
                 last_turn_had_tools = True
                 tool_turns += 1
-                for tc in tool_calls:
-                    if tc.name == "write":
-                        wpath = str((tc.arguments or {}).get("path") or "").strip().lower()
-                        if not wpath or wpath.endswith((".py", ".sh")):
-                            wrote_since_exec = True
-                    elif tc.name == "execute":
-                        ran_exec = True
-                        wrote_since_exec = False
-                await self._execute_tool_calls(c, tid, task, result, tool_calls, messages)
+                ran_exec_turn, wrote_code_turn = await self._execute_tool_calls(c, tid, task, result, tool_calls, messages)
+                if ran_exec_turn:
+                    ran_exec = True
+                    wrote_since_exec = False
+                elif wrote_code_turn:
+                    wrote_since_exec = True
                 if (
                     tool_turns >= _COMPACT_START_TURN
                     and (tool_turns - _COMPACT_START_TURN) % _COMPACT_EVERY_TURNS == 0
@@ -938,6 +1020,43 @@ class AgentHarness:
                             "compact",
                             f"compacted older tool history at turn {tool_turns} (saved ~{saved_chars // 4:,} est tokens)",
                         )
+                dup_streak = self._dedup.consecutive_blocked
+                if dup_streak >= 4:
+                    await self._act(
+                        c,
+                        tid,
+                        "nudge",
+                        f"aborting duplicate tool loop after {dup_streak} consecutive blocked calls; finalizing",
+                        "",
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"STOP calling duplicate tools ({dup_streak} blocked in a row). "
+                                "Do not emit more tool calls; write your complete final deliverable now from what you have."
+                            ),
+                        }
+                    )
+                    break
+                if dup_streak == 2:
+                    await self._act(
+                        c,
+                        tid,
+                        "nudge",
+                        f"injecting user breaker after {dup_streak} consecutive duplicate tool calls",
+                        "",
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"STOP REPEATING IDENTICAL TOOL CALLS (your last {dup_streak} calls were blocked as no-op duplicates). "
+                                "Either edit the actual logic via `write` (do NOT create v2/v3 copies), run a distinct check, "
+                                "or stop calling tools and write your final deliverable now."
+                            ),
+                        }
+                    )
                 if max_tool_turns >= 4 and tool_turns == max_tool_turns - 2:
                     await self._act(c, tid, "nudge", f"tool-budget warning ({tool_turns}/{max_tool_turns} turns used; 2 left)")
                     messages.append(
@@ -1026,16 +1145,76 @@ class AgentHarness:
         result = result or ""
         if tool_turns >= max_tool_turns:
             await self._act(c, tid, "tool", f"hit tool-call cap ({max_tool_turns}); finalizing with what we have", "")
+        if (
+            not self._stop
+            and use_tools
+            and has_exec_tool
+            and tool_turns >= max_tool_turns
+            and wrote_since_exec
+            and self._last_exec_exit_code is not None
+            and self._last_exec_exit_code != 0
+        ):
+            exec_only_tools = [s for s in tools if s.get("function", {}).get("name") == "execute"]
+            if exec_only_tools:
+                await self._act(
+                    c,
+                    tid,
+                    "tool",
+                    f"granting 1 execute grace turn to verify final-turn code edit (replacing stale exit_code={self._last_exec_exit_code})",
+                    "",
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "You modified code on your final tool turn after an earlier non-zero execution. "
+                            "Call `execute` once right now to verify your updated script."
+                        ),
+                    }
+                )
+                cr_grace = await asyncio.to_thread(
+                    _call_with_llm_overrides,
+                    llm.chat_tools,
+                    messages,
+                    exec_only_tools,
+                    max_tokens=eff_max_tokens,
+                    reasoning_effort=eff_reasoning,
+                )
+                grace_calls = [tc for tc in (cr_grace.tool_calls or []) if tc.name == "execute"][:1]
+                if grace_calls:
+                    last_turn_had_tools = True
+                    await self._execute_tool_calls(c, tid, task, cr_grace.content or "", grace_calls, messages)
         if self._stop:
             # Shutdown observed: return partial work now; _run_once releases the task.
             return result or ""
         if self._last_exec_exit_code is not None and self._last_exec_exit_code != 0:
             snippet = " ".join((self._last_exec_output or "").strip().split())[:400]
-            raise PodmanError(
-                f"Container execution failed with non-zero exit_code={self._last_exec_exit_code}: {snippet}",
-                exit_code=self._last_exec_exit_code,
-                stderr=self._last_exec_output,
-            )
+            if (task.get("required_agent_type") or "").strip().lower() == "planner":
+                # Keep planner derivations/proofs even when a sanity assertion fails at the turn cap;
+                # require the finalization pass to document the failing check rather than claiming pass.
+                await self._act(
+                    c,
+                    tid,
+                    "tool",
+                    f"planner execution exited with exit_code={self._last_exec_exit_code}; preserving derivation with stderr caveat",
+                    snippet,
+                )
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        f"NOTE: Your last container execution exited with non-zero exit_code={self._last_exec_exit_code} "
+                        f"({snippet}). Do NOT claim that the failing check or assertion passed. "
+                        "Preserve your full derivation and explicitly report this failing check, "
+                        "the observed error or counterexample, and what remains unresolved."
+                    ),
+                })
+                last_turn_had_tools = True
+            else:
+                raise PodmanError(
+                    f"Container execution failed with non-zero exit_code={self._last_exec_exit_code}: {snippet}",
+                    exit_code=self._last_exec_exit_code,
+                    stderr=self._last_exec_output,
+                )
         if (
             not last_turn_had_tools
             and len(result.strip()) >= 20
@@ -1106,15 +1285,31 @@ class AgentHarness:
                     agent_type=str(args.get("agent_type") or ""),
                 )
             )
-            return json.dumps(hits, default=str)[:4000]
+            return _format_search_hits_json(hits, max_chars=8000)
         except Exception as exc:  # noqa: BLE001
             return f"ERROR (search_context): {type(exc).__name__}: {exc}"
 
+    async def _safe_upload_staged(
+        self, c: EreborClient, tid: int, workdir: str, initial_mtimes: dict[str, float]
+    ) -> None:
+        """Best-effort staged artefact upload on error paths; never masks the primary failure."""
+        try:
+            await self._upload_staged_artefacts(c, tid, workdir, initial_mtimes)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("best-effort staged upload failed for task #%s: %s", tid, exc)
+
     async def _persist_execute_log(self, c: EreborClient, tid: int, args: dict, out: str) -> None:
-        """Persist ground-truth Podman execution log so the orchestrator verifier can audit real stdout."""
+        """Persist ground-truth Podman execution log and executed script source for audit."""
         code_src = str(args.get("code", ""))
         if code_src.strip():
-            await self._save(c, tid, "last_execute.py", code_src, "code")
+            resolved = _resolve_executed_script(code_src, self._current_workdir)
+            if resolved is not None:
+                rel_name, script_src = resolved
+                await self._save(c, tid, rel_name, script_src, "code")
+                launcher_line = " ".join(code_src.strip().splitlines())
+                await self._save(c, tid, "last_execute.py", f"# launcher: {launcher_line}\n\n{script_src}", "code")
+            else:
+                await self._save(c, tid, "last_execute.py", code_src, "code")
         m_exit = re.match(r"^exit_code:\s*(-?\d+)\b", out or "")
         if m_exit:
             self._last_exec_exit_code = int(m_exit.group(1))

@@ -50,11 +50,17 @@ class Daemon:
             budget=embeddings_budget,
         )
         self.llm = LLMClient(cfg.llm, self.budget) if cfg.llm.api_key else None
+        self.kg_llm = (
+            LLMClient(cfg.kg_llm, self.budget)
+            if (cfg.kg_llm is not None and cfg.kg_llm.api_key)
+            else self.llm
+        )
         self.server = EreborServer(
             self.store, self.vectors, self.budget,
             artefacts_path=cfg.artefacts_path,
             lease_ttl_seconds=cfg.lease_ttl_seconds,
             llm=self.llm,
+            kg_llm=self.kg_llm,
             podman=cfg.podman,
             max_requeues=cfg.max_requeues,
             api_key=cfg.mcp.api_key,

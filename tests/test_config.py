@@ -593,6 +593,37 @@ def test_orchestrator_llm_by_difficulty_config_and_roundtrip(tmp_path):
     assert restored["hard"].timeout == 420
 
 
+def test_load_erebor_config_kg_llm_override_inherits_base(tmp_path):
+    p = tmp_path / "erebor.toml"
+    p.write_text(
+        '[llm]\n'
+        'api_key = "sk-daemon"\n'
+        'base_url = "https://openrouter.ai/api/v1"\n'
+        'model = "base-daemon-model"\n'
+        'timeout = 90\n\n'
+        '[llm.kg]\n'
+        'model = "kg-specialist-model"\n'
+        'temperature = 0.0\n'
+        'max_output_tokens = 16384\n'
+        'reasoning_effort = "low"\n'
+    )
+    cfg = load_erebor_config(p)
+    assert cfg.llm.model == "base-daemon-model"
+    assert cfg.kg_llm is not None
+    assert cfg.kg_llm.model == "kg-specialist-model"
+    assert cfg.kg_llm.api_key == "sk-daemon"
+    assert cfg.kg_llm.base_url == "https://openrouter.ai/api/v1"
+    assert cfg.kg_llm.timeout == 90.0
+    assert cfg.kg_llm.temperature == 0.0
+    assert cfg.kg_llm.max_output_tokens == 16384
+    assert cfg.kg_llm.reasoning_effort == "low"
+
+    # Omitting [llm.kg] leaves cfg.kg_llm as None
+    p2 = tmp_path / "erebor_plain.toml"
+    p2.write_text('[llm]\napi_key = "sk-daemon"\nmodel = "base-daemon-model"\n')
+    assert load_erebor_config(p2).kg_llm is None
+
+
 
 
 
