@@ -151,8 +151,18 @@ class EreborConfig:
     max_expansion_per_call: int = 4  # how many sub-tasks each verified-task expansion call returns (0 = use max_decomposition_per_call)
     max_queued_tasks: int = 10  # pause automatic expansion while queued tasks >= this backlog cap (0 = unlimited)
     max_decomposition_depth: int = 10  # max depth of the sub-task dependency tree
-    allow_early_stop: bool = True  # allow orchestrator to halt DAG expansion early once question is answered
+    allow_early_stop: bool = False  # allow orchestrator to halt DAG expansion early once thoroughly answered
     difficulty_target: dict[str, int] = field(default_factory=lambda: {"easy": 55, "medium": 30, "hard": 15})
+    agent_type_target: dict[str, int] = field(
+        default_factory=lambda: {
+            "research": 30,
+            "planner": 25,
+            "code": 20,
+            "extraction": 10,
+            "reviewer": 10,
+            "editor": 5,
+        }
+    )
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     dashboard: ServerEndpoint = field(default_factory=ServerEndpoint)
     mcp: ServerEndpoint = field(default_factory=ServerEndpoint)
@@ -289,8 +299,18 @@ class OrchestratorConfig:
     max_expansion_per_call: int = 4
     max_queued_tasks: int = 10
     max_decomposition_depth: int = 10
-    allow_early_stop: bool = True
+    allow_early_stop: bool = False
     difficulty_target: dict[str, int] = field(default_factory=lambda: {"easy": 55, "medium": 30, "hard": 15})
+    agent_type_target: dict[str, int] = field(
+        default_factory=lambda: {
+            "research": 30,
+            "planner": 25,
+            "code": 20,
+            "extraction": 10,
+            "reviewer": 10,
+            "editor": 5,
+        }
+    )
     agent_types: list[AgentType] = field(default_factory=list)
     tools: dict[str, ToolConfig] = field(default_factory=dict)  # [tools.<name>] published to daemon for workers
     prompts: AgentPromptsConfig = field(default_factory=AgentPromptsConfig)
@@ -338,6 +358,15 @@ def _parse_difficulty_target(raw_diff: dict[str, Any], defaults: dict[str, int])
         diff: max(0, int(raw_diff.get(diff, defaults[diff])))
         for diff in TASK_DIFFICULTIES
     }
+
+
+def _parse_agent_type_target(raw_roles: dict[str, Any]) -> dict[str, int]:
+    parsed: dict[str, int] = {}
+    for k, v in raw_roles.items():
+        key = str(k).strip().lower()
+        if key:
+            parsed[key] = max(0, int(v))
+    return parsed
 
 
 def _parse_prompts(raw: Any) -> AgentPromptsConfig:
@@ -401,6 +430,10 @@ def _apply_orchestration_fields(cfg: EreborConfig | OrchestratorConfig, data: di
     cfg.allow_early_stop = bool(data.get("allow_early_stop", cfg.allow_early_stop))
     if isinstance(data.get("difficulty"), dict):
         cfg.difficulty_target = _parse_difficulty_target(data["difficulty"], cfg.difficulty_target)
+    if isinstance(data.get("agent_type_target"), dict):
+        parsed_roles = _parse_agent_type_target(data["agent_type_target"])
+        if parsed_roles:
+            cfg.agent_type_target = parsed_roles
 
 
 def _resolve_ca_file(raw_path: str, config_dir: Path | None = None) -> str:

@@ -424,5 +424,34 @@ def test_extract_kg_head_tail_clip_retry_and_canonical_reuse(tmp_path):
     assert "[Algorithm] Funnel(seed)" in seen_prompts[1]
 
 
+def test_kg_upsert_preserves_existing_summary_and_excludes_experiments_from_canonical_list(tmp_path):
+    store = TaskStore(tmp_path / "kg_preserve.db")
+    t1 = store.add_task("T1", "d", "extraction", 5, "verified", "o")
+    t2 = store.add_task("T2", "d", "code", 5, "verified", "o")
+
+    store.upsert_kg_node(
+        "FIFO tie-breaking",
+        "Algorithm",
+        "On f_e=f_e': tau_e < tau_e'; min-heap key (f, tau, iota).",
+        source_task_id=t1.id,
+    )
+    # Later benchmark task references the same algorithm with empirical stats
+    updated = store.upsert_kg_node(
+        "fifo tie-breaking",
+        "Algorithm",
+        "Mean 209.25 expansions on N=32 caves.",
+        source_task_id=t2.id,
+    )
+    assert updated["name"] == "FIFO tie-breaking"
+    assert "tau_e < tau_e'" in updated["summary"]
+    assert "Mean 209.25 expansions" in updated["summary"]
+
+    # Generic Experiment nodes must not be suggested in kg_canonical_nodes()
+    store.upsert_kg_node("Verification run", "Experiment", "Task 1 check", source_task_id=t1.id)
+    canon = store.kg_canonical_nodes(limit=20)
+    assert any(n["name"] == "FIFO tie-breaking" for n in canon)
+    assert not any(n["kind"] == "Experiment" for n in canon)
+
+
 
 

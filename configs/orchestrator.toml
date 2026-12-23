@@ -25,7 +25,7 @@ max_decomposition_per_call = 15
 max_expansion_per_call = 4
 max_queued_tasks = 10
 max_decomposition_depth = 10
-allow_early_stop = true
+allow_early_stop = false  # set true only if you want the orchestrator to halt expansion before max_decomposition_tasks
 
 
 [llm]
@@ -77,6 +77,16 @@ max_output_tokens = 32768
 easy = 55
 medium = 30
 hard = 15
+
+# Target percentage mix for agent types across the full plan (soft guide; underrepresented
+# roles are prioritized during expansion to keep the swarm balanced as a research factory).
+[agent_type_target]
+research = 30
+planner = 25
+code = 20
+extraction = 10
+reviewer = 10
+editor = 5
 
 # (Global [budget] caps and per-model [pricing.*] are configured in erebor.toml and synced from the daemon)
 

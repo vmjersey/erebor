@@ -18,6 +18,25 @@ def _placeholders(count: int) -> str:
     return ",".join("?" * count)
 
 
+def _merge_summaries(existing_summary: str, incoming_summary: str, max_len: int = 300) -> str:
+    """Preserve an existing canonical summary instead of clobbering it with later task snippets."""
+    old = " ".join((existing_summary or "").split())
+    inc = " ".join((incoming_summary or "").split())
+    if not old:
+        return inc[:max_len]
+    if not inc:
+        return old[:max_len]
+    if inc.lower() in old.lower():
+        return old[:max_len]
+    if old.lower() in inc.lower():
+        return inc[:max_len]
+    sep = " | "
+    room = max_len - len(old) - len(sep)
+    if room >= 30:
+        return f"{old}{sep}{inc[:room].rstrip()}"
+    return old[:max_len]
+
+
 class KnowledgeGraphStore:
     """Thread-safe repository for verified Knowledge Graph nodes and typed edges."""
 
@@ -48,7 +67,8 @@ class KnowledgeGraphStore:
                 (norm_name, norm_kind),
             ).fetchone()
             if existing:
-                new_summary = clean_summary or (existing["summary"] or "")
+                new_name = (existing["name"] or "").strip() or clean_name
+                new_summary = _merge_summaries(existing["summary"] or "", clean_summary, max_len=300)
                 new_meta = meta_json if metadata else (existing["metadata_json"] or "{}")
                 new_tid = (
                     existing["source_task_id"]
@@ -57,7 +77,7 @@ class KnowledgeGraphStore:
                 )
                 self._conn.execute(
                     "UPDATE kg_nodes SET name=?, summary=?, metadata_json=?, source_task_id=?, updated_at=? WHERE id=?",
-                    (clean_name, new_summary, new_meta, new_tid, now, existing["id"]),
+                    (new_name, new_summary, new_meta, new_tid, now, existing["id"]),
                 )
                 self._conn.commit()
                 node_id = int(existing["id"])
@@ -179,9 +199,19 @@ class KnowledgeGraphStore:
         by_relation = {str(r["relation"]): int(r["cnt"]) for r in rel_rows}
         return {"nodes": n_nodes, "edges": n_edges, "by_kind": by_kind, "by_relation": by_relation}
 
-    def list_canonical_nodes(self, limit: int = 50) -> list[dict[str, Any]]:
-        """Return top KG nodes ordered by degree then recency for entity reuse during extraction."""
+    def list_canonical_nodes(
+        self,
+        limit: int = 50,
+        *,
+        exclude_kinds: tuple[str, ...] = ("Experiment",),
+    ) -> list[dict[str, Any]]:
+        """Return top KG nodes ordered by degree then recency for entity reuse during extraction.
+
+        Excludes `Experiment` nodes by default so distinct tasks do not collapse their runs
+        into a single generic experiment node (e.g., `Verification run`).
+        """
         lim = max(1, min(200, int(limit or 50)))
+        excluded = {k.strip().lower() for k in exclude_kinds if k and k.strip()}
         with self._lock:
             deg_map = self._degree_map()
             rows = self._conn.execute("SELECT id, name, kind, updated_at FROM kg_nodes").fetchall()
@@ -194,6 +224,7 @@ class KnowledgeGraphStore:
                 "updated_at": str(r["updated_at"] or ""),
             }
             for r in rows
+            if str(r["kind"] or "").strip().lower() not in excluded
         ]
         items.sort(key=lambda x: (x["updated_at"], x["id"]), reverse=True)
         items.sort(key=lambda x: x["degree"], reverse=True)

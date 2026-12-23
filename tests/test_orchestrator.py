@@ -1381,6 +1381,151 @@ def test_orchestrator_early_stop_halts_expansion():
     asyncio.run(_go())
 
 
+def test_orchestrator_early_stop_thoroughness_guards():
+    import json
+    from erebor.config import AgentType, OrchestratorConfig
+    from erebor.prompts import DECIDE_COMPLETE_SYSTEM
+
+    # Default config disables early-stop unless explicitly opted in
+    assert EreborConfig().allow_early_stop is False
+    assert OrchestratorConfig().allow_early_stop is False
+    # Prompt enforces strict thoroughness rubric
+    assert "Default to NO" in DECIDE_COMPLETE_SYSTEM
+    assert "Unified apples-to-apples" in DECIDE_COMPLETE_SYSTEM
+    assert "Audit & contradiction closure" in DECIDE_COMPLETE_SYSTEM
+
+    captured_prompts: list[str] = []
+
+    class FakeLLM:
+        last_from_reasoning = False
+
+        def chat(self, messages):
+            captured_prompts.append(messages[1]["content"])
+            return "YES"
+
+    class FakeClient:
+        async def tool(self, name, **kw):
+            if name == "get_task_detail":
+                tid = kw["task_id"]
+                return json.dumps({"task": {"id": tid, "title": f"T{tid}", "result": f"Verified result {tid}"}})
+            if name == "query_graph":
+                return json.dumps({"nodes": []})
+            if name == "get_kg_bridges":
+                return json.dumps({
+                    "contradiction_chains": [{"chain": "Claim A contradicts Claim B", "detail": "seed mismatch"}],
+                    "theory_vs_empirical": {"theory_only_examples": ["Theorem X"]},
+                })
+            return "{}"
+
+    async def _go():
+        # 1. Scales threshold with large ceiling: ceiling=150 requires >= 37 verified, so 21 does NOT stop
+        cfg = EreborConfig(max_decomposition_tasks=150, allow_early_stop=True)
+        orch = Orchestrator(cfg)
+        orch.question = "Compare Euclidean and Manhattan A*"
+        orch.llm = FakeLLM()  # type: ignore[assignment]
+        tasks_21 = [{"id": i, "state": "verified", "title": f"T{i}"} for i in range(1, 22)]
+        assert await orch._maybe_early_stop(FakeClient(), tasks_21, ceiling=150) is False
+        assert captured_prompts == []
+
+        # 2. Blocks early-stop while any task is failed or completed (awaiting verification/retry)
+        tasks_37 = [{"id": i, "state": "verified", "title": f"T{i}"} for i in range(1, 38)]
+        assert await orch._maybe_early_stop(
+            FakeClient(), tasks_37 + [{"id": 99, "state": "failed", "title": "Broken"}], ceiling=150
+        ) is False
+        assert await orch._maybe_early_stop(
+            FakeClient(), tasks_37 + [{"id": 100, "state": "completed", "title": "Pending"}], ceiling=150
+        ) is False
+        assert captured_prompts == []
+
+        # 3. Blocks early-stop when reviewer role is configured but no verified reviewer audit exists
+        cfg_rev = OrchestratorConfig(
+            max_decomposition_tasks=60,
+            allow_early_stop=True,
+            agent_types=[
+                AgentType(id="coder", name="Coder", description="", system_prompt=""),
+                AgentType(id="reviewer", name="Reviewer", description="", system_prompt=""),
+            ],
+        )
+        orch_rev = Orchestrator(cfg_rev)
+        orch_rev.question = "Compare Euclidean and Manhattan A*"
+        orch_rev.llm = FakeLLM()  # type: ignore[assignment]
+        tasks_15_no_rev = [
+            {"id": i, "state": "verified", "title": f"T{i}", "required_agent_type": "coder"}
+            for i in range(1, 16)
+        ]
+        assert await orch_rev._maybe_early_stop(FakeClient(), tasks_15_no_rev, ceiling=60) is False
+        assert captured_prompts == []
+
+        # Still blocks if reviewer task is queued/running even with one verified reviewer
+        tasks_with_pending_rev = tasks_15_no_rev + [
+            {"id": 16, "state": "verified", "title": "Audit 1", "required_agent_type": "reviewer"},
+            {"id": 17, "state": "running", "title": "Audit 2", "required_agent_type": "reviewer"},
+        ]
+        assert await orch_rev._maybe_early_stop(FakeClient(), tasks_with_pending_rev, ceiling=60) is False
+        assert captured_prompts == []
+
+        # 4. Once reviewer audit is verified and no pending reviews/failures exist, passes KG gaps to judge
+        tasks_ready = tasks_15_no_rev + [
+            {"id": 16, "state": "verified", "title": "Audit 1", "required_agent_type": "reviewer"},
+        ]
+        assert await orch_rev._maybe_early_stop(FakeClient(), tasks_ready, ceiling=60) is True
+        assert len(captured_prompts) == 1
+        assert "Claim A contradicts Claim B" in captured_prompts[0]
+        assert "Theorem X" in captured_prompts[0]
+        assert "reviewer=1" in captured_prompts[0]
+
+    asyncio.run(_go())
+
+
+def test_role_mix_guidance_injected_in_decompose_and_expand():
+    from erebor.prompts import EXPAND_SYSTEM
+
+    assert "RESEARCH-FACTORY" in EXPAND_SYSTEM
+    assert "`research`:" in EXPAND_SYSTEM
+
+    cfg = EreborConfig(
+        max_decomposition_tasks=100,
+        agent_type_target={"research": 30, "planner": 25, "code": 20, "extraction": 10, "reviewer": 10, "editor": 5},
+    )
+    orch = Orchestrator(cfg)
+    orch.question = "How do heuristic search algorithms behave on adversarial grids?"
+    captured: list[str] = []
+
+    class FakeLLM:
+        last_from_reasoning = False
+
+        def chat(self, messages):
+            captured.append(messages[1]["content"])
+            return "research | easy | T1 | Survey prior art. | depends_on: #0\n"
+
+    orch.llm = FakeLLM()  # type: ignore[assignment]
+
+    async def _go():
+        await orch._decompose_question(orch.question)
+        await orch._expand_topic(
+            {"id": 1, "title": "Root", "description": "Desc", "result": "Findings"},
+            per_call=4,
+            existing_titles=["Root"],
+            difficulty_counts={"easy": 10, "medium": 10, "hard": 0},
+            role_counts={"code": 14, "planner": 5, "research": 1},
+        )
+
+    asyncio.run(_go())
+    assert len(captured) == 2
+    # Decompose prompt includes overall agent-type target
+    assert "Overall agent-type target" in captured[0]
+    assert "research=30%" in captured[0]
+    # Expand prompt includes current counts and flags underrepresented roles with research first
+    assert "Current agent-type mix (20 tasks)" in captured[1]
+    assert "Underrepresented roles to prioritize" in captured[1]
+    under_part = captured[1].split("Underrepresented roles to prioritize", 1)[1]
+    assert "research" in under_part
+    assert "extraction" in under_part
+    assert "reviewer" in under_part
+    # Overrepresented code (70% vs 20%) is NOT listed as underrepresented
+    assert "code" not in under_part
+
+
 def test_decompose_question_passes_max_decomposition_per_call_in_prompt():
     from erebor.prompts import DECOMPOSE_SYSTEM, EXPAND_SYSTEM
 

@@ -123,6 +123,30 @@ def test_load_erebor_config_difficulty_target(tmp_path):
     assert cfg.difficulty_target == {"easy": 65, "medium": 25, "hard": 10}
 
 
+def test_load_orchestrator_config_agent_type_target(tmp_path):
+    from erebor.config import load_orchestrator_config
+
+    p = tmp_path / "orchestrator.toml"
+    p.write_text(
+        "[agent_type_target]\n"
+        "research = 35\n"
+        "planner = 25\n"
+        "code = 15\n"
+        "extraction = 10\n"
+        "reviewer = 10\n"
+        "editor = 5\n"
+    )
+    cfg = load_orchestrator_config(p)
+    assert cfg.agent_type_target == {
+        "research": 35,
+        "planner": 25,
+        "code": 15,
+        "extraction": 10,
+        "reviewer": 10,
+        "editor": 5,
+    }
+
+
 def test_load_orchestrator_config_standalone_and_legacy(tmp_path):
     from erebor.config import load_orchestrator_config
     from erebor.orchestrator import Orchestrator

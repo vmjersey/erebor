@@ -451,6 +451,21 @@ class PaperAgentLoop:
                 "Prefer `$$...$$` (and `$...$` for inline math) for consistent Markdown rendering."
             )
 
+        if (
+            rendered
+            and "```" not in rendered
+            and re.search(
+                r"\b(?:function|algorithm|generator|generate_\w+|pseudocode|def\s+\w+)\b",
+                self.question or "",
+                re.I,
+            )
+        ):
+            warnings.append(
+                "Research question asks for a function/generator/algorithm, but the manuscript has no "
+                "fenced code or pseudocode block (```). Add a concise, self-contained reference listing "
+                "of the recommended signature, parameters, invariants, and core steps in the methodology section."
+            )
+
         flat_h2_sections = [
             heading
             for heading, body in self.manuscript.sections.items()

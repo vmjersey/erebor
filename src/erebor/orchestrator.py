@@ -684,8 +684,8 @@ class Orchestrator:
             return
         if self._completion_asked or run.get("awaiting_steering"):
             return  # waiting for human steering (generate N tasks or publish report)
-        _detailed, digest = await self._findings_digest(c, tasks)
-        done = await self._call_compat(self._decide_complete, digest)
+        evidence = await self._completion_evidence(c, tasks)
+        done = await self._call_compat(self._decide_complete, evidence)
         self._completion_asked = True
         console(f"all active tasks are done ({sorted(states)}); completion decision: {'done' if done else 'awaiting human steering'}")
         log.info("completion decision for run: %s", "done" if done else "more-work-needed; awaiting human steering")
@@ -1065,6 +1065,15 @@ class Orchestrator:
         roles_block = self._configured_roles_block()
         if roles_block:
             lines.append(roles_block)
+        role_counts: dict[str, int] = {}
+        for t in tasks:
+            if t.get("state") != "removed":
+                role = str(t.get("required_agent_type") or "").strip().lower()
+                if role:
+                    role_counts[role] = role_counts.get(role, 0) + 1
+        role_mix = self._role_mix_guidance(role_counts, int(self.cfg.max_decomposition_tasks or 0))
+        if role_mix:
+            lines.append(role_mix)
         if self._steering_direction:
             lines.append(self._direction_block().strip())
 
@@ -1073,7 +1082,9 @@ class Orchestrator:
             "Inspect the Knowledge Graph's cross-task shared-symbol bridges, contradiction propagation chains, "
             "and theory-only gaps below. Propose 1 to 2 novel, concrete tasks that:\n"
             "  (a) Formulate and prove or empirically test a NEW unifying conjecture/bound linking two separate branches, OR\n"
-            "  (b) Empirically benchmark a theory-only claim or test how a refutation propagates to downstream constructions.\n"
+            "  (b) Empirically benchmark a theory-only claim or test how a refutation propagates to downstream constructions, OR\n"
+            "  (c) When a benchmark reveals a primary regime where a random/trivial baseline still beats engineered methods, "
+            "diagnose why and propose a targeted improved design + head-to-head benchmark to close that gap.\n"
             "Output ONLY 1–2 pipe-delimited task lines in the exact format:\n"
             "TYPE | DIFFICULTY | TITLE | detailed actionable description with explicit success criteria | depends_on: none"
         )
@@ -1108,29 +1119,95 @@ class Orchestrator:
             log.info("cross-pollination spawned %s task(s) at %s verified: %s", len(created), v_count, created)
         return created
 
+    async def _completion_evidence(self, c: EreborClient, tasks: list) -> str:
+        """Assemble verified findings plus KG structural gaps and run-state coverage for completion judgement."""
+        _ver, digest = await self._findings_digest(c, tasks)
+        parts = [digest] if digest else []
+        state_counts: dict[str, int] = {}
+        role_verified: dict[str, int] = {}
+        for t in tasks:
+            st = str(t.get("state") or "")
+            if st == "removed":
+                continue
+            state_counts[st] = state_counts.get(st, 0) + 1
+            if st == "verified":
+                role = str(t.get("required_agent_type") or "").strip().lower()
+                if role:
+                    role_verified[role] = role_verified.get(role, 0) + 1
+        if state_counts:
+            summary = ", ".join(f"{k}={v}" for k, v in sorted(state_counts.items()))
+            if role_verified:
+                roles_str = ", ".join(f"{k}={v}" for k, v in sorted(role_verified.items()))
+                summary += f" | verified by role: {roles_str}"
+            parts.append(f"Run task coverage: {summary}")
+        kg_ctx = await self._kg_context_for(c, query="", limit=15)
+        if kg_ctx:
+            parts.append(f"Canonical Knowledge Graph:\n{kg_ctx}")
+        try:
+            bridges = _loads(await c.tool("get_kg_bridges", limit=10)) or {}
+        except Exception:  # noqa: BLE001
+            bridges = {}
+        gap_lines: list[str] = []
+        for ch in (bridges.get("contradiction_chains") or [])[:6]:
+            detail = f" ({ch.get('detail')})" if ch.get("detail") else ""
+            gap_lines.append(f"  - Contradiction: {ch.get('chain')}{detail}")
+        tve = bridges.get("theory_vs_empirical") or {}
+        th_only = tve.get("theory_only_examples") or []
+        if th_only:
+            gap_lines.append(
+                "  - Theory-only claims lacking empirical benchmarks: " + ", ".join(str(x) for x in th_only[:8])
+            )
+        if gap_lines:
+            parts.append("Open Knowledge Graph Structural Gaps:\n" + "\n".join(gap_lines))
+        return "\n\n".join(parts)
+
     async def _maybe_early_stop(self, c: EreborClient, tasks: list, ceiling: int) -> bool:
-        """Check whether verified findings already sufficiently answer the research question.
+        """Check whether verified findings already thoroughly answer the research question.
 
         When `allow_early_stop` is enabled and a real LLM is configured, periodically asks
-        `_decide_complete` once a meaningful verified foundation exists (and every 5 newly
-        verified tasks thereafter) so the orchestrator can halt further DAG expansion early
-        instead of always growing to `max_decomposition_tasks`.
+        `_decide_complete` once a substantial verified foundation exists (scaled with
+        `ceiling`, with no pending verification/failure queue or unfinished reviewer audit,
+        and every 8 newly verified tasks thereafter) so the orchestrator only halts DAG
+        expansion early when the question is thoroughly completed.
         """
-        if not getattr(self.cfg, "allow_early_stop", True) or not self.llm:
+        if not getattr(self.cfg, "allow_early_stop", False) or not self.llm:
             return False
         verified_count = sum(1 for t in tasks if t.get("state") == "verified")
-        min_verified = max(8, min(15, ceiling // 3)) if ceiling else 8
+        if ceiling and ceiling >= 60:
+            min_verified = max(15, min(50, ceiling // 4))
+        elif ceiling:
+            min_verified = max(8, ceiling // 3)
+        else:
+            min_verified = 15
         if verified_count < min_verified:
             return False
-        if verified_count - self._last_early_stop_verified < 5:
+        if verified_count - self._last_early_stop_verified < 8:
             return False
+        # Do not halt while tasks are still awaiting verification or failure handling.
+        if any(t.get("state") in ("completed", "failed") for t in tasks):
+            return False
+        # If a reviewer role is configured or present in the DAG, require at least one
+        # verified reviewer audit and no active reviewer audits still in flight.
+        configured_roles = {
+            str(getattr(at, "id", "") or getattr(at, "name", "") or "").strip().lower()
+            for at in (getattr(self.cfg, "agent_types", None) or [])
+        }
+        task_roles = {str(t.get("required_agent_type") or "").strip().lower() for t in tasks if t.get("required_agent_type")}
+        if "reviewer" in configured_roles or "reviewer" in task_roles:
+            reviewer_tasks = [
+                t for t in tasks
+                if str(t.get("required_agent_type") or "").strip().lower() == "reviewer"
+                and t.get("state") != "removed"
+            ]
+            has_verified_review = any(t.get("state") == "verified" for t in reviewer_tasks)
+            has_pending_review = any(t.get("state") in ("queued", "running", "completed") for t in reviewer_tasks)
+            if not has_verified_review or has_pending_review:
+                return False
         self._last_early_stop_verified = verified_count
-        _ver, digest = await self._findings_digest(c, tasks)
-        kg_ctx = await self._kg_context_for(c, query="", limit=15)
-        combined = f"{digest}\n\nCanonical Knowledge Graph:\n{kg_ctx}" if kg_ctx else digest
+        combined = await self._completion_evidence(c, tasks)
         if await self._decide_complete(combined):
             self._expansion_stopped = True
-            msg = f"early-stop: research question sufficiently answered ({verified_count} verified tasks); halting further DAG expansion"
+            msg = f"early-stop: research question thoroughly answered ({verified_count} verified tasks); halting further DAG expansion"
             console(f"create-work: {msg}")
             log.info(msg)
             await self._hb(c, "running", "early-stop: halting DAG expansion", f"{verified_count} verified tasks")
@@ -1192,11 +1269,17 @@ class Orchestrator:
             if t.get("state") != "removed" and t.get("title")
         ]
         diff_counts = {d: 0 for d in TASK_DIFFICULTIES}
+        role_counts: dict[str, int] = {}
         for t in tasks:
             if t.get("state") != "removed":
                 diff_counts[normalize_difficulty(t.get("difficulty"))] += 1
+                role = str(t.get("required_agent_type") or "").strip().lower()
+                if role:
+                    role_counts[role] = role_counts.get(role, 0) + 1
         kg_ctx = await self._kg_context_for(c, query=target.get("title") or "", limit=15)
-        raw_items = await self._call_compat(self._expand_topic, target, per_call, existing_titles, diff_counts, kg_ctx)
+        raw_items = await self._call_compat(
+            self._expand_topic, target, per_call, existing_titles, diff_counts, kg_ctx, role_counts
+        )
         if not raw_items:
             await c.tool("set_children_generated", task_id=target["id"])
             if expand_req > 0:
@@ -1213,6 +1296,46 @@ class Orchestrator:
         console(f"create-work: expanded #{target['id']} '{target['title'][:40]}' into {len(items)} sub-task(s) [{mix}]", to_log=False)
         log.info("expanded task #%s '%s' into %s sub-task(s) [%s]", target["id"], target["title"][:40], len(items), mix)
 
+    def _role_mix_guidance(self, role_counts: dict[str, int] | None = None, ceiling: int = 0) -> str:
+        """Build a soft target-mix prompt line for agent types (mirroring difficulty_target)."""
+        raw_tgt = getattr(self.cfg, "agent_type_target", None) or {}
+        if not raw_tgt:
+            return ""
+        allowed = self._effective_agent_types()
+        if allowed:
+            tgt = {k: v for k, v in raw_tgt.items() if k in allowed and v > 0}
+        else:
+            tgt = {k: v for k, v in raw_tgt.items() if v > 0}
+        if not tgt:
+            return ""
+        tgt_sum = sum(tgt.values()) or 100
+        norm_pct = {k: round(100 * v / tgt_sum) for k, v in tgt.items()}
+        target_str = ", ".join(f"{k}={norm_pct[k]}%" for k in norm_pct)
+        if not role_counts:
+            scope = f"all {ceiling} planned tasks" if ceiling > 0 else "the full plan"
+            return (
+                f"Overall agent-type target across {scope}: {target_str}. "
+                "Keep the swarm balanced as a research factory rather than over-concentrating on a single role."
+            )
+        total = sum(role_counts.values())
+        if total <= 0:
+            return ""
+        counts_str = ", ".join(f"{k}={role_counts.get(k, 0)} ({round(100 * role_counts.get(k, 0) / total)}%)" for k in norm_pct)
+        deficits = [
+            (norm_pct[k] - (100 * role_counts.get(k, 0) / total), k)
+            for k in norm_pct
+        ]
+        under = [k for gap, k in sorted(deficits, reverse=True) if gap >= 3.0]
+        under_hint = (
+            f" Underrepresented roles to prioritize when substantively relevant: {', '.join(under)}."
+            if under
+            else ""
+        )
+        return (
+            f"Current agent-type mix ({total} tasks): {counts_str}. "
+            f"Target mix across the full plan: {target_str}.{under_hint}"
+        )
+
     async def _expand_topic(
         self,
         topic: dict,
@@ -1220,6 +1343,7 @@ class Orchestrator:
         existing_titles: list[str] | None = None,
         difficulty_counts: dict[str, int] | None = None,
         kg_context: str = "",
+        role_counts: dict[str, int] | None = None,
     ) -> list[tuple[str, str, str, set[int], str]]:
         llm = self.planner_llm or self.llm
         if not llm:
@@ -1265,6 +1389,9 @@ class Orchestrator:
         roles_block = self._configured_roles_block()
         if roles_block:
             lines.append(roles_block)
+        role_mix = self._role_mix_guidance(role_counts, int(self.cfg.max_decomposition_tasks or 0))
+        if role_mix:
+            lines.append(role_mix)
         if self._steering_direction:
             lines.append(self._direction_block().strip())
         lines.append(f"Produce up to {per_call} dependent sub-tasks in the required format.")
@@ -1373,6 +1500,8 @@ class Orchestrator:
             plan_scope = f"all {ceiling} planned tasks" if ceiling > 0 else "the full plan"
             roles_block = self._configured_roles_block()
             roles_part = f"\n{roles_block}\n" if roles_block else "\n"
+            role_mix = self._role_mix_guidance(None, ceiling)
+            role_mix_part = f"\n{role_mix}" if role_mix else ""
             answer = await self._judge_chat(
                 self._prompt("decompose"),
                 (
@@ -1383,6 +1512,7 @@ class Orchestrator:
                     f"Overall difficulty target across {plan_scope}: "
                     f"~{tgt.get('easy', 55)}% easy, "
                     f"~{tgt.get('medium', 30)}% medium, ~{tgt.get('hard', 15)}% hard."
+                    f"{role_mix_part}"
                     f"{self._direction_block()}"
                 ),
                 llm=llm,

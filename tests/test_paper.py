@@ -1314,6 +1314,40 @@ def test_chat_tools_retries_transient_connection_error(tmp_path):
     assert llm.calls >= 3
 
 
+def test_audit_manuscript_warns_missing_reference_code_block_and_prompt_rules(tmp_path):
+    from erebor.prompts.orchestrator import DECIDE_COMPLETE_SYSTEM, EXPAND_SYSTEM
+    from erebor.prompts.paper import PAPER_AGENT_SYSTEM_PROMPT, PAPER_SELF_CRITIQUE_TEMPLATE
+
+    assert "BEAT-THE-BASELINE ITERATION" in EXPAND_SYSTEM
+    assert "trivial or random baseline still outperforms" in DECIDE_COMPLETE_SYSTEM
+    assert "Reference Algorithm / Function Listing" in PAPER_AGENT_SYSTEM_PROMPT
+    assert "fenced code or pseudocode block" in PAPER_SELF_CRITIQUE_TEMPLATE
+
+    loop = PaperAgentLoop(
+        report_text="# Report\n\nSummary.",
+        question="Discover a deterministic grid-generation function generate_grid(seed) maximizing A* waste.",
+        llm=FakeToolLLM([]),
+        artefacts_path=str(tmp_path / "art"),
+    )
+    loop.manuscript.title = "Adversarial Grid Generators"
+    loop.manuscript.abstract = "Summary abstract."
+    loop.manuscript.outline = ["Introduction", "Generator", "Conclusion"]
+    loop.manuscript.sections = {
+        "Introduction": "Intro prose.",
+        "Generator": "Describes the generator in prose only.",
+        "Conclusion": "Conclusion prose.",
+    }
+    audit1 = loop._audit_manuscript()
+    assert any("fenced code or pseudocode block" in w for w in audit1["warnings"])
+
+    # Once a fenced code block is added, the warning disappears
+    loop.manuscript.sections["Generator"] = (
+        "Reference implementation:\n\n```python\ndef generate_grid(seed: int, n: int):\n    return []\n```\n"
+    )
+    audit2 = loop._audit_manuscript()
+    assert not any("fenced code or pseudocode block" in w for w in audit2["warnings"])
+
+
 
 
 
